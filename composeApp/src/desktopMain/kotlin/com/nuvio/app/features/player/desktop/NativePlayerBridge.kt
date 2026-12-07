@@ -116,6 +116,20 @@ internal object NativePlayerBridge {
 
     fun waitForCaptureFrame(handle: Long, lastSeq: Long, timeoutMs: Int): Long =
         nativeWaitForCaptureFrame(handle, lastSeq, timeoutMs)
+
+    external fun enableZeroCopyCapture(handle: Long, dxgiAdapterPtr: Long): Boolean
+    external fun disableZeroCopyCapture(handle: Long)
+    external fun isZeroCopyCaptureActive(handle: Long): Boolean
+    external fun getZeroCopyFrameMeta(handle: Long, lastSeq: Long, outMeta: LongArray): Long
+    external fun openSharedD3d12Resource(d3d12DevicePtr: Long, ntHandle: Long): Long
+    external fun releaseNativeComObject(comPtr: Long)
+    external fun renderSeekThumbnail(
+        handle: Long,
+        positionMs: Long,
+        width: Int,
+        height: Int,
+        dstAddress: Long,
+    ): Boolean
     external fun selectAudioTrack(handle: Long, trackId: Int)
     external fun setAudioLanguages(handle: Long, languages: String)
     external fun selectSubtitleTrack(handle: Long, trackId: Int)

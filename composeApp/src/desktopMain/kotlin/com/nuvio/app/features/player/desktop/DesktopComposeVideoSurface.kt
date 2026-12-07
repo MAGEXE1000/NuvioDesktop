@@ -29,6 +29,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import org.jetbrains.skia.BackendRenderTarget
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorInfo
@@ -36,14 +37,18 @@ import org.jetbrains.skia.ColorSpace
 import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.DirectContext
 import org.jetbrains.skia.ImageInfo
+import org.jetbrains.skia.Rect
 import org.jetbrains.skia.SamplingMode
 import org.jetbrains.skia.Surface
+import org.jetbrains.skia.SurfaceColorFormat
+import org.jetbrains.skia.SurfaceOrigin
 import kotlin.math.roundToInt
 
 private const val MinComposeVideoSide = 16
 private const val MaxComposeVideoSide = 4096
 private const val BoundedSkiaResourceCacheBytes = 32L * 1024L * 1024L
 private const val MaxRecycledVideoSlots = 2
+private const val DxgiFormatR8G8B8A8Unorm = 28
 
 private class ComposeVideoFrameSlot private constructor(
     val bitmap: Bitmap,
@@ -87,9 +92,160 @@ private data class PublishedVideoFrame(
     val seq: Long,
 )
 
+private data class PublishedZeroCopyFrame(
+    val seq: Long,
+    val ntHandle: Long,
+    val width: Int,
+    val height: Int,
+    val slotIdx: Int,
+    val generation: Long,
+)
+
 private class ActiveDrawSlotHolder {
     var slot: ComposeVideoFrameSlot? = null
     var seq: Long = 0L
+}
+
+private class ZeroCopySlotEntry(
+    val ntHandle: Long,
+    val width: Int,
+    val height: Int,
+    val generation: Long,
+    val d3d12ResourcePtr: Long,
+    val renderTarget: BackendRenderTarget,
+    val surface: Surface,
+) {
+    fun closeWithoutSync() {
+        runCatching {
+            if (!surface.isClosed) surface.close()
+        }
+        runCatching {
+            if (!renderTarget.isClosed) renderTarget.close()
+        }
+        if (d3d12ResourcePtr != 0L) {
+            runCatching { NativePlayerBridge.releaseNativeComObject(d3d12ResourcePtr) }
+        }
+    }
+}
+
+private class ZeroCopyD3d12SurfaceCache {
+    private val slots = arrayOfNulls<ZeroCopySlotEntry>(2)
+    private var lastContext: DirectContext? = null
+
+    fun acquireSurface(
+        directContext: DirectContext,
+        d3d12DevicePtr: Long,
+        frame: PublishedZeroCopyFrame,
+    ): Surface? {
+        if (d3d12DevicePtr == 0L || frame.ntHandle == 0L) return null
+        val idx = frame.slotIdx
+        if (idx !in 0..1) return null
+
+        val sameContext = lastContext == directContext
+        if (!sameContext) {
+            closeAll(lastContext)
+            lastContext = directContext
+        }
+
+        val existing = slots[idx]
+        if (existing != null &&
+            !existing.surface.isClosed &&
+            existing.generation == frame.generation &&
+            existing.width == frame.width &&
+            existing.height == frame.height &&
+            existing.ntHandle == frame.ntHandle
+        ) {
+            return existing.surface
+        }
+
+        // Wait for any in-flight GPU work on old shared slots before releasing COM objects.
+        runCatching {
+            if (!directContext.isClosed) {
+                directContext.flush()
+                directContext.submit(true)
+            }
+        }
+        if (existing != null) {
+            slots[idx] = null
+            existing.closeWithoutSync()
+        }
+        val otherIdx = 1 - idx
+        val other = slots[otherIdx]
+        if (other != null && other.generation != frame.generation) {
+            slots[otherIdx] = null
+            other.closeWithoutSync()
+        }
+
+        val resPtr = runCatching {
+            NativePlayerBridge.openSharedD3d12Resource(d3d12DevicePtr, frame.ntHandle)
+        }.getOrDefault(0L)
+        if (resPtr == 0L) {
+            return null
+        }
+
+        val rt = runCatching {
+            BackendRenderTarget.makeDirect3D(
+                width = frame.width,
+                height = frame.height,
+                texturePtr = resPtr,
+                format = DxgiFormatR8G8B8A8Unorm,
+                sampleCnt = 1,
+                levelCnt = 1,
+            )
+        }.getOrNull()
+        if (rt == null) {
+            runCatching { NativePlayerBridge.releaseNativeComObject(resPtr) }
+            return null
+        }
+
+        val surface = runCatching {
+            Surface.makeFromBackendRenderTarget(
+                context = directContext,
+                rt = rt,
+                origin = SurfaceOrigin.TOP_LEFT,
+                colorFormat = SurfaceColorFormat.RGBA_8888,
+                colorSpace = ColorSpace.sRGB,
+                surfaceProps = null,
+            )
+        }.getOrNull()
+        if (surface == null) {
+            runCatching { rt.close() }
+            runCatching { NativePlayerBridge.releaseNativeComObject(resPtr) }
+            return null
+        }
+
+        slots[idx] = ZeroCopySlotEntry(
+            ntHandle = frame.ntHandle,
+            width = frame.width,
+            height = frame.height,
+            generation = frame.generation,
+            d3d12ResourcePtr = resPtr,
+            renderTarget = rt,
+            surface = surface,
+        )
+        return surface
+    }
+
+    fun closeAll(ctxOverride: DirectContext? = lastContext) {
+        if (slots[0] == null && slots[1] == null) return
+        val ctx = ctxOverride
+        if (ctx != null && !ctx.isClosed) {
+            runCatching {
+                ctx.flush()
+                ctx.submit(true)
+            }
+        }
+        for (i in slots.indices) {
+            val entry = slots[i]
+            slots[i] = null
+            entry?.closeWithoutSync()
+        }
+    }
+
+    fun dispose() {
+        closeAll(lastContext)
+        lastContext = null
+    }
 }
 
 private class GpuVideoSurfaceHolder {
@@ -100,19 +256,22 @@ private class GpuVideoSurfaceHolder {
     var boundedContext: DirectContext? = null
     var savedResourceCacheLimit: Long? = null
 
-    fun ensureSurface(directContext: DirectContext, imageInfo: ImageInfo, w: Int, h: Int): Surface? {
-        val sameContext = boundedContext == directContext
-        if (!sameContext) {
-            restoreContextCacheLimit()
-            runCatching {
-                val original = directContext.resourceCacheLimit
-                savedResourceCacheLimit = original
-                boundedContext = directContext
-                if (original > BoundedSkiaResourceCacheBytes) {
-                    directContext.resourceCacheLimit = BoundedSkiaResourceCacheBytes
-                }
+    fun ensureBoundedCache(directContext: DirectContext) {
+        if (boundedContext == directContext) return
+        restoreContextCacheLimit()
+        runCatching {
+            val original = directContext.resourceCacheLimit
+            savedResourceCacheLimit = original
+            boundedContext = directContext
+            if (original > BoundedSkiaResourceCacheBytes) {
+                directContext.resourceCacheLimit = BoundedSkiaResourceCacheBytes
             }
         }
+    }
+
+    fun ensureSurface(directContext: DirectContext, imageInfo: ImageInfo, w: Int, h: Int): Surface? {
+        val sameContext = boundedContext == directContext
+        ensureBoundedCache(directContext)
         val existing = surface
         if (sameContext && existing != null && !existing.isClosed && width == w && height == h) {
             return existing
@@ -158,9 +317,9 @@ private class GpuVideoSurfaceHolder {
 }
 
 /**
- * Draws libmpv video frames directly inside Compose's own Skia surface via a lock-free
- * triple-buffered handoff so Discord, OBS, Zoom, and Windows Graphics Capture record both
- * video and UI controls smoothly with zero UI-thread blocking.
+ * Draws libmpv video frames directly inside Compose's own Skia surface via zero-copy D3D11/D3D12
+ * shared GPU textures (with automatic lock-free triple-buffered PBO fallback) so Discord, OBS,
+ * Zoom, and Windows Graphics Capture capture both 4K60 video and UI cleanly with near-zero CPU overhead.
  */
 @Composable
 internal fun DesktopComposeVideoSurface(
@@ -170,10 +329,15 @@ internal fun DesktopComposeVideoSurface(
 ) {
     val frameTick = remember(controller) { mutableIntStateOf(0) }
     val latestPublished = remember(controller) { AtomicReference<PublishedVideoFrame?>(null) }
+    val latestZeroCopyFrame = remember(controller) { AtomicReference<PublishedZeroCopyFrame?>(null) }
+    val activeZeroCopyRef = remember(controller) { AtomicReference<PublishedZeroCopyFrame?>(null) }
     val recycleQueue = remember(controller) { ConcurrentLinkedQueue<ComposeVideoFrameSlot>() }
     val activeHolder = remember(controller) { ActiveDrawSlotHolder() }
     val redrawPending = remember(controller) { AtomicBoolean(false) }
     val gpuHolder = remember(controller) { GpuVideoSurfaceHolder() }
+    val zeroCopyCache = remember(controller) { ZeroCopyD3d12SurfaceCache() }
+    val d3d12HandlesRef = remember(controller) { AtomicReference<SkikoD3d12Handles?>(null) }
+    val zeroCopyInitAttempted = remember(controller) { AtomicBoolean(false) }
 
     fun recycleOrClose(slot: ComposeVideoFrameSlot?) {
         if (slot == null) return
@@ -186,6 +350,8 @@ internal fun DesktopComposeVideoSurface(
     }
 
     fun clearSlots() {
+        latestZeroCopyFrame.set(null)
+        activeZeroCopyRef.set(null)
         latestPublished.getAndSet(null)?.slot?.close()
         activeHolder.slot?.close()
         activeHolder.slot = null
@@ -200,15 +366,20 @@ internal fun DesktopComposeVideoSurface(
         controller.setComposeVideoMode(true)
         onDispose {
             clearSlots()
+            zeroCopyCache.dispose()
+            d3d12HandlesRef.set(null)
             gpuHolder.dispose()
         }
     }
 
     LaunchedEffect(controller, sourceKey) {
         clearSlots()
+        d3d12HandlesRef.set(null)
+        zeroCopyInitAttempted.set(false)
         var workSlot: ComposeVideoFrameSlot? = null
         var lastSeq = 0L
         val meta = LongArray(3)
+        val zcMeta = LongArray(5)
         try {
             withContext(Dispatchers.IO) {
                 while (isActive && !controller.isReleasing) {
@@ -219,6 +390,30 @@ internal fun DesktopComposeVideoSurface(
                         continue
                     }
                     if (readySeq == lastSeq) {
+                        continue
+                    }
+
+                    val zcSeq = controller.getZeroCopyFrameMeta(lastSeq, zcMeta)
+                    if (zcSeq > 0L) {
+                        val publishedZc = PublishedZeroCopyFrame(
+                            seq = zcSeq,
+                            ntHandle = zcMeta[0],
+                            width = zcMeta[1].toInt(),
+                            height = zcMeta[2].toInt(),
+                            slotIdx = zcMeta[3].toInt(),
+                            generation = zcMeta[4],
+                        )
+                        latestZeroCopyFrame.set(publishedZc)
+                        latestPublished.getAndSet(null)?.let { recycleOrClose(it.slot) }
+                        lastSeq = zcSeq
+                        if (redrawPending.compareAndSet(false, true)) {
+                            SwingUtilities.invokeLater {
+                                redrawPending.set(false)
+                                frameTick.intValue++
+                            }
+                        }
+                        continue
+                    } else if (zcSeq == 0L) {
                         continue
                     }
 
@@ -284,6 +479,7 @@ internal fun DesktopComposeVideoSurface(
         } finally {
             workSlot?.close()
             clearSlots()
+            zeroCopyCache.dispose()
             gpuHolder.closeSurfaceOnly()
         }
     }
@@ -310,6 +506,11 @@ internal fun DesktopComposeVideoSurface(
 
         Canvas(modifier = Modifier.fillMaxSize()) {
             frameTick.intValue
+
+            val incomingZc = latestZeroCopyFrame.getAndSet(null)
+            if (incomingZc != null) {
+                activeZeroCopyRef.set(incomingZc)
+            }
             val incoming = latestPublished.getAndSet(null)
             if (incoming != null) {
                 val previousActive = activeHolder.slot
@@ -319,41 +520,109 @@ internal fun DesktopComposeVideoSurface(
                     recycleOrClose(previousActive)
                 }
             }
-            val slot = activeHolder.slot ?: return@Canvas
-            val slotSeq = activeHolder.seq
-            if (slot.bitmap.isClosed) return@Canvas
-
-            val dstW = size.width.roundToInt().coerceAtLeast(1)
-            val dstH = size.height.roundToInt().coerceAtLeast(1)
 
             var drewOnGpuSurface = false
             drawIntoCanvas { composeCanvas ->
                 val nativeCanvas = composeCanvas.nativeCanvas
-                val directContext = runCatching { nativeCanvas.recordingContext }.getOrNull()
-                if (directContext != null) {
-                    val gpuSurface = gpuHolder.ensureSurface(
-                        directContext = directContext,
-                        imageInfo = slot.bitmap.imageInfo,
-                        w = slot.width,
-                        h = slot.height,
-                    )
-                    if (gpuSurface != null) {
-                        if (gpuHolder.lastUploadedSeq != slotSeq) {
-                            gpuSurface.writePixels(slot.bitmap, 0, 0)
-                            gpuHolder.lastUploadedSeq = slotSeq
+
+                var handles = d3d12HandlesRef.get()
+                if (handles != null && handles.directContext.isClosed) {
+                    d3d12HandlesRef.set(null)
+                    handles = null
+                }
+                if (handles == null) {
+                    val resolved = DesktopSkikoD3d12Bridge.resolveHandles()
+                    if (resolved != null) {
+                        d3d12HandlesRef.set(resolved)
+                        handles = resolved
+                        if (zeroCopyInitAttempted.compareAndSet(false, true)) {
+                            controller.enableZeroCopyCapture(resolved.adapterPtr)
                         }
-                        val sx = size.width / slot.width.toFloat()
-                        val sy = size.height / slot.height.toFloat()
-                        nativeCanvas.save()
-                        nativeCanvas.scale(sx, sy)
-                        gpuSurface.draw(nativeCanvas, 0, 0, SamplingMode.LINEAR, null)
-                        nativeCanvas.restore()
-                        drewOnGpuSurface = true
+                    }
+                }
+
+                val recordingContext = runCatching { nativeCanvas.recordingContext }.getOrNull()
+                val directContext = recordingContext ?: handles?.directContext?.takeIf { !it.isClosed }
+                if (directContext != null && !directContext.isClosed) {
+                    gpuHolder.ensureBoundedCache(directContext)
+
+                    val zcFrame = activeZeroCopyRef.get()
+                    if (zcFrame != null && handles != null && !handles.directContext.isClosed) {
+                        val zcSurface = zeroCopyCache.acquireSurface(
+                            directContext = handles.directContext,
+                            d3d12DevicePtr = handles.d3d12DevicePtr,
+                            frame = zcFrame,
+                        )
+                        if (zcSurface != null) {
+                            val snapshot = runCatching { zcSurface.makeImageSnapshot() }.getOrNull()
+                            if (snapshot != null) {
+                                val ok = runCatching {
+                                    try {
+                                        nativeCanvas.drawImageRect(
+                                            snapshot,
+                                            Rect.makeWH(zcFrame.width.toFloat(), zcFrame.height.toFloat()),
+                                            Rect.makeWH(size.width, size.height),
+                                            SamplingMode.LINEAR,
+                                            null,
+                                            false,
+                                        )
+                                        true
+                                    } finally {
+                                        runCatching { snapshot.close() }
+                                    }
+                                }.getOrDefault(false)
+                                if (ok) {
+                                    drewOnGpuSurface = true
+                                } else {
+                                    activeZeroCopyRef.set(null)
+                                    zeroCopyCache.closeAll(handles.directContext)
+                                    controller.disableZeroCopyCapture()
+                                }
+                            } else {
+                                activeZeroCopyRef.set(null)
+                                zeroCopyCache.closeAll(handles.directContext)
+                                controller.disableZeroCopyCapture()
+                            }
+                        } else {
+                            activeZeroCopyRef.set(null)
+                            zeroCopyCache.closeAll(handles.directContext)
+                            controller.disableZeroCopyCapture()
+                        }
+                    }
+
+                    if (!drewOnGpuSurface && recordingContext != null) {
+                        val slot = activeHolder.slot
+                        val slotSeq = activeHolder.seq
+                        if (slot != null && !slot.bitmap.isClosed) {
+                            val gpuSurface = gpuHolder.ensureSurface(
+                                directContext = recordingContext,
+                                imageInfo = slot.bitmap.imageInfo,
+                                w = slot.width,
+                                h = slot.height,
+                            )
+                            if (gpuSurface != null) {
+                                if (gpuHolder.lastUploadedSeq != slotSeq) {
+                                    gpuSurface.writePixels(slot.bitmap, 0, 0)
+                                    gpuHolder.lastUploadedSeq = slotSeq
+                                }
+                                val sx = size.width / slot.width.toFloat()
+                                val sy = size.height / slot.height.toFloat()
+                                nativeCanvas.save()
+                                nativeCanvas.scale(sx, sy)
+                                gpuSurface.draw(nativeCanvas, 0, 0, SamplingMode.LINEAR, null)
+                                nativeCanvas.restore()
+                                drewOnGpuSurface = true
+                            }
+                        }
                     }
                 }
             }
 
             if (!drewOnGpuSurface) {
+                val slot = activeHolder.slot ?: return@Canvas
+                if (slot.bitmap.isClosed) return@Canvas
+                val dstW = size.width.roundToInt().coerceAtLeast(1)
+                val dstH = size.height.roundToInt().coerceAtLeast(1)
                 drawImage(
                     image = slot.image,
                     dstSize = IntSize(dstW, dstH),

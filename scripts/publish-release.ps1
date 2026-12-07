@@ -74,7 +74,19 @@ param(
 
     [switch]$AllowVersionMismatch,
 
-    [switch]$TempStaging
+    [switch]$TempStaging,
+
+    [Parameter(Mandatory = $false)]
+    [string]$SignPfxPath = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$SignPfxPassword = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$SignCertThumbprint = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$TimestampUrl = ""
 )
 
 Set-StrictMode -Version Latest
@@ -239,6 +251,64 @@ function Invoke-RobocopyMirror {
     }
 }
 
+function Find-SignTool {
+    $onPath = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if ($null -ne $onPath) {
+        return $onPath.Source
+    }
+    $kitsRoot = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"
+    if (Test-Path -LiteralPath $kitsRoot -PathType Container) {
+        $candidates = @(Get-ChildItem -LiteralPath $kitsRoot -Recurse -Filter "signtool.exe" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Sort-Object FullName -Descending)
+        if ($candidates.Count -gt 0) {
+            return $candidates[0].FullName
+        }
+    }
+    return $null
+}
+
+function Invoke-AuthenticodeSign {
+    param(
+        [string]$SignToolPath,
+        [string[]]$TargetFiles,
+        [string]$PfxPath,
+        [string]$PfxPassword,
+        [string]$Thumbprint,
+        [string]$TimestampServer
+    )
+    foreach ($file in $TargetFiles) {
+        if ([string]::IsNullOrWhiteSpace($file) -or -not (Test-Path -LiteralPath $file -PathType Leaf)) {
+            continue
+        }
+        $signArgs = @("sign", "/fd", "SHA256", "/tr", $TimestampServer, "/td", "SHA256")
+        if (-not [string]::IsNullOrWhiteSpace($PfxPath)) {
+            if (-not (Test-Path -LiteralPath $PfxPath -PathType Leaf)) {
+                throw "Signing PFX certificate file not found: $PfxPath"
+            }
+            $signArgs += "/f"
+            $signArgs += $PfxPath
+            if (-not [string]::IsNullOrWhiteSpace($PfxPassword)) {
+                $signArgs += "/p"
+                $signArgs += $PfxPassword
+            }
+        } elseif (-not [string]::IsNullOrWhiteSpace($Thumbprint)) {
+            $signArgs += "/sha1"
+            $signArgs += $Thumbprint
+        }
+        $signArgs += $file
+        Write-Host "Signing $((Split-Path -Leaf $file))..."
+        & $SignToolPath @signArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "signtool sign failed with exit code $LASTEXITCODE for $file"
+        }
+        & $SignToolPath verify /pa $file | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "signtool verify failed with exit code $LASTEXITCODE for $file"
+        }
+    }
+}
+
 # 1. Resolve repository paths and validate target repository
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir "..")).Path
@@ -300,6 +370,20 @@ if ($SkipBuild.IsPresent -and -not $AllowVersionMismatch.IsPresent -and -not [st
 
 $resolvedTitle = if ([string]::IsNullOrWhiteSpace($Title)) { "Nuvio Desktop $resolvedTag" } else { $Title.Trim() }
 
+$resolvedSignPfxPath = if (-not [string]::IsNullOrWhiteSpace($SignPfxPath)) { $SignPfxPath.Trim() } else { [string]([Environment]::GetEnvironmentVariable("NUVIO_SIGN_PFX_PATH")) }
+$resolvedSignPfxPassword = if (-not [string]::IsNullOrWhiteSpace($SignPfxPassword)) { $SignPfxPassword } else { [string]([Environment]::GetEnvironmentVariable("NUVIO_SIGN_PFX_PASSWORD")) }
+$resolvedSignThumbprint = if (-not [string]::IsNullOrWhiteSpace($SignCertThumbprint)) { $SignCertThumbprint.Trim() } else { [string]([Environment]::GetEnvironmentVariable("NUVIO_SIGN_THUMBPRINT")) }
+$envTimestamp = [string]([Environment]::GetEnvironmentVariable("NUVIO_SIGN_TIMESTAMP_URL"))
+$resolvedTimestampUrl = if (-not [string]::IsNullOrWhiteSpace($TimestampUrl)) { $TimestampUrl.Trim() } elseif (-not [string]::IsNullOrWhiteSpace($envTimestamp)) { $envTimestamp.Trim() } else { "http://timestamp.digicert.com" }
+$signingEnabled = (-not [string]::IsNullOrWhiteSpace($resolvedSignPfxPath)) -or (-not [string]::IsNullOrWhiteSpace($resolvedSignThumbprint))
+$signToolExe = $null
+if ($signingEnabled) {
+    $signToolExe = Find-SignTool
+    if ([string]::IsNullOrWhiteSpace($signToolExe)) {
+        throw "Authenticode signing was requested, but signtool.exe was not found on PATH or in Windows Kits 10."
+    }
+}
+
 Write-Host "=== Nuvio Desktop Release Pipeline ==="
 Write-Host "  Repository      : $normalizedRepo"
 Write-Host "  Tag             : $resolvedTag"
@@ -310,6 +394,7 @@ Write-Host "  Prerelease      : $($Prerelease.IsPresent)"
 Write-Host "  Draft           : $($Draft.IsPresent)"
 Write-Host "  DryRun          : $($DryRun.IsPresent)"
 Write-Host "  TempStaging     : $($TempStaging.IsPresent)"
+Write-Host "  CodeSigning     : $(if ($signingEnabled) { "enabled ($signToolExe)" } else { 'disabled (unsigned)' })"
 Write-Host "  StagingDir      : $releasesDir"
 Write-Host ""
 
@@ -412,6 +497,28 @@ if (-not $SkipBuild.IsPresent) {
     $portableMarkerPath = Join-Path $targetPortableDir "portable.marker"
     Write-Utf8NoBomFile -Path $portableMarkerPath -Content "Nuvio Desktop Portable ($appVersion)`n"
 
+    if ($signingEnabled) {
+        $portableBinaryTargets = New-Object System.Collections.Generic.List[string]
+        $portableExe = Join-Path $targetPortableDir "Nuvio.exe"
+        if (Test-Path -LiteralPath $portableExe -PathType Leaf) {
+            $portableBinaryTargets.Add($portableExe)
+        }
+        $nativeDllNames = @("player_bridge.dll", "nuvio_player_bridge.dll", "nuvio_rust_core.dll", "nuvio_addon_webview.dll", "nuvio_engine.dll")
+        foreach ($dllName in $nativeDllNames) {
+            $foundDlls = @(Get-ChildItem -LiteralPath $targetPortableDir -Recurse -Filter $dllName -File -ErrorAction SilentlyContinue)
+            foreach ($dllItem in $foundDlls) {
+                $portableBinaryTargets.Add($dllItem.FullName)
+            }
+        }
+        Invoke-AuthenticodeSign `
+            -SignToolPath $signToolExe `
+            -TargetFiles $portableBinaryTargets.ToArray() `
+            -PfxPath $resolvedSignPfxPath `
+            -PfxPassword $resolvedSignPfxPassword `
+            -Thumbprint $resolvedSignThumbprint `
+            -TimestampServer $resolvedTimestampUrl
+    }
+
     # 3b. Package releases\Nuvio-Portable-<ver>-x64.zip (wrapping Nuvio\ as root folder)
     Write-Host "Packaging portable ZIP -> $targetZipPath"
     if (Test-Path -LiteralPath $targetZipPath -PathType Leaf) {
@@ -440,6 +547,16 @@ if (-not $SkipBuild.IsPresent) {
     Write-Host "Packaging MSI installer -> $targetMsiPath"
     Copy-Item -LiteralPath $builtMsi.FullName -Destination $targetMsiPath -Force
     $msiFile = Get-Item -LiteralPath $targetMsiPath
+    if ($signingEnabled) {
+        Invoke-AuthenticodeSign `
+            -SignToolPath $signToolExe `
+            -TargetFiles @($msiFile.FullName) `
+            -PfxPath $resolvedSignPfxPath `
+            -PfxPassword $resolvedSignPfxPassword `
+            -Thumbprint $resolvedSignThumbprint `
+            -TimestampServer $resolvedTimestampUrl
+        $msiFile = Get-Item -LiteralPath $targetMsiPath
+    }
 } else {
     Write-Host "Skipping Gradle build (-SkipBuild). Locating release artifacts in $releasesDir..."
     $msiCandidates = @("Nuvio-Installer-$appVersion-x64.msi", "Nuvio-Windows-x64-$appVersion.msi")
@@ -466,6 +583,16 @@ if ($null -ne $zipFile) {
 }
 if ($assetsToHash.Count -eq 0) {
     throw "No release artifacts found in $releasesDir. Run without -SkipBuild first."
+}
+if ($SkipBuild.IsPresent -and $signingEnabled -and ($null -ne $msiFile)) {
+    Invoke-AuthenticodeSign `
+        -SignToolPath $signToolExe `
+        -TargetFiles @($msiFile.FullName) `
+        -PfxPath $resolvedSignPfxPath `
+        -PfxPassword $resolvedSignPfxPassword `
+        -Thumbprint $resolvedSignThumbprint `
+        -TimestampServer $resolvedTimestampUrl
+    $msiFile = Get-Item -LiteralPath $msiFile.FullName
 }
 
 # 4. Generate releases\SHA256SUMS.txt (standard GNU sha256sum format, UTF-8 without BOM)

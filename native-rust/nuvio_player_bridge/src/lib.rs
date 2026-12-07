@@ -1,8 +1,10 @@
 #![allow(non_snake_case, non_camel_case_types)]
 
 mod capture_render;
+mod d3d_interop;
 mod jni_abi;
 mod mpv;
+mod thumb_preview;
 mod win32;
 
 use std::collections::VecDeque;
@@ -488,6 +490,7 @@ struct WindowsMpvPlayer {
 
     mpv_state: Mutex<MpvState>,
     capture_renderer: Mutex<Option<capture_render::CaptureRenderWorker>>,
+    thumb_preview: Arc<thumb_preview::ThumbPreviewManager>,
     event_thread: Mutex<Option<JoinHandle<()>>>,
     stopping: AtomicBool,
     shutting_down: AtomicBool,
@@ -659,6 +662,16 @@ impl WindowsMpvPlayer {
             0.0
         };
         let is_local_p2p = classify_source_kind(&cfg.source_url) == SourceKind::LocalLoopbackHttp;
+        let thumb_headers = if cfg.header_lines.is_empty() {
+            String::new()
+        } else {
+            format_http_header_fields(&cfg.header_lines)
+        };
+        let thumb_preview = thumb_preview::ThumbPreviewManager::new(
+            cfg.source_url.clone(),
+            thumb_headers,
+            cfg.lavf_options.clone(),
+        );
 
         let player = Arc::new(Self {
             host_hwnd: Mutex::new(cfg.host_hwnd),
@@ -673,6 +686,7 @@ impl WindowsMpvPlayer {
                 applied_video_filter: String::new(),
             }),
             capture_renderer: Mutex::new(None),
+            thumb_preview,
             event_thread: Mutex::new(None),
             stopping: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
@@ -1274,6 +1288,7 @@ impl WindowsMpvPlayer {
         }));
 
         self.stopping.store(true, Ordering::SeqCst);
+        self.thumb_preview.shutdown();
         if let Ok(st) = self.mpv_state.lock() {
             if !st.mpv.is_null() {
                 if let Ok(api) = mpv_api() {
@@ -1760,6 +1775,44 @@ impl WindowsMpvPlayer {
             worker.shared_handle()
         };
         shared.wait_for_frame(last_seq, timeout_ms) as i64
+    }
+
+    fn enable_zero_copy_capture(&self, dxgi_adapter_ptr: usize) -> bool {
+        let Ok(cr) = self.capture_renderer.lock() else {
+            return false;
+        };
+        let Some(ref worker) = *cr else {
+            return false;
+        };
+        worker.enable_zero_copy(dxgi_adapter_ptr)
+    }
+
+    fn disable_zero_copy_capture(&self) {
+        if let Ok(cr) = self.capture_renderer.lock() {
+            if let Some(ref worker) = *cr {
+                worker.disable_zero_copy();
+            }
+        }
+    }
+
+    fn is_zero_copy_capture_active(&self) -> bool {
+        let Ok(cr) = self.capture_renderer.lock() else {
+            return false;
+        };
+        let Some(ref worker) = *cr else {
+            return false;
+        };
+        worker.is_zero_copy_active()
+    }
+
+    fn get_zero_copy_frame_meta(&self, last_seq: u64) -> (i64, capture_render::SharedGpuFrameMeta) {
+        let Ok(cr) = self.capture_renderer.lock() else {
+            return (-1, capture_render::SharedGpuFrameMeta::default());
+        };
+        let Some(ref worker) = *cr else {
+            return (-1, capture_render::SharedGpuFrameMeta::default());
+        };
+        worker.get_zero_copy_frame(last_seq)
     }
 
     fn audio_tracks_json(&self) -> String {
@@ -2964,6 +3017,127 @@ pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativeP
         return 0;
     };
     p.wait_for_capture_frame(lastSeq.max(0) as u64, timeoutMs)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_enableZeroCopyCapture(
+    _env: *mut JNIEnv,
+    _obj: JObject,
+    handle: JLong,
+    dxgiAdapterPtr: JLong,
+) -> JBoolean {
+    let Some(p) = borrow_player(handle) else {
+        return JNI_FALSE;
+    };
+    if p.enable_zero_copy_capture(dxgiAdapterPtr.max(0) as usize) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_disableZeroCopyCapture(
+    _env: *mut JNIEnv,
+    _obj: JObject,
+    handle: JLong,
+) {
+    if let Some(p) = borrow_player(handle) {
+        p.disable_zero_copy_capture();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_isZeroCopyCaptureActive(
+    _env: *mut JNIEnv,
+    _obj: JObject,
+    handle: JLong,
+) -> JBoolean {
+    let Some(p) = borrow_player(handle) else {
+        return JNI_FALSE;
+    };
+    if p.is_zero_copy_capture_active() {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_getZeroCopyFrameMeta(
+    env: *mut JNIEnv,
+    _obj: JObject,
+    handle: JLong,
+    lastSeq: JLong,
+    outMeta: JLongArray,
+) -> JLong {
+    let Some(p) = borrow_player(handle) else {
+        return -1;
+    };
+    let (res, meta) = p.get_zero_copy_frame_meta(lastSeq.max(0) as u64);
+    if !outMeta.is_null() && res > 0 {
+        set_long_array_region(
+            env,
+            outMeta,
+            &[
+                meta.nt_handle as JLong,
+                meta.width as JLong,
+                meta.height as JLong,
+                meta.slot_idx as JLong,
+                meta.generation as JLong,
+            ],
+        );
+    }
+    res
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_openSharedD3d12Resource(
+    _env: *mut JNIEnv,
+    _obj: JObject,
+    d3d12DevicePtr: JLong,
+    ntHandle: JLong,
+) -> JLong {
+    d3d_interop::open_shared_d3d12_resource(
+        d3d12DevicePtr.max(0) as usize,
+        ntHandle.max(0) as usize,
+    ) as JLong
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_releaseNativeComObject(
+    _env: *mut JNIEnv,
+    _obj: JObject,
+    comPtr: JLong,
+) {
+    if comPtr > 0 {
+        d3d_interop::com_release(comPtr as usize as *mut c_void);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_renderSeekThumbnail(
+    _env: *mut JNIEnv,
+    _obj: JObject,
+    handle: JLong,
+    positionMs: JLong,
+    width: JInt,
+    height: JInt,
+    dstAddress: JLong,
+) -> JBoolean {
+    let Some(p) = borrow_player(handle) else {
+        return JNI_FALSE;
+    };
+    if dstAddress <= 0 {
+        return JNI_FALSE;
+    }
+    if p.thumb_preview
+        .request_thumbnail(positionMs, width, height, dstAddress as usize as *mut u8)
+    {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
 }
 
 #[no_mangle]

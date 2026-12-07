@@ -2404,6 +2404,23 @@ JNIEXPORT jlong JNICALL NP(copyCaptureFrame)(JNIEnv *, jobject, jlong, jlong, jl
 JNIEXPORT jlong JNICALL NP(nativeWaitForCaptureFrame)(JNIEnv *, jobject, jlong, jlong, jint) {
     return 0;
 }
+JNIEXPORT jboolean JNICALL NP(enableZeroCopyCapture)(JNIEnv *, jobject, jlong, jlong) {
+    return JNI_FALSE;
+}
+JNIEXPORT void JNICALL NP(disableZeroCopyCapture)(JNIEnv *, jobject, jlong) {}
+JNIEXPORT jboolean JNICALL NP(isZeroCopyCaptureActive)(JNIEnv *, jobject, jlong) {
+    return JNI_FALSE;
+}
+JNIEXPORT jlong JNICALL NP(getZeroCopyFrameMeta)(JNIEnv *, jobject, jlong, jlong, jlongArray) {
+    return -1;
+}
+JNIEXPORT jlong JNICALL NP(openSharedD3d12Resource)(JNIEnv *, jobject, jlong, jlong) {
+    return 0;
+}
+JNIEXPORT void JNICALL NP(releaseNativeComObject)(JNIEnv *, jobject, jlong) {}
+JNIEXPORT jboolean JNICALL NP(renderSeekThumbnail)(JNIEnv *, jobject, jlong, jlong, jint, jint, jlong) {
+    return JNI_FALSE;
+}
 
 #undef NP
 } // extern "C"

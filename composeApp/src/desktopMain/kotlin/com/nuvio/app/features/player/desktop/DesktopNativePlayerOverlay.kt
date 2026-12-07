@@ -16,6 +16,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -76,9 +77,17 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.asComposeImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import org.jetbrains.skia.Bitmap
+import org.jetbrains.skia.ColorAlphaType
+import org.jetbrains.skia.ColorInfo
+import org.jetbrains.skia.ColorSpace
+import org.jetbrains.skia.ColorType
+import org.jetbrains.skia.ImageInfo
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -1153,6 +1162,12 @@ private fun DesktopNativePlayerOverlayContent(
                     fillFallback = parsePlayerCssColor(state.themeTimelineFillColor, Color.White),
                     trackColor = parsePlayerCssColor(state.themeTimelineTrackColor, Color.White.copy(alpha = 0.24f)),
                     bufferColor = Color(0xFFD8DCE4).copy(alpha = 0.54f),
+                    sourceKey = "${controller.seekThumbnailSessionKey}|${state.durationMs}",
+                    requestThumbnail = if (!isInPip && DesktopHostOs.current == DesktopHostOs.WINDOWS && effectiveDurationMs > 0L) {
+                        { targetMs -> fetchSeekPreviewThumbnailFrame(controller, targetMs) }
+                    } else {
+                        null
+                    },
                     onScrubStartOrMove = { targetMs ->
                         noteActivity()
                         isScrubbing = true
@@ -1615,6 +1630,95 @@ private fun BottomMetadataBlock(
     }
 }
 
+private const val SeekThumbWidthPx = 240
+private const val SeekThumbHeightPx = 135
+internal const val SeekThumbBucketMs = 5_000L
+internal const val SeekThumbCacheMaxEntries = 24
+
+internal class SeekThumbnailFrame(
+    val bitmap: Bitmap,
+    val image: ImageBitmap,
+) {
+    fun close() {
+        runCatching {
+            if (!bitmap.isClosed) bitmap.close()
+        }
+    }
+}
+
+internal class SeekThumbnailCache<T>(
+    private val maxEntries: Int = SeekThumbCacheMaxEntries,
+    val bucketMs: Long = SeekThumbBucketMs,
+    private val onEvict: (T) -> Unit = {},
+) {
+    private val map = LinkedHashMap<Long, T>(maxEntries + 8, 0.75f, true)
+
+    fun quantize(positionMs: Long): Long =
+        (positionMs.coerceAtLeast(0L) / bucketMs) * bucketMs
+
+    @Synchronized
+    fun get(bucketKeyMs: Long): T? = map[bucketKeyMs]
+
+    @Synchronized
+    fun put(bucketKeyMs: Long, value: T) {
+        val previous = map.put(bucketKeyMs, value)
+        if (previous != null && previous !== value) {
+            onEvict(previous)
+        }
+        while (map.size > maxEntries) {
+            val eldestKey = map.entries.firstOrNull()?.key ?: break
+            val removed = map.remove(eldestKey)
+            if (removed != null) {
+                onEvict(removed)
+            }
+        }
+    }
+
+    @Synchronized
+    fun clear() {
+        val values = map.values.toList()
+        map.clear()
+        values.forEach(onEvict)
+    }
+
+    @Synchronized
+    fun size(): Int = map.size
+}
+
+private suspend fun fetchSeekPreviewThumbnailFrame(
+    controller: NativePlayerController,
+    positionMs: Long,
+): SeekThumbnailFrame? = withContext(Dispatchers.IO) {
+    if (controller.isReleasing || positionMs < 0L) return@withContext null
+    val bitmap = Bitmap()
+    val info = ImageInfo(
+        ColorInfo(ColorType.BGRA_8888, ColorAlphaType.OPAQUE, ColorSpace.sRGB),
+        SeekThumbWidthPx,
+        SeekThumbHeightPx,
+    )
+    if (!bitmap.allocPixels(info)) {
+        bitmap.close()
+        return@withContext null
+    }
+    val addr = bitmap.peekPixels()?.addr ?: 0L
+    if (addr == 0L) {
+        bitmap.close()
+        return@withContext null
+    }
+    val ok = controller.renderSeekThumbnail(
+        positionMs = positionMs,
+        width = SeekThumbWidthPx,
+        height = SeekThumbHeightPx,
+        dstAddress = addr,
+    )
+    if (!ok || bitmap.isClosed) {
+        bitmap.close()
+        return@withContext null
+    }
+    bitmap.notifyPixelsChanged()
+    SeekThumbnailFrame(bitmap = bitmap, image = bitmap.asComposeImageBitmap())
+}
+
 @Composable
 private fun SegmentedChapterSeekBar(
     positionMs: Long,
@@ -1625,6 +1729,8 @@ private fun SegmentedChapterSeekBar(
     fillFallback: Color,
     trackColor: Color,
     bufferColor: Color,
+    sourceKey: String = "",
+    requestThumbnail: (suspend (Long) -> SeekThumbnailFrame?)? = null,
     onScrubStartOrMove: (Long) -> Unit,
     onScrubCommit: (Long) -> Unit,
 ) {
@@ -1649,39 +1755,107 @@ private fun SegmentedChapterSeekBar(
         animationSpec = tween(160, easing = PlayerEaseOut),
     )
 
+    val thumbCache = remember(sourceKey) {
+        SeekThumbnailCache<SeekThumbnailFrame>(onEvict = { it.close() })
+    }
+    var hoveredThumb by remember(sourceKey) { mutableStateOf<SeekThumbnailFrame?>(null) }
+    DisposableEffect(sourceKey, thumbCache) {
+        onDispose {
+            hoveredThumb = null
+            thumbCache.clear()
+        }
+    }
+
     fun xToMs(x: Float): Long =
         ((x / widthPx.coerceAtLeast(1f)).coerceIn(0f, 1f) * safeDuration).roundToLong()
 
+    val showTooltip = hoverX >= 0f && durationMs > 0L
+    val hoverMs = xToMs(lastTooltipHoverX)
+    val bucketMs = thumbCache.quantize(hoverMs)
+
+    LaunchedEffect(sourceKey, showTooltip, bucketMs, requestThumbnail) {
+        if (!showTooltip || requestThumbnail == null) {
+            if (!showTooltip) hoveredThumb = null
+            return@LaunchedEffect
+        }
+        val cached = thumbCache.get(bucketMs)
+        if (cached != null && !cached.bitmap.isClosed) {
+            hoveredThumb = cached
+            return@LaunchedEffect
+        }
+        delay(140L)
+        val fetched = requestThumbnail(bucketMs)
+        if (fetched != null && !fetched.bitmap.isClosed) {
+            thumbCache.put(bucketMs, fetched)
+            hoveredThumb = fetched
+        }
+    }
+
     Box(modifier = Modifier.fillMaxWidth()) {
-        // Hover timestamp & chapter tooltip
-        val showTooltip = hoverX >= 0f && durationMs > 0L
+        // Hover thumbnail card (when available) + timestamp & chapter tooltip
         val tooltipDensity = LocalDensity.current
-        val centerOffsetPx = (lastTooltipHoverX - with(tooltipDensity) { 48.dp.toPx() })
-            .coerceIn(0f, (widthPx - with(tooltipDensity) { 104.dp.toPx() }).coerceAtLeast(0f))
+        val activeThumb = hoveredThumb?.takeIf { !it.bitmap.isClosed }
+        val cardWidthDp = if (activeThumb != null) 204.dp else 104.dp
+        val halfWidthDp = if (activeThumb != null) 102.dp else 48.dp
+        val yOffsetDp = if (activeThumb != null) (-146).dp else (-32).dp
+        val centerOffsetPx = (lastTooltipHoverX - with(tooltipDensity) { halfWidthDp.toPx() })
+            .coerceIn(0f, (widthPx - with(tooltipDensity) { cardWidthDp.toPx() }).coerceAtLeast(0f))
         AnimatedVisibility(
             visible = showTooltip,
             enter = fadeIn(tween(140, easing = PlayerEaseOut)) +
                 scaleIn(tween(140, easing = PlayerEaseOut), initialScale = 0.92f),
             exit = fadeOut(tween(120, easing = PlayerEaseOut)),
             modifier = Modifier.offset {
-                IntOffset(centerOffsetPx.roundToInt(), with(tooltipDensity) { (-32).dp.roundToPx() })
+                IntOffset(centerOffsetPx.roundToInt(), with(tooltipDensity) { yOffsetDp.roundToPx() })
             },
         ) {
-            val hoverMs = xToMs(lastTooltipHoverX)
             val hoverChapter = chapters.lastOrNull { it.startMs <= hoverMs }?.title.orEmpty()
             val label = if (hoverChapter.isNotBlank()) {
                 "${formatClockDuration(hoverMs)} · $hoverChapter"
             } else {
                 formatClockDuration(hoverMs)
             }
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xFF14151B).copy(alpha = 0.92f))
-                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            ) {
-                Text(label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+            if (activeThumb != null) {
+                Column(
+                    modifier = Modifier
+                        .width(204.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF14151B).copy(alpha = 0.96f))
+                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
+                        .padding(4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Image(
+                        bitmap = activeThumb.image,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .width(196.dp)
+                            .height(110.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(Color.Black),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = label,
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF14151B).copy(alpha = 0.92f))
+                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text(label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                }
             }
         }
 

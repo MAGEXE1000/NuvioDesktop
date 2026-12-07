@@ -86,4 +86,33 @@ class DesktopNativePlayerOverlayTest {
             ),
         )
     }
+
+    @Test
+    fun `seek thumbnail cache quantizes to 5s buckets and evicts LRU entries cleanly`() {
+        val evicted = mutableListOf<String>()
+        val cache = SeekThumbnailCache<String>(
+            maxEntries = 3,
+            bucketMs = 5_000L,
+            onEvict = { evicted.add(it) },
+        )
+        assertEquals(0L, cache.quantize(0L))
+        assertEquals(0L, cache.quantize(4_999L))
+        assertEquals(5_000L, cache.quantize(5_000L))
+        assertEquals(10_000L, cache.quantize(14_500L))
+
+        cache.put(0L, "f0")
+        cache.put(5_000L, "f5")
+        cache.put(10_000L, "f10")
+        // Access 0s so 5s becomes least-recently used
+        assertEquals("f0", cache.get(0L))
+
+        cache.put(15_000L, "f15")
+        assertEquals(3, cache.size())
+        assertEquals(listOf("f5"), evicted)
+        assertEquals(null, cache.get(5_000L))
+
+        cache.clear()
+        assertEquals(0, cache.size())
+        assertEquals(setOf("f5", "f10", "f0", "f15"), evicted.toSet())
+    }
 }

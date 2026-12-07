@@ -3296,3 +3296,72 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_nativeWaitForCaptu
 ) {
     return 0;
 }
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_enableZeroCopyCapture(
+    JNIEnv *,
+    jobject,
+    jlong,
+    jlong
+) {
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_disableZeroCopyCapture(
+    JNIEnv *,
+    jobject,
+    jlong
+) {
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_isZeroCopyCaptureActive(
+    JNIEnv *,
+    jobject,
+    jlong
+) {
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_getZeroCopyFrameMeta(
+    JNIEnv *,
+    jobject,
+    jlong,
+    jlong,
+    jlongArray
+) {
+    return -1;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_openSharedD3d12Resource(
+    JNIEnv *,
+    jobject,
+    jlong,
+    jlong
+) {
+    return 0;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_releaseNativeComObject(
+    JNIEnv *,
+    jobject,
+    jlong
+) {
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_renderSeekThumbnail(
+    JNIEnv *,
+    jobject,
+    jlong,
+    jlong,
+    jint,
+    jint,
+    jlong
+) {
+    return JNI_FALSE;
+}

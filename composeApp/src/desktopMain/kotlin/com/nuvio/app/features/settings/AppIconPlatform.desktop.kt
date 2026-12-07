@@ -5,7 +5,6 @@ import com.nuvio.app.core.storage.DesktopStorage
 import com.nuvio.app.core.nativeopt.WindowsRustCore
 import com.nuvio.app.features.player.desktop.AwtNativeViewResolver
 import com.nuvio.app.features.player.desktop.DesktopHostOs
-import com.nuvio.app.DesktopSingleInstanceManager
 import java.awt.Window
 import java.awt.image.BufferedImage
 import java.nio.file.Files
@@ -15,11 +14,10 @@ import javax.imageio.ImageIO
 import javax.swing.SwingUtilities
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlin.system.exitProcess
 
 internal actual object AppIconPlatform {
     actual val isSupported: Boolean = true
-    actual val requiresCloseConfirmation: Boolean = true
+    actual val requiresCloseConfirmation: Boolean = DesktopHostOs.current == DesktopHostOs.MACOS
 
     private val store = DesktopStorage.store("nuvio_app_icon")
     private const val selectedIconKey = "selected_icon"
@@ -42,7 +40,7 @@ internal actual object AppIconPlatform {
                         ?: WindowsAppShortcutIconUpdater.extractIconFile(option)
                 }
                 val awtIcons = withContext(Dispatchers.IO) { loadWindowIconImages(option) }
-                SwingUtilities.invokeLater {
+                val applyOnEdt = Runnable {
                     Window.getWindows().forEach { win ->
                         if (win.isDisplayable) {
                             if (awtIcons.isNotEmpty()) {
@@ -59,7 +57,13 @@ internal actual object AppIconPlatform {
                         }
                     }
                 }
-                restartWindowsApp()
+                withContext(Dispatchers.IO) {
+                    if (SwingUtilities.isEventDispatchThread()) {
+                        applyOnEdt.run()
+                    } else {
+                        runCatching { SwingUtilities.invokeAndWait(applyOnEdt) }
+                    }
+                }
             }
             DesktopHostOs.MACOS -> {
                 MacAppIconUpdater.updateAsync(option) {
@@ -120,22 +124,5 @@ internal actual object AppIconPlatform {
         return candidates.firstOrNull {
             Files.isRegularFile(it) && it.fileName.toString().equals("Nuvio.exe", ignoreCase = true)
         } ?: candidates.firstOrNull(Files::isRegularFile)
-    }
-
-    private fun restartWindowsApp() {
-        Thread({
-            runCatching {
-                Thread.sleep(350)
-                val launcher = resolveWindowsLauncherPath() ?: return@runCatching
-                // Release single-instance lock BEFORE spawning the new process so the relaunched
-                // Nuvio.exe acquires ownership immediately instead of exiting into this dying PID.
-                DesktopSingleInstanceManager.release()
-                ProcessBuilder(launcher.toString()).start()
-                exitProcess(0)
-            }
-        }, "Nuvio Windows app restart").apply {
-            isDaemon = false
-            start()
-        }
     }
 }

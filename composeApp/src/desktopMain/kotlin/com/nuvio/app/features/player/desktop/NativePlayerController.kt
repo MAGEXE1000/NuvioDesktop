@@ -147,6 +147,8 @@ internal class NativePlayerController(
     private var requestedCaptureWidth: Int = 0
     @Volatile
     private var requestedCaptureHeight: Int = 0
+    @Volatile
+    private var pendingZeroCopyAdapterPtr: Long? = null
     val volumeLevel: Float
         get() = currentVolumeLevel
 
@@ -181,6 +183,47 @@ internal class NativePlayerController(
         return runCatching {
             NativePlayerBridge.waitForCaptureFrame(current, lastSeq, timeoutMs)
         }.getOrDefault(0L)
+    }
+
+    fun enableZeroCopyCapture(dxgiAdapterPtr: Long): Boolean {
+        pendingZeroCopyAdapterPtr = dxgiAdapterPtr
+        val current = handle.takeIf { it != 0L } ?: return false
+        return runCatching {
+            NativePlayerBridge.enableZeroCopyCapture(current, dxgiAdapterPtr)
+        }.getOrDefault(false)
+    }
+
+    fun disableZeroCopyCapture() {
+        pendingZeroCopyAdapterPtr = null
+        val current = handle.takeIf { it != 0L } ?: return
+        runCatching { NativePlayerBridge.disableZeroCopyCapture(current) }
+    }
+
+    fun isZeroCopyCaptureActive(): Boolean {
+        val current = handle.takeIf { it != 0L } ?: return false
+        return runCatching {
+            NativePlayerBridge.isZeroCopyCaptureActive(current)
+        }.getOrDefault(false)
+    }
+
+    fun getZeroCopyFrameMeta(lastSeq: Long, outMeta: LongArray): Long {
+        val current = handle.takeIf { it != 0L } ?: return -1L
+        return runCatching {
+            NativePlayerBridge.getZeroCopyFrameMeta(current, lastSeq, outMeta)
+        }.getOrDefault(-1L)
+    }
+
+    val seekThumbnailSessionKey: Long
+        get() = handle
+
+    fun renderSeekThumbnail(positionMs: Long, width: Int, height: Int, dstAddress: Long): Boolean {
+        val current = handle.takeIf { it != 0L } ?: return false
+        if (current == 0L || dstAddress == 0L || width < 32 || height < 32 || positionMs < 0L) {
+            return false
+        }
+        return runCatching {
+            NativePlayerBridge.renderSeekThumbnail(current, positionMs, width, height, dstAddress)
+        }.getOrDefault(false)
     }
 
     /**
@@ -540,6 +583,9 @@ internal class NativePlayerController(
                         val capH = requestedCaptureHeight
                         if (capW >= 16 && capH >= 16) {
                             runCatching { NativePlayerBridge.setCaptureTargetSize(created, capW, capH) }
+                        }
+                        pendingZeroCopyAdapterPtr?.let { adapterPtr ->
+                            runCatching { NativePlayerBridge.enableZeroCopyCapture(created, adapterPtr) }
                         }
                     }
                 }.onFailure { error ->
@@ -1637,7 +1683,8 @@ internal class NativePlayerController(
         val p2pPeersText = p2p?.let { "${it.seeds} seeds / ${it.peers} peers" }.orEmpty()
         val streamingModeLabel = when {
             DesktopHostOs.current != DesktopHostOs.WINDOWS -> "Native"
-            PlayerSettingsRepository.uiState.value.streamingFriendlyMode -> "Screen-Share (Direct3D)"
+            isZeroCopyCaptureActive() -> "Screen-Share (Direct3D Zero-Copy)"
+            PlayerSettingsRepository.uiState.value.streamingFriendlyMode -> "Screen-Share (Direct3D PBO)"
             else -> "Native HDR"
         }
         return DesktopPlayerLiveStats(

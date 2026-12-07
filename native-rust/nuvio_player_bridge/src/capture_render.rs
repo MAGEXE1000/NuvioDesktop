@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+use crate::d3d_interop::D3d11WglInterop;
 
 use crate::mpv::{
     mpv_api, MpvHandle, MpvOpenGlFbo, MpvOpenGlInitParams, MpvRenderContext, MpvRenderParam,
@@ -24,6 +26,8 @@ use crate::win32::{
 
 const MAX_CAPTURE_WIDTH: i32 = 1920;
 const MAX_CAPTURE_HEIGHT: i32 = 1080;
+const MAX_ZEROCOPY_CAPTURE_WIDTH: i32 = 3840;
+const MAX_ZEROCOPY_CAPTURE_HEIGHT: i32 = 2160;
 const MIN_CAPTURE_SIDE: i32 = 16;
 const DEFAULT_COMPOSE_CAPTURE_WIDTH: i32 = 1280;
 const DEFAULT_COMPOSE_CAPTURE_HEIGHT: i32 = 720;
@@ -96,11 +100,28 @@ struct FrameBuffer {
     seq: u64,
 }
 
+#[derive(Default, Copy, Clone)]
+pub struct SharedGpuFrameMeta {
+    pub seq: u64,
+    pub slot_idx: i32,
+    pub width: i32,
+    pub height: i32,
+    pub generation: u64,
+    pub nt_handle: usize,
+}
+
 pub struct CaptureRenderShared {
     front_frame: Mutex<FrameBuffer>,
+    gpu_frame: Mutex<SharedGpuFrameMeta>,
     desired_size: AtomicU64,
+    next_seq_alloc: AtomicU64,
     frame_seq: AtomicU64,
+    gpu_frame_seq: AtomicU64,
     compose_mode: AtomicBool,
+    d3d12_adapter_ptr: AtomicUsize,
+    zero_copy_requested: AtomicBool,
+    zero_copy_active: AtomicBool,
+    zero_copy_failed: AtomicBool,
     wake_signal: Arc<(Mutex<bool>, Condvar)>,
     frame_ready: (Mutex<u64>, Condvar),
     stopping: AtomicBool,
@@ -111,17 +132,36 @@ impl CaptureRenderShared {
         let packed = pack_size(initial_w, initial_h);
         Arc::new(Self {
             front_frame: Mutex::new(FrameBuffer::default()),
+            gpu_frame: Mutex::new(SharedGpuFrameMeta::default()),
             desired_size: AtomicU64::new(packed),
+            next_seq_alloc: AtomicU64::new(0),
             frame_seq: AtomicU64::new(0),
+            gpu_frame_seq: AtomicU64::new(0),
             compose_mode: AtomicBool::new(compose_mode),
+            d3d12_adapter_ptr: AtomicUsize::new(0),
+            zero_copy_requested: AtomicBool::new(false),
+            zero_copy_active: AtomicBool::new(false),
+            zero_copy_failed: AtomicBool::new(false),
             wake_signal: Arc::new((Mutex::new(true), Condvar::new())),
             frame_ready: (Mutex::new(0), Condvar::new()),
             stopping: AtomicBool::new(false),
         })
     }
 
+    fn alloc_seq(&self) -> u64 {
+        self.next_seq_alloc.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn current_active_seq(&self) -> u64 {
+        if self.zero_copy_active.load(Ordering::Acquire) {
+            self.gpu_frame_seq.load(Ordering::Acquire)
+        } else {
+            self.frame_seq.load(Ordering::Acquire)
+        }
+    }
+
     pub fn wait_for_frame(&self, last_seq: u64, timeout_ms: i32) -> u64 {
-        let cur = self.frame_seq.load(Ordering::Acquire);
+        let cur = self.current_active_seq();
         if self.stopping.load(Ordering::Acquire) || (cur != 0 && cur != last_seq) {
             return cur;
         }
@@ -130,7 +170,7 @@ impl CaptureRenderShared {
         if let Ok(mut guard) = m.lock() {
             let deadline = std::time::Instant::now() + wait_dur;
             loop {
-                let latest = self.frame_seq.load(Ordering::Acquire);
+                let latest = self.current_active_seq();
                 if self.stopping.load(Ordering::Acquire) || (latest != 0 && latest != last_seq) {
                     return latest;
                 }
@@ -142,14 +182,14 @@ impl CaptureRenderShared {
                     Ok((next_guard, res)) => {
                         guard = next_guard;
                         if res.timed_out() {
-                            return self.frame_seq.load(Ordering::Acquire);
+                            return self.current_active_seq();
                         }
                     }
-                    Err(_) => return self.frame_seq.load(Ordering::Acquire),
+                    Err(_) => return self.current_active_seq(),
                 }
             }
         }
-        self.frame_seq.load(Ordering::Acquire)
+        self.current_active_seq()
     }
 
     fn signal_frame_ready(&self, seq: u64) {
@@ -417,6 +457,7 @@ struct OffscreenGl {
     pbo_write_idx: usize,
     pbo_primed: bool,
     pbo_pending_flush: bool,
+    d3d_interop: Option<D3d11WglInterop>,
     _proc_ctx: Box<GlProcCtx>,
 }
 
@@ -580,6 +621,7 @@ impl OffscreenGl {
             pbo_write_idx: 0,
             pbo_primed: false,
             pbo_pending_flush: false,
+            d3d_interop: None,
             _proc_ctx: proc_ctx,
         };
         Ok((state, proc_ctx_ptr))
@@ -786,6 +828,10 @@ impl OffscreenGl {
 
     unsafe fn destroy(&mut self) {
         let _ = (self.wgl_make_current)(self.dummy_dc, self.hglrc);
+        if let Some(ref mut interop) = self.d3d_interop {
+            interop.destroy();
+        }
+        self.d3d_interop = None;
         if self.pbos[0] != 0 || self.pbos[1] != 0 {
             if let Some(del_bufs) = self.gl_delete_buffers {
                 del_bufs(2, self.pbos.as_ptr());
@@ -901,10 +947,64 @@ impl CaptureRenderWorker {
     pub fn set_compose_mode(&self, enabled: bool) {
         self.shared.compose_mode.store(enabled, Ordering::Release);
         if !enabled {
+            self.disable_zero_copy();
             unsafe {
                 InvalidateRect(self.cont_hwnd as Hwnd, ptr::null(), 0);
             }
+        } else {
+            self.shared.signal_wake();
         }
+    }
+
+    pub fn enable_zero_copy(&self, dxgi_adapter_ptr: usize) -> bool {
+        if self.shared.stopping.load(Ordering::Acquire) || self.shared.zero_copy_failed.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.shared.compose_mode.load(Ordering::Acquire) {
+            return false;
+        }
+        self.shared.d3d12_adapter_ptr.store(dxgi_adapter_ptr, Ordering::Release);
+        self.shared.zero_copy_requested.store(true, Ordering::Release);
+        self.shared.signal_wake();
+        true
+    }
+
+    pub fn disable_zero_copy(&self) {
+        self.shared.zero_copy_failed.store(true, Ordering::Release);
+        self.shared.zero_copy_requested.store(false, Ordering::Release);
+        self.shared.zero_copy_active.store(false, Ordering::Release);
+        self.shared.signal_wake();
+        let seq = self.shared.current_active_seq();
+        self.shared.signal_frame_ready(seq);
+    }
+
+    pub fn is_zero_copy_active(&self) -> bool {
+        self.shared.zero_copy_active.load(Ordering::Acquire)
+            && !self.shared.zero_copy_failed.load(Ordering::Acquire)
+    }
+
+    /// Returns:
+    /// - `-1`: zero-copy mode is not active (caller should use PBO `copy_front_frame`)
+    /// - `0`: no new frame since `last_seq`
+    /// - `> 0`: new frame seq (metadata populated)
+    pub fn get_zero_copy_frame(&self, last_seq: u64) -> (i64, SharedGpuFrameMeta) {
+        if !self.is_zero_copy_active() {
+            return (-1, SharedGpuFrameMeta::default());
+        }
+        let cur = self.shared.gpu_frame_seq.load(Ordering::Acquire);
+        if cur == 0 || cur == last_seq {
+            return (0, SharedGpuFrameMeta::default());
+        }
+        let Ok(gpu) = self.shared.gpu_frame.lock() else {
+            return (0, SharedGpuFrameMeta::default());
+        };
+        if gpu.seq == 0 || gpu.nt_handle == 0 || gpu.width <= 0 || gpu.height <= 0 {
+            return (0, SharedGpuFrameMeta::default());
+        }
+        if gpu.seq == last_seq {
+            return (0, *gpu);
+        }
+        (gpu.seq as i64, *gpu)
     }
 
     /// Copies the newest rendered BGRA top-down frame into `dst_ptr`.
@@ -952,7 +1052,7 @@ impl CaptureRenderWorker {
     pub fn stop_and_join(&mut self) {
         self.shared.stopping.store(true, Ordering::SeqCst);
         self.shared.signal_wake();
-        self.shared.signal_frame_ready(self.shared.frame_seq.load(Ordering::Acquire));
+        self.shared.signal_frame_ready(self.shared.current_active_seq());
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -1070,11 +1170,12 @@ impl CaptureRenderWorker {
         let mut back_pixels: Vec<u8> = Vec::new();
         let mut last_rendered_size: (i32, i32) = (0, 0);
         let mut gl_consecutive_failures: u32 = 0;
+        let mut was_zero_copy = false;
         let sw_fmt = CString::new("bgr0").expect("static");
 
         while !shared.stopping.load(Ordering::SeqCst) {
             let has_pending_pbo = match &backend {
-                RenderBackend::OpenGl(gl) => gl.pbo_pending_flush,
+                RenderBackend::OpenGl(gl) => gl.pbo_pending_flush && !shared.zero_copy_active.load(Ordering::Acquire),
                 RenderBackend::Software => false,
             };
             {
@@ -1107,16 +1208,39 @@ impl CaptureRenderWorker {
             }
 
             let update_flags = unsafe { rc_update(rctx) };
-            let (raw_w, raw_h) = unpack_size(shared.desired_size.load(Ordering::SeqCst));
-            let (render_w, render_h) =
-                compute_capture_render_size(raw_w, raw_h, MAX_CAPTURE_WIDTH, MAX_CAPTURE_HEIGHT);
-            let size_changed = (render_w, render_h) != last_rendered_size;
+            let wants_zero_copy = matches!(backend, RenderBackend::OpenGl(_))
+                && shared.compose_mode.load(Ordering::Acquire)
+                && shared.zero_copy_requested.load(Ordering::Acquire)
+                && !shared.zero_copy_failed.load(Ordering::Acquire);
 
-            if (update_flags & MPV_RENDER_UPDATE_FRAME) == 0 && !size_changed {
+            if !wants_zero_copy {
+                if let RenderBackend::OpenGl(ref mut gl) = backend {
+                    if let Some(ref mut interop) = gl.d3d_interop {
+                        unsafe {
+                            let _ = (gl.wgl_make_current)(gl.dummy_dc, gl.hglrc);
+                            interop.destroy();
+                        }
+                        gl.d3d_interop = None;
+                    }
+                }
+                shared.zero_copy_active.store(false, Ordering::Release);
+            }
+
+            let (raw_w, raw_h) = unpack_size(shared.desired_size.load(Ordering::SeqCst));
+            let (max_w, max_h) = if wants_zero_copy {
+                (MAX_ZEROCOPY_CAPTURE_WIDTH, MAX_ZEROCOPY_CAPTURE_HEIGHT)
+            } else {
+                (MAX_CAPTURE_WIDTH, MAX_CAPTURE_HEIGHT)
+            };
+            let (render_w, render_h) = compute_capture_render_size(raw_w, raw_h, max_w, max_h);
+            let size_changed = (render_w, render_h) != last_rendered_size;
+            let mode_changed = wants_zero_copy != was_zero_copy;
+
+            if (update_flags & MPV_RENDER_UPDATE_FRAME) == 0 && !size_changed && !mode_changed {
                 let flushed = unsafe {
                     if let RenderBackend::OpenGl(ref mut gl) = backend {
                         let (lw, lh) = last_rendered_size;
-                        lw > 0 && lh > 0 && gl.flush_pending_pbo(lw, lh, &mut back_pixels)
+                        !wants_zero_copy && lw > 0 && lh > 0 && gl.flush_pending_pbo(lw, lh, &mut back_pixels)
                     } else {
                         false
                     }
@@ -1124,11 +1248,7 @@ impl CaptureRenderWorker {
                 if flushed {
                     let (lw, lh) = last_rendered_size;
                     if let Ok(mut front) = shared.front_frame.lock() {
-                        let next_seq = shared
-                            .frame_seq
-                            .load(Ordering::Relaxed)
-                            .wrapping_add(1)
-                            .max(1);
+                        let next_seq = shared.alloc_seq();
                         std::mem::swap(&mut front.pixels, &mut back_pixels);
                         front.width = lw;
                         front.height = lh;
@@ -1147,54 +1267,155 @@ impl CaptureRenderWorker {
             }
 
             let mut rendered_ok = false;
+            let mut rendered_zero_copy = false;
             unsafe {
                 match &mut backend {
                     RenderBackend::OpenGl(gl) => {
                         let _ = (gl.wgl_make_current)(gl.dummy_dc, gl.hglrc);
-                        if let Ok(fbo) = gl.ensure_fbo(render_w, render_h) {
-                            let mut fbo_desc = MpvOpenGlFbo {
-                                fbo: fbo as c_int,
-                                w: render_w,
-                                h: render_h,
-                                internal_format: GL_RGBA8,
-                            };
-                            let mut flip_y: c_int = 0;
-                            let mut params = [
-                                MpvRenderParam {
-                                    param_type: MPV_RENDER_PARAM_OPENGL_FBO,
-                                    data: (&mut fbo_desc as *mut MpvOpenGlFbo).cast(),
-                                },
-                                MpvRenderParam {
-                                    param_type: MPV_RENDER_PARAM_FLIP_Y,
-                                    data: (&mut flip_y as *mut c_int).cast(),
-                                },
-                                MpvRenderParam {
-                                    param_type: MPV_RENDER_PARAM_INVALID,
-                                    data: ptr::null_mut(),
-                                },
-                            ];
-                            if rc_render(rctx, params.as_mut_ptr()) >= 0
-                                && gl.read_bgra(fbo, render_w, render_h, &mut back_pixels)
-                            {
-                                if let Some(swap_fn) = rc_swap {
-                                    swap_fn(rctx);
+                        if wants_zero_copy {
+                            if gl.d3d_interop.is_none() {
+                                let proc_ctx_ptr: *mut c_void = (&mut *gl._proc_ctx as *mut GlProcCtx).cast();
+                                match D3d11WglInterop::create(
+                                    shared.d3d12_adapter_ptr.load(Ordering::Acquire),
+                                    proc_ctx_ptr,
+                                    get_gl_proc,
+                                    gl.gl_gen_tex,
+                                    gl.gl_bind_tex,
+                                    gl.gl_tex_param,
+                                    gl.gl_del_tex,
+                                    gl.gl_gen_fb,
+                                    gl.gl_bind_fb,
+                                    gl.gl_fb_tex,
+                                    gl.gl_check_fb,
+                                    gl.gl_del_fb,
+                                    gl.gl_flush,
+                                ) {
+                                    Ok(interop) => {
+                                        gl.d3d_interop = Some(interop);
+                                        shared.zero_copy_active.store(true, Ordering::Release);
+                                    }
+                                    Err(_) => {
+                                        shared.zero_copy_failed.store(true, Ordering::Release);
+                                        shared.zero_copy_requested.store(false, Ordering::Release);
+                                        shared.zero_copy_active.store(false, Ordering::Release);
+                                    }
                                 }
-                                gl_consecutive_failures = 0;
-                                rendered_ok = true;
+                            }
+                            if let Some(ref mut interop) = gl.d3d_interop {
+                                match interop.render_into_next_slot(render_w, render_h, |gl_fbo| {
+                                    let mut fbo_desc = MpvOpenGlFbo {
+                                        fbo: gl_fbo as c_int,
+                                        w: render_w,
+                                        h: render_h,
+                                        internal_format: GL_RGBA8,
+                                    };
+                                    let mut flip_y: c_int = 0;
+                                    let mut params = [
+                                        MpvRenderParam {
+                                            param_type: MPV_RENDER_PARAM_OPENGL_FBO,
+                                            data: (&mut fbo_desc as *mut MpvOpenGlFbo).cast(),
+                                        },
+                                        MpvRenderParam {
+                                            param_type: MPV_RENDER_PARAM_FLIP_Y,
+                                            data: (&mut flip_y as *mut c_int).cast(),
+                                        },
+                                        MpvRenderParam {
+                                            param_type: MPV_RENDER_PARAM_INVALID,
+                                            data: ptr::null_mut(),
+                                        },
+                                    ];
+                                    rc_render(rctx, params.as_mut_ptr()) >= 0
+                                }) {
+                                    Ok((slot_idx, nt_handle, generation)) => {
+                                        if let Some(swap_fn) = rc_swap {
+                                            swap_fn(rctx);
+                                        }
+                                        let next_seq = shared.alloc_seq();
+                                        if let Ok(mut gpu) = shared.gpu_frame.lock() {
+                                            gpu.seq = next_seq;
+                                            gpu.slot_idx = slot_idx;
+                                            gpu.width = render_w;
+                                            gpu.height = render_h;
+                                            gpu.generation = generation;
+                                            gpu.nt_handle = nt_handle;
+                                            shared.zero_copy_active.store(true, Ordering::Release);
+                                            shared.gpu_frame_seq.store(next_seq, Ordering::Release);
+                                            shared.signal_frame_ready(next_seq);
+                                        }
+                                        gl_consecutive_failures = 0;
+                                        rendered_ok = true;
+                                        rendered_zero_copy = true;
+                                    }
+                                    Err(_) => {
+                                        interop.destroy();
+                                        gl.d3d_interop = None;
+                                        shared.zero_copy_failed.store(true, Ordering::Release);
+                                        shared.zero_copy_requested.store(false, Ordering::Release);
+                                        shared.zero_copy_active.store(false, Ordering::Release);
+                                    }
+                                }
+                            }
+                        }
+
+                        if !rendered_zero_copy && !shared.zero_copy_active.load(Ordering::Acquire) {
+                            let (pbo_w, pbo_h) = compute_capture_render_size(
+                                raw_w,
+                                raw_h,
+                                MAX_CAPTURE_WIDTH,
+                                MAX_CAPTURE_HEIGHT,
+                            );
+                            if let Ok(fbo) = gl.ensure_fbo(pbo_w, pbo_h) {
+                                let mut fbo_desc = MpvOpenGlFbo {
+                                    fbo: fbo as c_int,
+                                    w: pbo_w,
+                                    h: pbo_h,
+                                    internal_format: GL_RGBA8,
+                                };
+                                let mut flip_y: c_int = 0;
+                                let mut params = [
+                                    MpvRenderParam {
+                                        param_type: MPV_RENDER_PARAM_OPENGL_FBO,
+                                        data: (&mut fbo_desc as *mut MpvOpenGlFbo).cast(),
+                                    },
+                                    MpvRenderParam {
+                                        param_type: MPV_RENDER_PARAM_FLIP_Y,
+                                        data: (&mut flip_y as *mut c_int).cast(),
+                                    },
+                                    MpvRenderParam {
+                                        param_type: MPV_RENDER_PARAM_INVALID,
+                                        data: ptr::null_mut(),
+                                    },
+                                ];
+                                if rc_render(rctx, params.as_mut_ptr()) >= 0
+                                    && gl.read_bgra(fbo, pbo_w, pbo_h, &mut back_pixels)
+                                {
+                                    if let Some(swap_fn) = rc_swap {
+                                        swap_fn(rctx);
+                                    }
+                                    gl_consecutive_failures = 0;
+                                    last_rendered_size = (pbo_w, pbo_h);
+                                    rendered_ok = true;
+                                } else {
+                                    gl_consecutive_failures = gl_consecutive_failures.saturating_add(1);
+                                }
                             } else {
                                 gl_consecutive_failures = gl_consecutive_failures.saturating_add(1);
                             }
-                        } else {
-                            gl_consecutive_failures = gl_consecutive_failures.saturating_add(1);
                         }
                     }
                     RenderBackend::Software => {
-                        let needed = (render_w * render_h * 4) as usize;
+                        let (sw_w, sw_h) = compute_capture_render_size(
+                            raw_w,
+                            raw_h,
+                            MAX_CAPTURE_WIDTH,
+                            MAX_CAPTURE_HEIGHT,
+                        );
+                        let needed = (sw_w * sw_h * 4) as usize;
                         if back_pixels.len() != needed {
                             back_pixels.resize(needed, 0);
                         }
-                        let mut sz = [render_w, render_h];
-                        let mut stride: usize = (render_w * 4) as usize;
+                        let mut sz = [sw_w, sw_h];
+                        let mut stride: usize = (sw_w * 4) as usize;
                         let mut params = [
                             MpvRenderParam {
                                 param_type: MPV_RENDER_PARAM_SW_SIZE,
@@ -1221,6 +1442,7 @@ impl CaptureRenderWorker {
                             if let Some(swap_fn) = rc_swap {
                                 swap_fn(rctx);
                             }
+                            last_rendered_size = (sw_w, sw_h);
                             rendered_ok = true;
                         }
                     }
@@ -1239,6 +1461,7 @@ impl CaptureRenderWorker {
                         gl.destroy();
                     }
                     backend = RenderBackend::Software;
+                    shared.zero_copy_active.store(false, Ordering::Release);
                     gl_consecutive_failures = 0;
 
                     let api_sw = b"sw\0";
@@ -1266,24 +1489,25 @@ impl CaptureRenderWorker {
             }
 
             if rendered_ok {
-                last_rendered_size = (render_w, render_h);
-                if let Ok(mut front) = shared.front_frame.lock() {
-                    let next_seq = shared
-                        .frame_seq
-                        .load(Ordering::Relaxed)
-                        .wrapping_add(1)
-                        .max(1);
-                    std::mem::swap(&mut front.pixels, &mut back_pixels);
-                    front.width = render_w;
-                    front.height = render_h;
-                    front.has_frame = true;
-                    front.seq = next_seq;
-                    shared.frame_seq.store(next_seq, Ordering::Release);
-                    shared.signal_frame_ready(next_seq);
-                }
-                if !shared.compose_mode.load(Ordering::Acquire) {
-                    unsafe {
-                        InvalidateRect(cont, ptr::null(), 0);
+                was_zero_copy = rendered_zero_copy;
+                if rendered_zero_copy {
+                    last_rendered_size = (render_w, render_h);
+                } else {
+                    let (lw, lh) = last_rendered_size;
+                    if let Ok(mut front) = shared.front_frame.lock() {
+                        let next_seq = shared.alloc_seq();
+                        std::mem::swap(&mut front.pixels, &mut back_pixels);
+                        front.width = lw;
+                        front.height = lh;
+                        front.has_frame = true;
+                        front.seq = next_seq;
+                        shared.frame_seq.store(next_seq, Ordering::Release);
+                        shared.signal_frame_ready(next_seq);
+                    }
+                    if !shared.compose_mode.load(Ordering::Acquire) {
+                        unsafe {
+                            InvalidateRect(cont, ptr::null(), 0);
+                        }
                     }
                 }
             }

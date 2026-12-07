@@ -178,6 +178,34 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
         }
     }
 
+    LaunchedEffect(activePlaybackKey, activeSourceUrl) {
+        val watchdog = PlaybackStallWatchdog()
+        val mark = kotlin.time.TimeSource.Monotonic.markNow()
+        while (true) {
+            delay(1_000L)
+            val src = activeSourceUrl
+            val isLocal = src.isBlank() ||
+                src.startsWith("file://", ignoreCase = true) ||
+                src.startsWith("content://", ignoreCase = true)
+            val isPartyFollower = PartyRepository.state.value.party?.let { !it.isHost } == true
+            val action = watchdog.evaluate(
+                nowMs = mark.elapsedNow().inWholeMilliseconds,
+                isPlayingExpected = shouldPlay && errorMessage == null && !isScrubbingTimeline && !showSourcesPanel,
+                isLoading = playbackSnapshot.isLoading,
+                positionMs = playbackSnapshot.positionMs,
+                initialLoadCompleted = initialLoadCompleted,
+                isLocalOrPartyFollower = isLocal || isPartyFollower,
+                attemptsUsed = stallFallbackAttempts,
+            )
+            if (action is StallWatchdogAction.FallbackToNextSource) {
+                tryFallbackToNextSourceOnStall(
+                    isMidPlayback = action.isMidPlayback,
+                    reasonLabel = "Stream stalled",
+                )
+            }
+        }
+    }
+
     LaunchedEffect(
         activeTorrentInfoHash,
         activeTorrentFileIdx,

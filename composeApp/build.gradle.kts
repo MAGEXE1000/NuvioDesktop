@@ -898,10 +898,11 @@ val buildWindowsPlayerBridge = tasks.register<Exec>("buildWindowsPlayerBridge") 
     if (windowsWebView2LoaderLib.exists()) {
         inputs.file(windowsWebView2LoaderLib)
     }
+    val outputDllFile = windowsPlayerBridgeOutput.get().asFile
     outputs.file(windowsPlayerBridgeOutput)
     outputs.file(windowsPlayerBridgeImportLib)
     outputs.file(windowsPlayerBridgePdb)
-    onlyIf { !windowsPlayerBridgeOutput.get().asFile.exists() }
+    onlyIf { !outputDllFile.exists() }
     commandLine(windowsPlayerBridgeCommand)
 }
 
@@ -1620,19 +1621,41 @@ tasks.matching { it.name == "notarizeReleaseDmg" }.configureEach {
     }
 }
 
-tasks.matching { it.name == "packageMsi" }.configureEach {
-    notCompatibleWithConfigurationCache("Windows MSI artifact publication uses script file operations.")
-    doLast {
-        publishWindowsMsiOutput(release = false)
+fun registerWindowsMsiPublishHook(taskName: String, release: Boolean) {
+    val windowsHost = isWindowsHost
+    val buildDirProvider = layout.buildDirectory
+    val arch = windowsPlayerBridgeArch
+    val versionName = desktopReleaseVersionName
+    val pkgVersion = desktopReleasePackageVersion
+    tasks.matching { it.name == taskName }.configureEach {
+        notCompatibleWithConfigurationCache("Windows MSI artifact publication uses host file copies.")
+        doLast {
+            if (!windowsHost) return@doLast
+            val rootBuildDir = buildDirProvider.get().asFile
+            val distributionName = if (release) "main-release" else "main"
+            val outputDir = rootBuildDir.resolve("compose/binaries/$distributionName/msi")
+            val finalMsi = outputDir.resolve("Nuvio-Windows-$arch-$versionName.msi")
+            val defaultMsi = outputDir.resolve("Nuvio-$pkgVersion.msi")
+            val sourceMsi = defaultMsi.takeIf { it.exists() }
+                ?: finalMsi.takeIf { it.exists() }
+                ?: error("Expected Windows MSI output in ${outputDir.absolutePath}")
+            if (sourceMsi.canonicalFile != finalMsi.canonicalFile) {
+                sourceMsi.copyTo(finalMsi, overwrite = true)
+            }
+            logger.lifecycle("Windows MSI artifact: ${finalMsi.absolutePath}")
+            val publishedDir = rootBuildDir.resolve("compose/release-msis")
+            publishedDir.mkdirs()
+            val publishedMsi = publishedDir.resolve(finalMsi.name)
+            if (finalMsi.canonicalFile != publishedMsi.canonicalFile) {
+                finalMsi.copyTo(publishedMsi, overwrite = true)
+            }
+            logger.lifecycle("Published Windows MSI artifact: ${publishedMsi.absolutePath}")
+        }
     }
 }
 
-tasks.matching { it.name == "packageReleaseMsi" }.configureEach {
-    notCompatibleWithConfigurationCache("Windows MSI artifact publication uses script file operations.")
-    doLast {
-        publishWindowsMsiOutput(release = true)
-    }
-}
+registerWindowsMsiPublishHook(taskName = "packageMsi", release = false)
+registerWindowsMsiPublishHook(taskName = "packageReleaseMsi", release = true)
 
 if (isLinuxHost) {
     val linuxDebPatchScript = rootProject.layout.projectDirectory.file("scripts/linux/patch-linux-deb.sh")

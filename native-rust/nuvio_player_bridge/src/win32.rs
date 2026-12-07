@@ -429,9 +429,14 @@ extern "system" {
 }
 
 const THREAD_PRIORITY_ABOVE_NORMAL: c_int = 1;
+const THREAD_PRIORITY_BELOW_NORMAL: c_int = -1;
 
 pub unsafe fn raise_current_thread_priority() -> bool {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != 0
+}
+
+pub unsafe fn lower_current_thread_priority() -> bool {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0
 }
 
 type GetStockObjectFn = unsafe extern "system" fn(c_int) -> *mut c_void;

@@ -6,6 +6,8 @@ import com.nuvio.app.features.addons.enabledAddons
 import com.nuvio.app.features.debrid.DebridSettingsRepository
 import com.nuvio.app.features.debrid.DirectDebridPlayableResult
 import com.nuvio.app.features.debrid.DirectDebridPlaybackResolver
+import com.nuvio.app.features.p2p.P2pSettingsRepository
+import com.nuvio.app.features.party.PartyRepository
 import com.nuvio.app.features.streams.StreamAutoPlaySelector
 import com.nuvio.app.core.ui.NuvioToastController
 import com.nuvio.app.features.streams.StreamItem
@@ -64,6 +66,15 @@ internal fun PlayerScreenRuntime.playReplacementSource(stream: StreamItem, url: 
 internal fun PlayerScreenRuntime.showErrorUnlessSourceFallback(message: String?) {
     if (tryNextUsenetReleaseAfterError(message)) return
     if (tryFallbackToNextSourceAfterError(message)) return
+    if (initialLoadCompleted &&
+        tryFallbackToNextSourceOnStall(
+            isMidPlayback = true,
+            reasonLabel = "Stream disconnected",
+            fatalErrorMessage = message,
+        )
+    ) {
+        return
+    }
     errorMessage = message
     controlsVisible = !playerControlsLocked
 }
@@ -194,6 +205,102 @@ internal fun PlayerScreenRuntime.tryFallbackToNextSourceAfterError(message: Stri
         removeFailedStreamFromCache()
         errorMessage = message
         controlsVisible = !playerControlsLocked
+    }
+    return true
+}
+
+/**
+ * Switches to the next healthy debrid/usenet/direct stream when the current stream stalls during
+ * startup or mid-playback (preserving the current playback timestamp when already started). Works
+ * for both user-picked and auto-selected streams, excluding local files and Watch Party followers.
+ */
+internal fun PlayerScreenRuntime.tryFallbackToNextSourceOnStall(
+    isMidPlayback: Boolean,
+    reasonLabel: String,
+    fatalErrorMessage: String? = null,
+): Boolean {
+    if (sourceFallbackJob?.isActive == true) return true
+    val failedUrl = activeSourceUrl
+    if (failedUrl.isBlank()) return false
+    if (failedUrl.startsWith("file://", ignoreCase = true) ||
+        failedUrl.startsWith("content://", ignoreCase = true)
+    ) {
+        return false
+    }
+    if (PartyRepository.state.value.party?.let { !it.isHost } == true) return false
+    if (stallFallbackAttempts >= PlaybackStallWatchdogConfig.MAX_STALL_FALLBACK_ATTEMPTS) return false
+    val videoId = activeVideoId ?: return false
+
+    activeStream?.playerSourceIdentityKey()?.let(sourceFallbackTriedKeys::add)
+    val failedInfoHash = activeStream?.p2pInfoHash ?: currentStreamInfoHash
+    val failedAddonId = activeProviderAddonId
+    val season = activeSeasonNumber
+    val episode = activeEpisodeNumber
+    if (fatalErrorMessage != null) {
+        errorMessage = null
+    }
+
+    sourceFallbackJob = scope.launch {
+        try {
+            PlayerStreamsRepository.loadSources(
+                type = contentType ?: parentMetaType,
+                parentMetaId = parentMetaId,
+                videoId = videoId,
+                season = season,
+                episode = episode,
+            )
+            var polls = 0
+            while (stallFallbackAttempts < PlaybackStallWatchdogConfig.MAX_STALL_FALLBACK_ATTEMPTS) {
+                val state = PlayerStreamsRepository.sourceState.value
+                val next = nextSourceFallbackCandidate(
+                    streams = state.groups.flatMap { it.streams },
+                    settings = playerSettingsUiState,
+                    triedKeys = sourceFallbackTriedKeys,
+                    failedAddonId = failedAddonId,
+                    failedInfoHash = failedInfoHash,
+                )
+                if (next == null) {
+                    val searchDone = state.emptyStateReason != null || (!state.isAnyLoading && state.groups.isNotEmpty())
+                    if (searchDone || polls >= SOURCE_FALLBACK_POLL_COUNT) break
+                    delay(SOURCE_FALLBACK_POLL_INTERVAL_MS)
+                    polls++
+                    continue
+                }
+                next.playerSourceIdentityKey()?.let(sourceFallbackTriedKeys::add)
+                stallFallbackAttempts++
+
+                val playable = if (next.needsUsenetPreparation) {
+                    try {
+                        UsenetPlayback.prepare(next, season, episode)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    when (val resolved = DirectDebridPlaybackResolver.resolveToPlayableStream(next, season, episode)) {
+                        is DirectDebridPlayableResult.Success -> resolved.stream
+                        else -> null
+                    }
+                }
+                val url = playable?.playableDirectUrl
+                if (playable == null || url.isNullOrBlank() || url == failedUrl) {
+                    log.d { "Stall fallback source from ${next.addonName} has no playable link, trying the next one" }
+                    continue
+                }
+                log.i { "$reasonLabel, switching to ${playable.streamLabel} from ${playable.addonName}" }
+                NuvioToastController.show("$reasonLabel — switching to ${playable.streamLabel}")
+                playReplacementSource(playable, url, videoId)
+                return@launch
+            }
+        } finally {
+            PlayerStreamsRepository.stopSourcesLoading()
+        }
+        if (fatalErrorMessage != null) {
+            removeFailedStreamFromCache()
+            errorMessage = fatalErrorMessage
+            controlsVisible = !playerControlsLocked
+        }
     }
     return true
 }
