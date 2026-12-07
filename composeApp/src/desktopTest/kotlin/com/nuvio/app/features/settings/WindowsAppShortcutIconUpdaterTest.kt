@@ -89,4 +89,25 @@ class WindowsAppShortcutIconUpdaterTest {
         if (DesktopHostOs.current != DesktopHostOs.WINDOWS) return
         assertFalse(AppIconPlatform.requiresCloseConfirmation)
     }
+
+    @Test
+    fun extractIconFileIsIdempotentAndLeavesNoTempFiles() {
+        if (DesktopHostOs.current != DesktopHostOs.WINDOWS) return
+
+        val tempDir = Files.createTempDirectory("nuvio-icon-idempotent-test-")
+        try {
+            val first = WindowsAppShortcutIconUpdater.extractIconFile(AppIconOption.EMERALD, tempDir)
+            val second = WindowsAppShortcutIconUpdater.extractIconFile(AppIconOption.EMERALD, tempDir)
+            assertNotNull(first)
+            assertNotNull(second)
+            assertEquals(first.toAbsolutePath().normalize(), second.toAbsolutePath().normalize())
+            assertTrue(Files.isRegularFile(second))
+            val leftoverTmp = Files.list(tempDir).use { entries ->
+                entries.filter { it.fileName.toString().endsWith(".tmp") }.count()
+            }
+            assertEquals(0L, leftoverTmp)
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
 }

@@ -115,4 +115,44 @@ class DesktopNativePlayerOverlayTest {
         assertEquals(0, cache.size())
         assertEquals(setOf("f5", "f10", "f0", "f15"), evicted.toSet())
     }
+
+    @Test
+    fun `metadata subtitle removes duplicate provider names`() {
+        assertEquals("Torrentio" to "", resolvePlayerMetadataSubtitle("Torrentio", "Torrentio"))
+        assertEquals("Torrentio" to "", resolvePlayerMetadataSubtitle("torrentio", "Torrentio"))
+        assertEquals("Torrentio 4K DV" to "", resolvePlayerMetadataSubtitle("Torrentio 4K DV", "Torrentio"))
+        assertEquals("4K DV | 12.2 GB" to "Torrentio", resolvePlayerMetadataSubtitle("4K DV | 12.2 GB", "Torrentio"))
+        assertEquals("" to "Torrentio", resolvePlayerMetadataSubtitle("  ", "Torrentio"))
+    }
+
+    @Test
+    fun `title logo url resolves openingLogo or pauseOverlayLogo and ignores blanks`() {
+        assertEquals(
+            "https://example.com/opening.png",
+            resolvePlayerTitleLogoUrl(
+                PlayerControlsState(
+                    openingLogo = " https://example.com/opening.png ",
+                    pauseOverlayLogo = "https://example.com/pause.png",
+                ),
+            ),
+        )
+        assertEquals(
+            "https://example.com/pause.png",
+            resolvePlayerTitleLogoUrl(
+                PlayerControlsState(
+                    openingLogo = "  ",
+                    pauseOverlayLogo = "https://example.com/pause.png",
+                ),
+            ),
+        )
+        assertEquals(
+            null,
+            resolvePlayerTitleLogoUrl(
+                PlayerControlsState(
+                    openingLogo = "",
+                    pauseOverlayLogo = "   ",
+                ),
+            ),
+        )
+    }
 }

@@ -700,18 +700,17 @@ try {
             throw "gh release edit failed with exit code $LASTEXITCODE"
         }
 
-        $uploadArgs = @("release", "upload", $resolvedTag, "--repo", $normalizedRepo, "--clobber")
         foreach ($asset in $uploadAssets) {
-            $uploadArgs += $asset.FullName
-        }
-        & gh @uploadArgs
-        if ($LASTEXITCODE -ne 0) {
-            throw "gh release upload failed with exit code $LASTEXITCODE"
+            Write-Host "  Uploading $($asset.Name)..."
+            & gh release upload $resolvedTag --repo $normalizedRepo --clobber $asset.FullName
+            if ($LASTEXITCODE -ne 0) {
+                throw "gh release upload failed for $($asset.Name) with exit code $LASTEXITCODE"
+            }
         }
     } else {
         Write-Host ""
-        Write-Host "Creating GitHub Release $resolvedTag on $normalizedRepo..."
-        $createArgs = @("release", "create", $resolvedTag, "--repo", $normalizedRepo, "--title", $resolvedTitle, "--notes-file", $tempNotesPath)
+        Write-Host "Creating GitHub Release $resolvedTag on $normalizedRepo (draft first for sequential asset uploads)..."
+        $createArgs = @("release", "create", $resolvedTag, "--repo", $normalizedRepo, "--draft", "--title", $resolvedTitle, "--notes-file", $tempNotesPath)
         if (-not [string]::IsNullOrWhiteSpace($Target)) {
             $createArgs += "--target"
             $createArgs += $Target.Trim()
@@ -719,15 +718,29 @@ try {
         if ($Prerelease.IsPresent) {
             $createArgs += "--prerelease"
         }
-        if ($Draft.IsPresent) {
-            $createArgs += "--draft"
-        }
-        foreach ($asset in $uploadAssets) {
-            $createArgs += $asset.FullName
-        }
         & gh @createArgs
         if ($LASTEXITCODE -ne 0) {
             throw "gh release create failed with exit code $LASTEXITCODE"
+        }
+
+        foreach ($asset in $uploadAssets) {
+            Write-Host "  Uploading $($asset.Name)..."
+            & gh release upload $resolvedTag --repo $normalizedRepo --clobber $asset.FullName
+            if ($LASTEXITCODE -ne 0) {
+                throw "gh release upload failed for $($asset.Name) with exit code $LASTEXITCODE"
+            }
+        }
+
+        if (-not $Draft.IsPresent) {
+            Write-Host "Finalizing release $resolvedTag (publishing draft)..."
+            $publishArgs = @("release", "edit", $resolvedTag, "--repo", $normalizedRepo, "--draft=false")
+            if (-not $Prerelease.IsPresent) {
+                $publishArgs += "--latest"
+            }
+            & gh @publishArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "gh release edit finalize failed with exit code $LASTEXITCODE"
+            }
         }
     }
 } finally {

@@ -33,7 +33,6 @@ internal object WindowsAppShortcutIconUpdater {
                 .filter(Files::isRegularFile)
                 .toList()
             if (shortcuts.isEmpty()) {
-                WindowsRustCore.notifyShellIconChange()
                 return@runCatching iconFile
             }
             val elevatedRoots = listOfNotNull(
@@ -41,21 +40,20 @@ internal object WindowsAppShortcutIconUpdater {
                 envPath("ProgramData")?.resolve("Microsoft/Windows/Start Menu"),
                 envPath("ALLUSERSPROFILE")?.resolve("Microsoft/Windows/Start Menu"),
             ).map { it.toAbsolutePath().normalize() }.distinct()
-            val elevated = shortcuts.filter { shortcut ->
+            val userShortcuts = shortcuts.filterNot { shortcut ->
                 elevatedRoots.any { root -> shortcut.startsWith(root) }
             }
-            val userShortcuts = shortcuts.filterNot(elevated::contains)
             if (userShortcuts.isNotEmpty()) {
                 setShortcutIconsBatch(userShortcuts, iconFile, elevated = false)
+                userShortcuts.forEach { shortcut ->
+                    WindowsRustCore.notifyShellItemUpdated(shortcut)
+                }
             }
-            if (elevated.isNotEmpty()) {
-                setShortcutIconsBatch(elevated, iconFile, elevated = true)
-            }
-            WindowsRustCore.notifyShellIconChange()
             iconFile
         }.getOrNull()
     }
 
+    @Synchronized
     fun extractIconFile(
         icon: AppIconOption,
         iconDirectory: Path? = defaultIconDirectory(),
@@ -65,15 +63,24 @@ internal object WindowsAppShortcutIconUpdater {
         return runCatching {
             Files.createDirectories(dir)
             val iconFile = dir.resolve("app-icon-${icon.key}-transparent.ico")
-            openResourceStream(resourceName)?.use { input ->
-                val tmp = dir.resolve("app-icon-${icon.key}-transparent.ico.tmp")
-                Files.copy(input, tmp, StandardCopyOption.REPLACE_EXISTING)
+            val bytes = openResourceStream(resourceName)?.use { it.readBytes() } ?: return@runCatching null
+            if (Files.isRegularFile(iconFile)) {
+                val existingMatches = runCatching { Files.readAllBytes(iconFile).contentEquals(bytes) }.getOrDefault(false)
+                if (existingMatches) {
+                    return@runCatching iconFile
+                }
+            }
+            val tmp = Files.createTempFile(dir, "app-icon-${icon.key}-", ".tmp")
+            try {
+                Files.write(tmp, bytes)
                 runCatching {
                     Files.move(tmp, iconFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
                 }.getOrElse {
                     Files.move(tmp, iconFile, StandardCopyOption.REPLACE_EXISTING)
                 }
-            } ?: return@runCatching null
+            } finally {
+                runCatching { Files.deleteIfExists(tmp) }
+            }
             iconFile
         }.getOrNull()
     }

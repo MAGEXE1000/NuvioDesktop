@@ -27,6 +27,7 @@ private interface NuvioRustCoreLibrary : Library {
     fun nuvio_allow_set_foreground_window(pid: Int): Int
     fun nuvio_set_window_icon(hwnd: Long, icoPathPtr: ByteArray, icoPathLen: Long): Int
     fun nuvio_notify_shell_icon_change(): Int
+    fun nuvio_notify_shell_item_updated(pathPtr: ByteArray, pathLen: Long): Int
     fun nuvio_cache_write_atomic(
         pathPtr: ByteArray,
         pathLen: Long,
@@ -130,6 +131,18 @@ internal object WindowsRustCore {
     fun notifyShellIconChange(): Boolean {
         val lib = library ?: return false
         return runCatching { lib.nuvio_notify_shell_icon_change() == 1 }.getOrDefault(false)
+    }
+
+    fun notifyShellItemUpdated(path: Path): Boolean {
+        val lib = library ?: return false
+        val pathBytes = path.toAbsolutePath().toString().toByteArray(Charsets.UTF_8)
+        if (pathBytes.isEmpty()) return false
+        return runCatching {
+            lib.nuvio_notify_shell_item_updated(
+                pathPtr = pathBytes,
+                pathLen = pathBytes.size.toLong(),
+            ) == 1
+        }.getOrDefault(false)
     }
 
     fun writeCacheAtomic(path: Path, bytes: ByteArray): Boolean {

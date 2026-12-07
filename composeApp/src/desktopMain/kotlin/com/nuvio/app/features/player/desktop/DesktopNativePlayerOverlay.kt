@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -101,6 +102,7 @@ import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -108,6 +110,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -1567,6 +1570,24 @@ private fun DesktopNativePlayerOverlayContent(
     }
 }
 
+internal fun resolvePlayerTitleLogoUrl(state: PlayerControlsState): String? =
+    state.openingLogo?.trim()?.takeIf { it.isNotEmpty() }
+        ?: state.pauseOverlayLogo?.trim()?.takeIf { it.isNotEmpty() }
+
+internal fun resolvePlayerMetadataSubtitle(
+    streamTitle: String,
+    providerName: String,
+): Pair<String, String> {
+    val cleanStream = streamTitle.trim()
+    val cleanProvider = providerName.trim()
+    if (cleanStream.isEmpty()) return "" to cleanProvider
+    if (cleanStream.equals(cleanProvider, ignoreCase = true)) return cleanProvider to ""
+    if (cleanProvider.isEmpty() || cleanStream.contains(cleanProvider, ignoreCase = true)) {
+        return cleanStream to ""
+    }
+    return cleanStream to cleanProvider
+}
+
 @Composable
 private fun BottomMetadataBlock(
     state: PlayerControlsState,
@@ -1579,8 +1600,24 @@ private fun BottomMetadataBlock(
             state.chapters.lastOrNull { it.startMs <= positionMs }?.title.orEmpty()
         }
     }
+    val titleLogoUrl = resolvePlayerTitleLogoUrl(state)
+    var logoLoadError by remember(titleLogoUrl) { mutableStateOf(false) }
+    val (primarySource, secondaryProvider) = remember(state.streamTitle, state.providerName) {
+        resolvePlayerMetadataSubtitle(state.streamTitle, state.providerName)
+    }
     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        if (state.title.isNotBlank()) {
+        if (titleLogoUrl != null && !logoLoadError) {
+            AsyncImage(
+                model = titleLogoUrl,
+                contentDescription = state.title,
+                alignment = Alignment.CenterStart,
+                contentScale = ContentScale.Fit,
+                onError = { logoLoadError = true },
+                modifier = Modifier
+                    .widthIn(max = 260.dp)
+                    .heightIn(max = 54.dp),
+            )
+        } else if (state.title.isNotBlank()) {
             Text(
                 text = state.title,
                 color = Color.White,
@@ -1602,14 +1639,14 @@ private fun BottomMetadataBlock(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        if (state.streamTitle.isNotBlank() || state.providerName.isNotBlank()) {
+        if (primarySource.isNotBlank() || secondaryProvider.isNotBlank()) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (state.streamTitle.isNotBlank()) {
+                if (primarySource.isNotBlank()) {
                     Text(
-                        text = state.streamTitle,
+                        text = primarySource,
                         color = Color.White.copy(alpha = 0.72f),
                         fontSize = 13.sp,
                         maxLines = 1,
@@ -1617,9 +1654,9 @@ private fun BottomMetadataBlock(
                         modifier = Modifier.weight(1f, fill = false),
                     )
                 }
-                if (state.providerName.isNotBlank()) {
+                if (secondaryProvider.isNotBlank()) {
                     Text(
-                        text = state.providerName,
+                        text = secondaryProvider,
                         color = Color.White.copy(alpha = 0.58f),
                         fontSize = 13.sp,
                         fontStyle = FontStyle.Italic,
@@ -1813,16 +1850,15 @@ private fun SegmentedChapterSeekBar(
         }
     }
 
-    Box(modifier = Modifier.fillMaxWidth()) {
-        // Hover thumbnail card (when available) + timestamp & chapter tooltip
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(22.dp),
+    ) {
+        // Zero-footprint floating hover thumbnail card + timestamp & chapter tooltip so it never shifts the seekbar bounds
         val tooltipDensity = LocalDensity.current
         val activeThumb = hoveredThumb?.takeIf { !it.bitmap.isClosed }
-        val cardWidthDp = if (activeThumb != null) 204.dp else 104.dp
-        val halfWidthDp = if (activeThumb != null) 102.dp else 48.dp
-        val yOffsetDp = if (activeThumb != null) (-146).dp else (-32).dp
-        val centerOffsetPx = (lastTooltipHoverX - with(tooltipDensity) { halfWidthDp.toPx() })
-            .coerceIn(0f, (widthPx - with(tooltipDensity) { cardWidthDp.toPx() }).coerceAtLeast(0f))
-        val overlapsMetadata = showTooltip && centerOffsetPx < with(tooltipDensity) { 420.dp.toPx() }
+        val overlapsMetadata = showTooltip && lastTooltipHoverX < with(tooltipDensity) { 440.dp.toPx() }
         LaunchedEffect(overlapsMetadata) {
             onHoverOverlapsMetadataChange(overlapsMetadata)
         }
@@ -1831,8 +1867,17 @@ private fun SegmentedChapterSeekBar(
             enter = fadeIn(tween(140, easing = PlayerEaseOut)) +
                 scaleIn(tween(140, easing = PlayerEaseOut), initialScale = 0.92f),
             exit = fadeOut(tween(120, easing = PlayerEaseOut)),
-            modifier = Modifier.offset {
-                IntOffset(centerOffsetPx.roundToInt(), with(tooltipDensity) { yOffsetDp.roundToPx() })
+            modifier = Modifier.layout { measurable, constraints ->
+                val placeable = measurable.measure(
+                    constraints.copy(minWidth = 0, minHeight = 0, maxHeight = Constraints.Infinity),
+                )
+                layout(0, 0) {
+                    val x = (lastTooltipHoverX - placeable.width / 2f)
+                        .coerceIn(0f, (widthPx - placeable.width).coerceAtLeast(0f))
+                        .roundToInt()
+                    val y = -placeable.height - 10.dp.roundToPx()
+                    placeable.place(x, y)
+                }
             },
         ) {
             val hoverChapter = chapters.lastOrNull { it.startMs <= hoverMs }?.title.orEmpty()

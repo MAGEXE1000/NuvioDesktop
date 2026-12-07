@@ -214,7 +214,11 @@ fun main(args: Array<String>) {
             onCloseRequest = closeApplication,
             title = if (smokePlayerUrl == null) "Nuvio" else "Nuvio Player Smoke",
             state = windowState,
-            icon = painterResource(appIconState.selected.transparentPreviewResource),
+            icon = if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+                null
+            } else {
+                painterResource(appIconState.selected.transparentPreviewResource)
+            },
             init = ::configureMacosWindowBeforePeer,
         ) {
             MacosAppMenuBar(
@@ -289,10 +293,6 @@ fun main(args: Array<String>) {
                             runCatching {
                                 val hwnd = AwtNativeViewResolver.resolveNativeViewPointer(window)
                                 WindowsRustCore.ensureTaskbarWindow(hwnd)
-                                val icoFile = WindowsAppShortcutIconUpdater.extractIconFile(appIconState.selected)
-                                if (hwnd != 0L && icoFile != null) {
-                                    WindowsRustCore.setWindowIcon(hwnd, icoFile)
-                                }
                             }
                             window.toFront()
                             window.requestFocus()

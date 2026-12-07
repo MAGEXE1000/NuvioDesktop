@@ -36,8 +36,7 @@ internal actual object AppIconPlatform {
         when (DesktopHostOs.current) {
             DesktopHostOs.WINDOWS -> {
                 val icoFile = withContext(Dispatchers.IO) {
-                    WindowsAppShortcutIconUpdater.update(option)
-                        ?: WindowsAppShortcutIconUpdater.extractIconFile(option)
+                    WindowsAppShortcutIconUpdater.extractIconFile(option)
                 }
                 val awtIcons = withContext(Dispatchers.IO) { loadWindowIconImages(option) }
                 val applyOnEdt = Runnable {
@@ -64,6 +63,7 @@ internal actual object AppIconPlatform {
                         runCatching { SwingUtilities.invokeAndWait(applyOnEdt) }
                     }
                 }
+                WindowsAppShortcutIconUpdater.updateAsync(option) {}
             }
             DesktopHostOs.MACOS -> {
                 MacAppIconUpdater.updateAsync(option) {

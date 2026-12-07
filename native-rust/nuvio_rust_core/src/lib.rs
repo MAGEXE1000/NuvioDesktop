@@ -31,6 +31,8 @@ mod win32 {
     const DWMWA_TEXT_COLOR: u32 = 36;
     const DWMWCP_ROUND: u32 = 2;
     const GCLP_HBRBACKGROUND: i32 = -10;
+    const GCLP_HICON: i32 = -14;
+    const GCLP_HICONSM: i32 = -34;
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
     const WS_EX_APPWINDOW: isize = 0x0004_0000;
@@ -54,7 +56,9 @@ mod win32 {
     const SM_CXSMICON: i32 = 49;
     const SM_CYSMICON: i32 = 50;
     const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    const SHCNE_UPDATEITEM: i32 = 0x0000_2000;
     const SHCNF_IDLIST: u32 = 0x0000;
+    const SHCNF_PATHW: u32 = 0x0005;
 
     #[repr(C)]
     struct ProcessPowerThrottlingState {
@@ -176,6 +180,16 @@ mod win32 {
         if !h_big.is_null() {
             let _ = send_msg(hwnd, WM_SETICON, ICON_BIG, h_big as isize);
         }
+        let set_class_long_addr = GetProcAddress(user32, b"SetClassLongPtrW\0".as_ptr());
+        if !set_class_long_addr.is_null() {
+            let set_class_long: SetClassLongPtrWFn = std::mem::transmute(set_class_long_addr);
+            if !h_small.is_null() {
+                let _ = set_class_long(hwnd, GCLP_HICONSM, h_small as isize);
+            }
+            if !h_big.is_null() {
+                let _ = set_class_long(hwnd, GCLP_HICON, h_big as isize);
+            }
+        }
 
         if let Ok(mut map) = window_icons_map().lock() {
             if let Some((prev_small, prev_big)) =
@@ -206,6 +220,29 @@ mod win32 {
             SHCNE_ASSOCCHANGED,
             SHCNF_IDLIST,
             std::ptr::null(),
+            std::ptr::null(),
+        );
+        true
+    }
+
+    pub unsafe fn notify_shell_item_updated(item_path: &str) -> bool {
+        if item_path.trim().is_empty() {
+            return false;
+        }
+        let shell32 = LoadLibraryA(b"shell32.dll\0".as_ptr());
+        if shell32.is_null() {
+            return false;
+        }
+        let addr = GetProcAddress(shell32, b"SHChangeNotify\0".as_ptr());
+        if addr.is_null() {
+            return false;
+        }
+        let sh_change: SHChangeNotifyFn = std::mem::transmute(addr);
+        let wide: Vec<u16> = item_path.encode_utf16().chain(std::iter::once(0)).collect();
+        sh_change(
+            SHCNE_UPDATEITEM,
+            SHCNF_PATHW,
+            wide.as_ptr().cast(),
             std::ptr::null(),
         );
         true
@@ -763,6 +800,33 @@ pub extern "C" fn nuvio_notify_shell_icon_change() -> i32 {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn nuvio_notify_shell_item_updated(
+    path_ptr: *const u8,
+    path_len: usize,
+) -> i32 {
+    if path_ptr.is_null() || path_len == 0 {
+        return 0;
+    }
+    let path_bytes = std::slice::from_raw_parts(path_ptr, path_len);
+    let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+        return 0;
+    };
+    #[cfg(windows)]
+    unsafe {
+        if win32::notify_shell_item_updated(path_str) {
+            1
+        } else {
+            0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path_str;
+        0
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn nuvio_fnv1a64(data: *const u8, len: usize) -> u64 {
     if data.is_null() || len == 0 {
         return compute_fnv1a64(&[]);
@@ -916,5 +980,11 @@ mod tests {
             0
         );
         assert_eq!(nuvio_notify_shell_icon_change(), 1);
+        assert_eq!(unsafe { nuvio_notify_shell_item_updated(std::ptr::null(), 0) }, 0);
+        let dummy_lnk = b"C:\\nonexistent\\Nuvio.lnk";
+        assert_eq!(
+            unsafe { nuvio_notify_shell_item_updated(dummy_lnk.as_ptr(), dummy_lnk.len()) },
+            1
+        );
     }
 }
