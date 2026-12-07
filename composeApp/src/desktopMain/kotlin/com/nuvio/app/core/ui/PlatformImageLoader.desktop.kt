@@ -34,8 +34,8 @@ import okio.BufferedSource
 import okio.FileSystem
 import okio.Path
 
-private const val ImageMemoryCacheBytes = 256L * 1024 * 1024
-private const val ImageDiskCacheBytes = 512L * 1024 * 1024
+private const val ImageMemoryCacheBytes = 40L * 1024 * 1024
+private const val ImageDiskCacheBytes = 256L * 1024 * 1024
 
 internal actual val platformProvidesImageLoader: Boolean = false
 
@@ -43,11 +43,11 @@ private val DesktopImageOkHttpClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
         .dispatcher(
             Dispatcher().apply {
-                maxRequests = 64
-                maxRequestsPerHost = 16
+                maxRequests = 48
+                maxRequestsPerHost = 12
             },
         )
-        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(8, 45, TimeUnit.SECONDS))
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)

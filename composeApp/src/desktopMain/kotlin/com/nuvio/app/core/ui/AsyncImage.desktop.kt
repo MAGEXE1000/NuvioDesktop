@@ -27,7 +27,7 @@ import coil3.size.Scale
 private val AlwaysPlaying: () -> Boolean = { true }
 private val NeverPlaying: () -> Boolean = { false }
 private val NeverHovered: State<Boolean> = mutableStateOf(false)
-private const val DesktopHeroMaxDecodeSizePx = 2048
+private const val DesktopHeroMaxDecodeSizePx = 1600
 
 @Composable
 internal actual fun NuvioAsyncImage(

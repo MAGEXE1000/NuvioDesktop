@@ -137,6 +137,7 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
         credentialRefreshJob = null
         credentialRefreshAttemptedSourceUrl = null
         initialLoadCompleted = false
+        lastNonEndedPositionMs = 0L
         lastProgressPersistEpochMs = 0L
         previousIsPlaying = false
         pendingSeekScrobbleRestart = false
@@ -328,17 +329,27 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
         controller.updateNowPlayingMetadata(buildNowPlayingInfo())
     }
 
+    val deferLocalP2pSubtitleProbe = shouldDeferLocalLoopbackStartupProbe(
+        sourceUrl = p2pResolvedSourceUrl ?: activeSourceUrl,
+        initialLoadCompleted = initialLoadCompleted,
+        isLoading = playbackSnapshot.isLoading,
+        positionMs = playbackSnapshot.positionMs,
+    )
     LaunchedEffect(
         activeSourceUrl,
         p2pResolvedSourceUrl,
         addonSubtitleFetchKey,
         networkCondition,
+        deferLocalP2pSubtitleProbe,
     ) {
         if (activeSourceUrl.startsWith("file:") && externalSubtitles.isNotEmpty()) return@LaunchedEffect
         val fetchKey = addonSubtitleFetchKey ?: return@LaunchedEffect
         // For P2P streams, wait until the local engine URL is available before
         // triggering the fetch so that hash computation can use the real HTTP URL.
         if (activeTorrentInfoHash != null && p2pResolvedSourceUrl == null) return@LaunchedEffect
+        // Defer OpenSubtitles video-hash HTTP Range probes against local P2P loopback streams
+        // until initial playback clears loading so libmpv keeps exclusive engine focus.
+        if (deferLocalP2pSubtitleProbe) return@LaunchedEffect
         val effectiveFetchKey = if (p2pResolvedSourceUrl != null) "$fetchKey|p2p" else fetchKey
         if (autoFetchedAddonSubtitlesForKey == effectiveFetchKey) return@LaunchedEffect
         // Offline: leave the key unset so the fetch can run once connectivity returns.

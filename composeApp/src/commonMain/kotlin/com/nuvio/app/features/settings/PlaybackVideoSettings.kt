@@ -110,6 +110,20 @@ internal fun PlaybackVideoSettings(
             }
             if (isWindows) {
                 SettingsSection(
+                    title = stringResource(Res.string.settings_playback_streaming_section),
+                    isTablet = isTablet,
+                ) {
+                    SettingsGroup(isTablet = isTablet) {
+                        SettingsSwitchRow(
+                            title = stringResource(Res.string.settings_playback_streaming_friendly_mode),
+                            description = stringResource(Res.string.settings_playback_streaming_friendly_mode_desc),
+                            checked = settings.streamingFriendlyMode,
+                            isTablet = isTablet,
+                            onCheckedChange = PlayerSettingsRepository::setStreamingFriendlyMode,
+                        )
+                    }
+                }
+                SettingsSection(
                     title = stringResource(Res.string.settings_playback_nvidia_rtx_video_section),
                     isTablet = isTablet,
                 ) {

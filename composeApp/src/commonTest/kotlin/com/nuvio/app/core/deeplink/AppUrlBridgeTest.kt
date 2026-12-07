@@ -42,6 +42,24 @@ class AppUrlBridgeTest {
     }
 
     @Test
+    fun `parses stremio addon install deeplink containing pipe config delimiters`() {
+        assertEquals(
+            AppDeepLink.AddonInstall("https://torrentio.strem.fun/providers=yts,eztv%7Clanguage=spanish,latino/manifest.json"),
+            parseAppDeepLink("stremio://torrentio.strem.fun/providers=yts,eztv|language=spanish,latino/manifest.json"),
+        )
+    }
+
+    @Test
+    fun `unwraps stremio web addon install links`() {
+        val webUrl =
+            "https://web.stremio.com/#/addons?addon=https%3A%2F%2Ftorrentio.strem.fun%2Fproviders%3Dyts%7Clanguage%3Dspanish%2Fmanifest.json"
+        assertEquals(
+            AppDeepLink.AddonInstall("https://torrentio.strem.fun/providers=yts%7Clanguage=spanish/manifest.json"),
+            parseAppDeepLink(webUrl),
+        )
+    }
+
+    @Test
     fun `parses direct imdb detail deeplink`() {
         assertEquals(
             AppDeepLink.Meta(type = "series", id = "tt0944947"),

@@ -43,18 +43,91 @@ internal fun selectBestUpdateAsset(
     selector: AppUpdateAssetSelector,
 ): AppUpdateAssetCandidate? {
     val updateAssets = assets.filter { asset ->
-        selector.fileExtensions.any { extension -> asset.name.endsWith(extension, ignoreCase = true) } ||
+        val matchesType = selector.fileExtensions.any { extension -> asset.name.endsWith(extension, ignoreCase = true) } ||
             selector.contentTypes.any { it.equals(asset.contentType, ignoreCase = true) }
+        if (!matchesType) return@filter false
+        if (selector.excludedNameFragments.any { fragment -> asset.name.contains(fragment, ignoreCase = true) }) {
+            return@filter false
+        }
+        if (selector.requiredNameFragments.isNotEmpty() &&
+            selector.requiredNameFragments.none { fragment -> asset.name.contains(fragment, ignoreCase = true) }
+        ) {
+            return@filter false
+        }
+        true
     }
     if (updateAssets.isEmpty()) return null
     if (updateAssets.size == 1) return updateAssets.first()
 
-    for (fragment in selector.preferredNameFragments) {
-        updateAssets.firstOrNull { it.name.contains(fragment, ignoreCase = true) }?.let { return it }
+    fun extensionRank(asset: AppUpdateAssetCandidate): Int {
+        val index = selector.fileExtensions.indexOfFirst { ext -> asset.name.endsWith(ext, ignoreCase = true) }
+        return if (index >= 0) index else selector.fileExtensions.size
     }
-    return updateAssets.firstOrNull { asset ->
-        selector.fallbackNameFragments.any { asset.name.contains(it, ignoreCase = true) }
-    } ?: updateAssets.first()
+
+    val preferredMatches = updateAssets.filter { asset ->
+        selector.preferredNameFragments.any { fragment -> asset.name.contains(fragment, ignoreCase = true) }
+    }
+    if (preferredMatches.isNotEmpty()) {
+        return preferredMatches.reduce { best, candidate ->
+            if (isBetterPreferredCandidate(candidate, best, selector.preferredNameFragments, ::extensionRank)) {
+                candidate
+            } else {
+                best
+            }
+        }
+    }
+
+    val fallbackMatches = updateAssets.filter { asset ->
+        selector.fallbackNameFragments.any { fragment -> asset.name.contains(fragment, ignoreCase = true) }
+    }
+    if (fallbackMatches.isNotEmpty()) {
+        return fallbackMatches.minBy(::extensionRank)
+    }
+
+    return updateAssets.minBy(::extensionRank)
+}
+
+private fun isBetterPreferredCandidate(
+    candidate: AppUpdateAssetCandidate,
+    currentBest: AppUpdateAssetCandidate,
+    preferredNameFragments: List<String>,
+    extensionRank: (AppUpdateAssetCandidate) -> Int,
+): Boolean {
+    for (fragment in preferredNameFragments) {
+        val candidateMatches = candidate.name.contains(fragment, ignoreCase = true)
+        val bestMatches = currentBest.name.contains(fragment, ignoreCase = true)
+        if (candidateMatches != bestMatches) {
+            return candidateMatches
+        }
+    }
+    return extensionRank(candidate) < extensionRank(currentBest)
+}
+
+private val aggregateChecksumNames = listOf(
+    "SHA256SUMS.txt",
+    "SHA256SUMS",
+    "sha256sums.txt",
+    "checksums.txt",
+    "checksums-sha256.txt",
+    "sha256.txt",
+)
+
+internal fun selectChecksumAsset(
+    assets: List<AppUpdateAssetCandidate>,
+    selectedAsset: AppUpdateAssetCandidate,
+): AppUpdateAssetCandidate? {
+    val perAssetNames = listOf(
+        "${selectedAsset.name}.sha256",
+        "${selectedAsset.name}.sha256sum",
+        "${selectedAsset.name}.sha256.txt",
+    )
+    for (name in perAssetNames) {
+        assets.firstOrNull { it.name.equals(name, ignoreCase = true) }?.let { return it }
+    }
+    for (name in aggregateChecksumNames) {
+        assets.firstOrNull { it.name.equals(name, ignoreCase = true) }?.let { return it }
+    }
+    return null
 }
 
 internal object AppUpdaterRepository {
@@ -67,7 +140,7 @@ internal object AppUpdaterRepository {
         val source = AppUpdaterPlatform.releaseSource
         val response = httpRequestRaw(
             method = "GET",
-            url = "https://api.github.com/repos/${source.owner}/${source.repo}/${releasePath(channel)}",
+            url = buildGitHubReleasesApiUrl(source, channel),
             headers = mapOf(
                 "Accept" to "application/vnd.github+json",
                 "User-Agent" to source.userAgent,
@@ -75,7 +148,15 @@ internal object AppUpdaterRepository {
             body = "",
         )
         currentCoroutineContext().ensureActive()
-        if (response.status == 404) throw NoChannelReleaseException()
+        if (response.status == 404) {
+            if (channel == UpdateChannel.STABLE) {
+                throw NoChannelReleaseException()
+            }
+            error("GitHub repository ${source.owner}/${source.repo} was not found (HTTP 404).")
+        }
+        if (response.status == 403 || response.status == 429) {
+            error("GitHub API rate limit reached (HTTP ${response.status}). Please try again later.")
+        }
         if (response.status !in 200..299) {
             error(getString(Res.string.updates_github_api_error, response.status))
         }
@@ -116,26 +197,24 @@ internal object AppUpdaterRepository {
         } else {
             eligibleReleases
         }
-        return releasesToCheck.firstNotNullOfOrNull { release ->
+        val assetMatch = releasesToCheck.firstNotNullOfOrNull { release ->
+            val candidates = release.assets.map { candidate ->
+                AppUpdateAssetCandidate(
+                    name = candidate.name,
+                    downloadUrl = candidate.browserDownloadUrl,
+                    size = candidate.size,
+                    contentType = candidate.contentType,
+                )
+            }
             val asset = selectBestUpdateAsset(
-                assets = release.assets.map { candidate ->
-                    AppUpdateAssetCandidate(
-                        name = candidate.name,
-                        downloadUrl = candidate.browserDownloadUrl,
-                        size = candidate.size,
-                        contentType = candidate.contentType,
-                    )
-                },
+                assets = candidates,
                 selector = selector,
             ) ?: return@firstNotNullOfOrNull null
-            val tag = if (channel == UpdateChannel.ALL_RELEASES) {
-                release.tagName?.takeIf(String::isNotBlank)
-                    ?: release.name?.takeIf(String::isNotBlank)
-                    ?: return@firstNotNullOfOrNull null
-            } else {
-                release.tagName?.takeIf { VersionUtils.parse(it) != null }
-                    ?: release.name.orEmpty()
-            }
+            val checksumAsset = selectChecksumAsset(
+                assets = candidates,
+                selectedAsset = asset,
+            )
+            val tag = resolveReleaseTag(release, channel) ?: return@firstNotNullOfOrNull null
             AppUpdate(
                 tag = tag,
                 title = release.name?.takeIf { it.isNotBlank() } ?: tag,
@@ -144,7 +223,37 @@ internal object AppUpdaterRepository {
                 assetName = asset.name,
                 assetUrl = asset.downloadUrl,
                 assetSizeBytes = asset.size,
+                checksumUrl = checksumAsset?.downloadUrl,
+                checksumAssetName = checksumAsset?.name,
+            )
+        }
+        if (assetMatch != null || !selector.allowReleasePageFallback) {
+            return assetMatch
+        }
+
+        return releasesToCheck.firstNotNullOfOrNull { release ->
+            val releaseUrl = release.htmlUrl?.takeIf { it.isNotBlank() } ?: return@firstNotNullOfOrNull null
+            val tag = resolveReleaseTag(release, channel) ?: return@firstNotNullOfOrNull null
+            AppUpdate(
+                tag = tag,
+                title = release.name?.takeIf { it.isNotBlank() } ?: tag,
+                notes = release.body.orEmpty(),
+                releaseUrl = releaseUrl,
+                assetName = "",
+                assetUrl = "",
+                assetSizeBytes = null,
+                checksumUrl = null,
+                checksumAssetName = null,
             )
         }
     }
+
+    private fun resolveReleaseTag(release: GitHubReleaseDto, channel: UpdateChannel): String? =
+        if (channel == UpdateChannel.ALL_RELEASES) {
+            release.tagName?.takeIf(String::isNotBlank)
+                ?: release.name?.takeIf(String::isNotBlank)
+        } else {
+            release.tagName?.takeIf { VersionUtils.parse(it) != null }
+                ?: release.name.orEmpty()
+        }
 }

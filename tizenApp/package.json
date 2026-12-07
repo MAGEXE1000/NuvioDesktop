@@ -1,0 +1,19 @@
+{
+  "name": "nuvio-tizen-tv",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Ultra-fast Tizen 5.5 TV client for Nuvio (tuned for Samsung UN43TU8000FXZX / Chrome 69)",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "preview": "node scripts/preview.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.2"
+  },
+  "dependencies": {
+    "torrent-stream": "^1.2.1"
+  }
+}

@@ -908,9 +908,6 @@ val buildWindowsPlayerBridge = tasks.register<Exec>("buildWindowsPlayerBridge") 
 val prepareWindowsPlayerRuntime = tasks.register<Sync>("prepareWindowsPlayerRuntime") {
     enabled = isWindowsHost
     into(windowsPlayerRuntimeOutput)
-    if (windowsWebView2LoaderDll.exists()) {
-        from(windowsWebView2LoaderDll)
-    }
     windowsCppRuntimeDlls.forEach { dllFile ->
         from(dllFile)
     }
@@ -1389,15 +1386,24 @@ compose.desktop {
             // Without these the JVM sizes the heap from the machine's RAM (about
             // 1 GB initial and a quarter of RAM as maximum) and G1 keeps hundreds
             // of MB committed for a live set of roughly 100 MB.
-            "-Xms256m",
-            "-Xmx2g",
-            "-XX:MinHeapFreeRatio=15",
-            "-XX:MaxHeapFreeRatio=50",
-            // Lets an idle app hand unused heap back to the system.
-            "-XX:G1PeriodicGCInterval=15000",
+            "-Xms32m",
+            "-Xmx320m",
+            "-XX:MaxDirectMemorySize=64m",
+            "-XX:InitiatingHeapOccupancyPercent=30",
+            "-XX:MaxGCPauseMillis=12",
+            "-XX:G1ReservePercent=10",
+            "-XX:MinHeapFreeRatio=10",
+            "-XX:MaxHeapFreeRatio=15",
+            // Lets an idle app hand unused heap back to the system even under light OS load.
+            "-XX:G1PeriodicGCInterval=10000",
+            "-XX:G1PeriodicGCSystemLoadThreshold=0",
+            "-XX:+UseStringDeduplication",
+            "-XX:SoftRefLRUPolicyMSPerMB=15",
+            "-XX:ReservedCodeCacheSize=64m",
             // Skiko's FrameWatcher calls System.gc() every 30 s while frames are
             // being rendered; as a full collection that is a 40-50 ms pause.
             "-XX:+ExplicitGCInvokesConcurrent",
+            localOrEnvProperty("nuvio.updater.repo")?.let { "-Dnuvio.updater.repo=$it" },
             smokePlayerUrl?.takeIf { it.isNotBlank() }?.let { "-Dnuvio.desktop.smokePlayerUrl=$it" },
         )
 
@@ -1460,6 +1466,7 @@ compose.desktop {
             windows {
                 iconFile.set(project.file("src/desktopMain/resources/icons/nuvio-app-icon-transparent.ico"))
                 upgradeUuid = windowsMsiUpgradeUuid
+                dirChooser = true
                 shortcut = true
                 menu = true
                 menuGroup = "Nuvio"

@@ -89,6 +89,7 @@ constexpr UINT_PTR NUVIO_TIMER_ID = 0x4E50;
 constexpr UINT kUiTaskTimeoutMs = 2000;
 constexpr UINT kShutdownJoinTimeoutMs = 3000;
 constexpr double kMaxVolumePercent = 200.0;
+std::atomic<bool> gStreamingFriendlyMode{true};
 
 const wchar_t *kMessageWindowClass = L"NuvioPlayerBridgeMessageWindow";
 const wchar_t *kContainerWindowClass = L"NuvioPlayerBridgeContainerWindow";
@@ -1840,24 +1841,44 @@ private:
             setMpvOptionStringLocked("keep-open", "yes");
             setMpvOptionStringLocked("sub-ass-override", "no");
             setMpvOptionStringLocked("volume-max", "200");
-            setMpvOptionStringLocked("vo", "gpu-next,gpu,");
-            if (rtxVideoEnabled) {
+            const bool streamingFriendly = gStreamingFriendlyMode.load();
+            if (streamingFriendly) {
+                setMpvOptionStringLocked("vo", "gpu");
                 setMpvOptionStringLocked("gpu-api", "d3d11");
-                setMpvOptionStringLocked("hwdec", "d3d11va");
-                setMpvOptionStringLocked("d3d11-adapter", "NVIDIA");
+                setMpvOptionStringLocked("d3d11-flip", "no");
+                setMpvOptionStringLocked("d3d11-exclusive-fs", "no");
+                setMpvOptionStringLocked("hwdec", "d3d11va-copy,auto-copy");
+                setMpvOptionStringLocked("target-colorspace-hint", "no");
+                setMpvOptionStringLocked("target-prim", "bt.709");
+                setMpvOptionStringLocked("target-trc", "srgb");
+                setMpvOptionStringLocked("ao", "wasapi");
+                setMpvOptionStringLocked("audio-exclusive", "no");
+                setMpvOptionStringLocked("audio-channels", "stereo");
+                setMpvOptionStringLocked("audio-normalize-downmix", "yes");
+                rtxSuperResolution = false;
+                rtxHdr = false;
             } else {
-                setMpvOptionStringLocked("gpu-api", "auto");
-                setMpvOptionStringLocked("hwdec", "auto");
+                setMpvOptionStringLocked("vo", "gpu-next,gpu,");
+                if (rtxVideoEnabled) {
+                    setMpvOptionStringLocked("gpu-api", "d3d11");
+                    setMpvOptionStringLocked("hwdec", "d3d11va");
+                    setMpvOptionStringLocked("d3d11-adapter", "NVIDIA");
+                } else {
+                    setMpvOptionStringLocked("gpu-api", "auto");
+                    setMpvOptionStringLocked("hwdec", "auto");
+                }
+                setMpvOptionStringLocked("target-colorspace-hint", "yes");
+                setMpvOptionStringLocked("ao", "wasapi");
+                setMpvOptionStringLocked("audio-exclusive", "no");
+                rtxSuperResolution = nvidiaRtxSuperResolutionEnabled;
+                rtxHdr = nvidiaRtxHdrEnabled;
             }
             setMpvOptionStringLocked("hwdec-codecs", "all");
 
-            rtxSuperResolution = nvidiaRtxSuperResolutionEnabled;
-            rtxHdr = nvidiaRtxHdrEnabled;
             appliedVideoFilter = rtxVideoFilter(false);
             if (!appliedVideoFilter.empty()) {
                 setMpvOptionStringLocked("vf", appliedVideoFilter.c_str());
             }
-            setMpvOptionStringLocked("target-colorspace-hint", "yes");
             if (decoderPriority == 0) {
                 setMpvOptionStringLocked("vd-lavc-software-fallback", "no");
             } else if (decoderPriority == 2) {
@@ -3221,4 +3242,57 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setSubtitleAppeara
         shadowOffset,
         shadowBlur
     );
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setStreamingFriendlyMode(
+    JNIEnv *,
+    jobject,
+    jboolean enabled
+) {
+    gStreamingFriendlyMode.store(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setComposeVideoMode(
+    JNIEnv *,
+    jobject,
+    jlong,
+    jboolean
+) {
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setCaptureTargetSize(
+    JNIEnv *,
+    jobject,
+    jlong,
+    jint,
+    jint
+) {
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_copyCaptureFrame(
+    JNIEnv *,
+    jobject,
+    jlong,
+    jlong,
+    jlong,
+    jint,
+    jint,
+    jlongArray
+) {
+    return 0;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_nativeWaitForCaptureFrame(
+    JNIEnv *,
+    jobject,
+    jlong,
+    jlong,
+    jint
+) {
+    return 0;
 }

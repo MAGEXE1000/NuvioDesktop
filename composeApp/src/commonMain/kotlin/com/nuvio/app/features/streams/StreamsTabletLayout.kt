@@ -82,6 +82,10 @@ internal fun TabletStreamsLayout(
     episodeNumber: Int?,
     episodeTitle: String?,
     uiState: StreamsUiState,
+    providerGroups: List<AddonStreamGroup>,
+    smartFilter: StreamFilterSpec,
+    duplicatesRemoved: Int,
+    onSmartFilterChange: (StreamFilterSpec) -> Unit,
     debridEnabled: Boolean,
     appendInstantServiceToDefaultName: Boolean,
     resumePositionMs: Long?,
@@ -105,6 +109,10 @@ internal fun TabletStreamsLayout(
             episodeNumber = episodeNumber,
             episodeTitle = episodeTitle,
             uiState = uiState,
+            providerGroups = providerGroups,
+            smartFilter = smartFilter,
+            duplicatesRemoved = duplicatesRemoved,
+            onSmartFilterChange = onSmartFilterChange,
             debridEnabled = debridEnabled,
             appendInstantServiceToDefaultName = appendInstantServiceToDefaultName,
             resumePositionMs = resumePositionMs,
@@ -273,14 +281,23 @@ internal fun TabletStreamsLayout(
                     }
 
                     ProviderFilterRow(
-                        groups = uiState.groups,
+                        groups = providerGroups,
                         selectedFilter = uiState.selectedFilter,
                         onFilterSelected = { addonId -> StreamsRepository.selectFilter(addonId) },
                         onRefresh = onRefresh,
                     )
 
+                    if (providerGroups.any { it.streams.isNotEmpty() }) {
+                        StreamSmartFilterBar(
+                            spec = smartFilter,
+                            duplicatesRemoved = duplicatesRemoved,
+                            onSpecChange = onSmartFilterChange,
+                            modifier = Modifier.padding(bottom = 4.dp),
+                        )
+                    }
+
                     ActiveScrapersStatusBlock(
-                        groups = uiState.groups,
+                        groups = providerGroups,
                         modifier = Modifier.padding(bottom = 4.dp),
                     )
 
@@ -313,6 +330,10 @@ private fun LegacyTabletStreamsLayout(
     episodeNumber: Int?,
     episodeTitle: String?,
     uiState: StreamsUiState,
+    providerGroups: List<AddonStreamGroup>,
+    smartFilter: StreamFilterSpec,
+    duplicatesRemoved: Int,
+    onSmartFilterChange: (StreamFilterSpec) -> Unit,
     debridEnabled: Boolean,
     appendInstantServiceToDefaultName: Boolean,
     resumePositionMs: Long?,
@@ -452,14 +473,23 @@ private fun LegacyTabletStreamsLayout(
                             }
 
                             ProviderFilterRow(
-                                groups = uiState.groups,
+                                groups = providerGroups,
                                 selectedFilter = uiState.selectedFilter,
                                 onFilterSelected = { addonId -> StreamsRepository.selectFilter(addonId) },
                                 onRefresh = onRefresh,
                             )
 
+                            if (providerGroups.any { it.streams.isNotEmpty() }) {
+                                StreamSmartFilterBar(
+                                    spec = smartFilter,
+                                    duplicatesRemoved = duplicatesRemoved,
+                                    onSpecChange = onSmartFilterChange,
+                                    modifier = Modifier.padding(bottom = 4.dp),
+                                )
+                            }
+
                             ActiveScrapersStatusBlock(
-                                groups = uiState.groups,
+                                groups = providerGroups,
                                 modifier = Modifier.padding(bottom = 4.dp),
                             )
 
@@ -535,6 +565,14 @@ private fun TabletMovieInfoPanel(
                 textAlign = TextAlign.Center,
             )
         }
+        val originalLanguage = LocalMediaOriginalLanguage.current
+        if (!originalLanguage.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(12.dp))
+            MediaOriginalLanguageChip(
+                rawLanguage = originalLanguage,
+                showAudioPrefix = true,
+            )
+        }
     }
 }
 
@@ -607,6 +645,14 @@ private fun TabletEpisodeInfoPanel(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+        val originalLanguage = LocalMediaOriginalLanguage.current
+        if (!originalLanguage.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            MediaOriginalLanguageChip(
+                rawLanguage = originalLanguage,
+                showAudioPrefix = true,
+            )
+        }
     }
 }
 

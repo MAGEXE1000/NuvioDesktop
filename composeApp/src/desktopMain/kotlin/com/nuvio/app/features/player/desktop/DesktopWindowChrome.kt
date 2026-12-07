@@ -1,6 +1,7 @@
 package com.nuvio.app.features.player.desktop
 
 import androidx.compose.ui.awt.ComposeWindow
+import com.nuvio.app.core.nativeopt.WindowsRustCore
 import java.awt.Window
 
 private const val NuvioWindowBackgroundRgb = 0x0D0D0D
@@ -31,8 +32,19 @@ internal fun applyNativeDesktopWindowChrome(window: Window) {
 
 private fun applyWindowsWindowChrome(window: Window) {
     runCatching {
+        val hwnd = AwtNativeViewResolver.resolveNativeViewPointer(window)
+        if (WindowsRustCore.applyWindowChrome(
+                windowHwnd = hwnd,
+                darkMode = true,
+                captionColorRgb = NuvioWindowBackgroundRgb,
+                borderColorRgb = NuvioWindowBackgroundRgb,
+                textColorRgb = NuvioWindowTextRgb,
+            )
+        ) {
+            return
+        }
         NativePlayerBridge.applyWindowChrome(
-            windowHwnd = AwtNativeViewResolver.resolveNativeViewPointer(window),
+            windowHwnd = hwnd,
             darkMode = true,
             captionColorRgb = NuvioWindowBackgroundRgb,
             borderColorRgb = NuvioWindowBackgroundRgb,

@@ -3,6 +3,7 @@ package com.nuvio.app.features.addons
 import co.touchlab.kermit.Logger
 import com.nuvio.app.core.auth.AuthRepository
 import com.nuvio.app.core.auth.AuthState
+import com.nuvio.app.core.deeplink.unwrapStremioWebAddonInstallUrl
 import com.nuvio.app.core.network.SupabaseProvider
 import com.nuvio.app.core.sync.putSyncOriginClientId
 import com.nuvio.app.features.profiles.ProfileRepository
@@ -189,10 +190,7 @@ object AddonRepository {
         if (isUsingPrimaryAddonsFromSecondaryProfile()) {
             return AddAddonResult.Error(getString(Res.string.profile_primary_addons_required))
         }
-        if (_uiState.value.addons.any { it.manifestUrl == manifest.transportUrl }) {
-            return AddAddonResult.Error(getString(Res.string.addon_already_installed))
-        }
-        return installManifest(manifest.transportUrl, manifest)
+        return installOrUpdateManifest(manifest.transportUrl, manifest)
     }
 
     suspend fun addAddon(rawUrl: String): AddAddonResult {
@@ -206,15 +204,28 @@ object AddonRepository {
             return AddAddonResult.Error(error.message ?: getString(Res.string.addon_invalid_url))
         }
 
-        if (_uiState.value.addons.any { it.manifestUrl == manifestUrl }) {
-            return AddAddonResult.Error(getString(Res.string.addon_already_installed))
-        }
-
+        var resolvedManifestUrl = manifestUrl
         val manifest = try {
             withContext(Dispatchers.Default) {
-                val payload = fetchAddonResponseText(manifestUrl)
+                val payload = try {
+                    fetchAddonResponseText(manifestUrl, forceRefresh = true)
+                } catch (primaryError: Throwable) {
+                    val fallbackUrl = fallbackManifestUrlIfDifferent(rawUrl, manifestUrl)
+                    val mirrorUrl = mirrorFallbackManifestUrl(resolvedManifestUrl)
+                    when {
+                        fallbackUrl != null && primaryError.message?.contains("404") == true -> {
+                            resolvedManifestUrl = fallbackUrl
+                            fetchAddonResponseText(fallbackUrl, forceRefresh = true)
+                        }
+                        mirrorUrl != null -> {
+                            resolvedManifestUrl = mirrorUrl
+                            fetchAddonResponseText(mirrorUrl, forceRefresh = true)
+                        }
+                        else -> throw primaryError
+                    }
+                }
                 AddonManifestParser.parse(
-                    manifestUrl = manifestUrl,
+                    manifestUrl = resolvedManifestUrl,
                     payload = payload,
                 )
             }
@@ -225,23 +236,23 @@ object AddonRepository {
         if (manifest.isTrackingAddon) {
             return AddAddonResult.TrackingConsentRequired(manifest)
         }
-        return installManifest(manifestUrl, manifest)
+        return installOrUpdateManifest(resolvedManifestUrl, manifest)
     }
 
-    private fun installManifest(manifestUrl: String, manifest: AddonManifest): AddAddonResult {
+    private fun installOrUpdateManifest(manifestUrl: String, manifest: AddonManifest): AddAddonResult {
+        var wasUpdated = false
         _uiState.update { current ->
-            current.copy(
-                addons = current.addons + ManagedAddon(
-                    manifestUrl = manifestUrl,
-                    manifest = manifest,
-                    isRefreshing = false,
-                    errorMessage = null,
-                ),
+            val (nextAddons, updated) = upsertOrReconfigureAddon(
+                addons = current.addons,
+                manifestUrl = manifestUrl,
+                manifest = manifest,
             )
+            wasUpdated = updated
+            current.copy(addons = nextAddons)
         }
         persist()
         pushToServer()
-        return AddAddonResult.Success(manifest)
+        return AddAddonResult.Success(manifest = manifest, updated = wasUpdated)
     }
 
     fun removeAddon(manifestUrl: String) {
@@ -504,33 +515,108 @@ private fun ManagedAddon?.toPendingAddon(
 private fun dedupeManifestUrls(urls: List<String>): List<String> =
     urls.map(::ensureManifestSuffix).distinct()
 
+internal fun upsertOrReconfigureAddon(
+    addons: List<ManagedAddon>,
+    manifestUrl: String,
+    manifest: AddonManifest,
+): Pair<List<ManagedAddon>, Boolean> {
+    val existingIndex = addons.indexOfFirst { it.manifestUrl.equals(manifestUrl, ignoreCase = true) }
+        .takeIf { it >= 0 }
+        ?: manifest.id.trim().takeIf(String::isNotEmpty)?.let { id ->
+            addons.indexOfFirst { installed ->
+                installed.manifest?.id?.trim()?.equals(id, ignoreCase = true) == true
+            }
+        }
+        ?: -1
+
+    if (existingIndex < 0) {
+        val appended = addons + ManagedAddon(
+            manifestUrl = manifestUrl,
+            manifest = manifest,
+            isRefreshing = false,
+            errorMessage = null,
+        )
+        return appended to false
+    }
+
+    val existing = addons[existingIndex]
+    val replaced = existing.copy(
+        manifestUrl = manifestUrl,
+        manifest = manifest,
+        isRefreshing = false,
+        errorMessage = null,
+    )
+    val next = addons.toMutableList().apply {
+        set(existingIndex, replaced)
+    }
+    return next to true
+}
+
 private fun ensureManifestSuffix(url: String): String {
     val path = url.substringBefore("?").trimEnd('/')
     val query = url.substringAfter("?", "")
-    val withSuffix = if (path.endsWith("/manifest.json")) path else "$path/manifest.json"
+    val basePath = stripConfigurePathSuffix(path)
+    val withSuffix = if (basePath.endsWith(".json", ignoreCase = true)) basePath else "$basePath/manifest.json"
     val manifestUrl = if (query.isEmpty()) withSuffix else "$withSuffix?$query"
     return manifestUrl.encodeUnsafeHttpUrlCharacters()
 }
 
-private fun normalizeManifestUrl(rawUrl: String): String {
-    val trimmed = rawUrl.trim()
+private fun stripConfigurePathSuffix(path: String): String {
+    val trimmed = path.trimEnd('/')
+    return when {
+        trimmed.endsWith("/configure/manifest.json", ignoreCase = true) ->
+            trimmed.dropLast("/configure/manifest.json".length).trimEnd('/')
+        trimmed.endsWith("/configure", ignoreCase = true) ->
+            trimmed.dropLast("/configure".length).trimEnd('/')
+        else -> trimmed
+    }
+}
+
+internal fun normalizeManifestUrl(rawUrl: String): String {
+    val trimmed = rawUrl.trim().trim('"', '\'')
     require(trimmed.isNotEmpty()) { runBlocking { getString(Res.string.addons_error_enter_url) } }
 
-    val normalizedScheme = when {
-        trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
-        trimmed.startsWith("stremio://") -> "https://${trimmed.removePrefix("stremio://")}"
-        else -> "https://$trimmed"
-    }
+    unwrapStremioWebAddonInstallUrl(trimmed)?.let { return it }
 
+    val normalizedScheme = normalizeAddonScheme(trimmed)
     val withoutFragment = normalizedScheme.substringBefore("#")
     val query = withoutFragment.substringAfter("?", "")
-    val path = withoutFragment.substringBefore("?").trimEnd('/')
-    val manifestPath = if (path.endsWith("/manifest.json")) {
-        path
+    val rawPath = withoutFragment.substringBefore("?").trimEnd('/')
+    val basePath = stripConfigurePathSuffix(rawPath)
+    val manifestPath = if (basePath.endsWith(".json", ignoreCase = true)) {
+        basePath
     } else {
-        "$path/manifest.json"
+        "$basePath/manifest.json"
     }
 
     val manifestUrl = if (query.isEmpty()) manifestPath else "$manifestPath?$query"
     return manifestUrl.encodeUnsafeHttpUrlCharacters()
 }
+
+internal const val TMDB_BEAMUP_HOST = "94c8cb9f702d-tmdb-addon.baby-beamup.club"
+internal const val TMDB_ELFHOSTED_HOST = "tmdb.elfhosted.com"
+
+internal fun mirrorFallbackManifestUrl(manifestUrl: String): String? {
+    val trimmed = manifestUrl.trim()
+    if (!trimmed.contains(TMDB_BEAMUP_HOST, ignoreCase = true)) return null
+    val replaced = trimmed.replace(TMDB_BEAMUP_HOST, TMDB_ELFHOSTED_HOST, ignoreCase = true)
+    return replaced.takeIf { !it.equals(trimmed, ignoreCase = true) }
+}
+
+internal fun fallbackManifestUrlIfDifferent(rawUrl: String, normalizedManifestUrl: String): String? {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return null
+    val candidate = normalizeAddonScheme(trimmed)
+        .substringBefore("#")
+        .encodeUnsafeHttpUrlCharacters()
+    return candidate.takeIf { it != normalizedManifestUrl }
+}
+
+private fun normalizeAddonScheme(trimmed: String): String =
+    when {
+        trimmed.startsWith("http://", ignoreCase = true) -> "http://" + trimmed.substring("http://".length)
+        trimmed.startsWith("https://", ignoreCase = true) -> "https://" + trimmed.substring("https://".length)
+        trimmed.startsWith("stremio://", ignoreCase = true) -> "https://" + trimmed.substring("stremio://".length)
+        trimmed.startsWith("nuvio://", ignoreCase = true) -> "https://" + trimmed.substring("nuvio://".length)
+        else -> "https://$trimmed"
+    }

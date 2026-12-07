@@ -1,0 +1,2396 @@
+package com.nuvio.app.features.player.desktop
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.currentCompositionLocalContext
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.awt.ComposeDialog
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import com.nuvio.app.core.nativeopt.WindowsRustCore
+import com.nuvio.app.features.player.AudioTrack
+import com.nuvio.app.features.player.PlayerControlChapter
+import com.nuvio.app.features.player.PlayerControlsAction
+import com.nuvio.app.features.player.PlayerControlsState
+import java.awt.Component
+import java.awt.Cursor
+import java.awt.Dialog
+import java.awt.Point
+import java.awt.Toolkit
+import java.awt.Window
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
+import java.awt.event.WindowAdapter
+import java.awt.event.WindowEvent
+import java.awt.image.BufferedImage
+import java.util.concurrent.atomic.AtomicLong
+import javax.swing.JComponent
+import javax.swing.SwingUtilities
+import javax.swing.WindowConstants
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+
+internal val PlayerEaseOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+internal val PlayerEaseIn = CubicBezierEasing(0.4f, 0f, 1f, 1f)
+internal val PlayerSpringMicro = spring<Float>(
+    dampingRatio = 0.72f,
+    stiffness = Spring.StiffnessMediumLow,
+)
+
+private val EmptyHiddenAwtCursor: Cursor by lazy {
+    val img = BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB)
+    Toolkit.getDefaultToolkit().createCustomCursor(img, Point(0, 0), "nuvio-overlay-hidden-cursor")
+}
+
+private val HiddenPointerIcon: PointerIcon by lazy { PointerIcon(EmptyHiddenAwtCursor) }
+
+internal fun hasMeaningfulPointerMove(
+    previous: Offset?,
+    current: Offset,
+    thresholdPx: Float = 3f,
+): Boolean {
+    if (previous == null) return false
+    return (current - previous).getDistanceSquared() >= thresholdPx * thresholdPx
+}
+
+internal fun stabilizeOverlayStateForHiddenChrome(
+    state: PlayerControlsState,
+    needsTimeUpdates: Boolean,
+): PlayerControlsState =
+    if (needsTimeUpdates) {
+        state
+    } else {
+        state.copy(positionMs = 0L, bufferedPositionMs = 0L)
+    }
+
+internal fun shouldOverlayReceiveTimeUpdates(
+    chromeTarget: Boolean,
+    chromeMounted: Boolean,
+    activeModal: DesktopPlayerModal,
+    skipPromptVisible: Boolean,
+    skipPromptDismissed: Boolean,
+): Boolean =
+    chromeTarget ||
+        chromeMounted ||
+        activeModal == DesktopPlayerModal.Chapters ||
+        activeModal == DesktopPlayerModal.SubmitIntro ||
+        (skipPromptVisible && !skipPromptDismissed)
+
+internal fun computeOverlayDialogBounds(
+    hostX: Int,
+    hostY: Int,
+    hostWidth: Int,
+    hostHeight: Int,
+    monitorBounds: java.awt.Rectangle?,
+    isFullscreen: Boolean,
+    avoidExactMonitorMatch: Boolean = DesktopHostOs.current == DesktopHostOs.WINDOWS,
+): java.awt.Rectangle {
+    val safeW = hostWidth.coerceAtLeast(1)
+    val safeH = hostHeight.coerceAtLeast(1)
+    if (!avoidExactMonitorMatch || monitorBounds == null) {
+        return java.awt.Rectangle(hostX, hostY, safeW, safeH)
+    }
+    val coversFullMonitor =
+        hostX <= monitorBounds.x &&
+            hostY <= monitorBounds.y &&
+            hostX + safeW >= monitorBounds.x + monitorBounds.width &&
+            hostY + safeH >= monitorBounds.y + monitorBounds.height
+    val matchesFullscreenSize =
+        isFullscreen && safeW >= monitorBounds.width && safeH >= monitorBounds.height
+    return if (coversFullMonitor || matchesFullscreenSize) {
+        // Keep the transparent GPU-backed ComposeDialog 1 logical pixel shorter than the
+        // full monitor rect on Windows so DWM does not promote it to opaque fullscreen flip.
+        java.awt.Rectangle(hostX, hostY, safeW, (safeH - 1).coerceAtLeast(1))
+    } else {
+        java.awt.Rectangle(hostX, hostY, safeW, safeH)
+    }
+}
+
+@Composable
+internal fun DesktopNativePlayerOverlay(
+    host: NativePlayerHost,
+    controller: NativePlayerController,
+    state: PlayerControlsState,
+    isInPip: Boolean,
+    onScrubChange: (Long) -> Boolean,
+    onScrubFinished: (Long) -> Boolean,
+) {
+    val compositionLocalContext = currentCompositionLocalContext
+    var overlayNeedsTimeUpdates by remember { mutableStateOf(true) }
+    val effectiveState = remember(state, overlayNeedsTimeUpdates) {
+        stabilizeOverlayStateForHiddenChrome(state, overlayNeedsTimeUpdates)
+    }
+    val latestState by rememberUpdatedState(effectiveState)
+    val latestIsInPip by rememberUpdatedState(isInPip)
+    val latestOnScrubChange by rememberUpdatedState(onScrubChange)
+    val latestOnScrubFinished by rememberUpdatedState(onScrubFinished)
+
+    val activeHost: Component = if (isInPip) {
+        DesktopPlayerPictureInPicture.pipWindow?.videoHolderPanel ?: host
+    } else {
+        host
+    }
+    val ownerWindow: Window? = remember(activeHost, isInPip) {
+        if (isInPip) {
+            DesktopPlayerPictureInPicture.pipWindow
+        } else {
+            SwingUtilities.getWindowAncestor(activeHost)
+        }
+    }
+
+    var dialogInstance by remember { mutableStateOf<ComposeDialog?>(null) }
+
+    DisposableEffect(ownerWindow, activeHost, controller, isInPip) {
+        val owner = ownerWindow
+        if (owner == null || !activeHost.isDisplayable) {
+            onDispose { }
+        } else {
+            val dialog = ComposeDialog(
+                owner,
+                Dialog.ModalityType.MODELESS,
+                owner.graphicsConfiguration,
+            ).apply {
+                defaultCloseOperation = WindowConstants.DO_NOTHING_ON_CLOSE
+                title = ""
+                isUndecorated = true
+                isTransparent = true
+                isResizable = false
+                focusableWindowState = true
+                if (isInPip) {
+                    isAlwaysOnTop = true
+                }
+                this.compositionLocalContext = compositionLocalContext
+            }
+
+            var toolWindowApplied = false
+
+            fun ensureToolWindowStyle() {
+                if (toolWindowApplied || DesktopHostOs.current != DesktopHostOs.WINDOWS || !dialog.isDisplayable) {
+                    return
+                }
+                val applied = runCatching {
+                    val hwnd = AwtNativeViewResolver.resolveNativeViewPointer(dialog)
+                    WindowsRustCore.setToolWindow(hwnd)
+                }.getOrDefault(false)
+                if (applied) {
+                    toolWindowApplied = true
+                }
+            }
+
+            fun syncBounds() {
+                if (!activeHost.isShowing || !owner.isVisible) {
+                    if (dialog.isVisible) dialog.isVisible = false
+                    return
+                }
+                val isIconified = (owner as? java.awt.Frame)?.let {
+                    (it.extendedState and java.awt.Frame.ICONIFIED) != 0
+                } ?: false
+                if (isIconified) {
+                    if (dialog.isVisible) dialog.isVisible = false
+                    return
+                }
+                val w = activeHost.width
+                val h = activeHost.height
+                if (w <= 1 || h <= 1) return
+                val loc = runCatching { activeHost.locationOnScreen }.getOrNull() ?: return
+                val targetBounds = computeOverlayDialogBounds(
+                    hostX = loc.x,
+                    hostY = loc.y,
+                    hostWidth = w,
+                    hostHeight = h,
+                    monitorBounds = (activeHost.graphicsConfiguration ?: owner.graphicsConfiguration)?.bounds,
+                    isFullscreen = isDesktopAppFullscreen(owner),
+                )
+                if (dialog.x != targetBounds.x ||
+                    dialog.y != targetBounds.y ||
+                    dialog.width != targetBounds.width ||
+                    dialog.height != targetBounds.height
+                ) {
+                    dialog.setBounds(
+                        targetBounds.x,
+                        targetBounds.y,
+                        targetBounds.width,
+                        targetBounds.height,
+                    )
+                }
+                ensureToolWindowStyle()
+                if (!dialog.isVisible) {
+                    dialog.isVisible = true
+                    ensureToolWindowStyle()
+                }
+            }
+
+            controller.onRequestOverlayFocus = {
+                SwingUtilities.invokeLater {
+                    if (dialog.isDisplayable && dialog.isVisible) {
+                        dialog.requestFocus()
+                    }
+                }
+            }
+
+            dialog.setContent {
+                DesktopNativePlayerOverlayContent(
+                    dialog = dialog,
+                    controller = controller,
+                    state = latestState,
+                    isInPip = latestIsInPip,
+                    onNeedsTimeUpdatesChanged = { overlayNeedsTimeUpdates = it },
+                    onScrubChange = { pos -> latestOnScrubChange(pos) },
+                    onScrubFinished = { pos -> latestOnScrubFinished(pos) },
+                )
+            }
+
+            val compListener = object : ComponentAdapter() {
+                override fun componentResized(e: ComponentEvent?) = syncBounds()
+                override fun componentMoved(e: ComponentEvent?) = syncBounds()
+                override fun componentShown(e: ComponentEvent?) = syncBounds()
+                override fun componentHidden(e: ComponentEvent?) {
+                    if (dialog.isVisible) dialog.isVisible = false
+                }
+            }
+            val winListener = object : WindowAdapter() {
+                override fun windowIconified(e: WindowEvent?) {
+                    if (dialog.isVisible) dialog.isVisible = false
+                }
+
+                override fun windowDeiconified(e: WindowEvent?) = syncBounds()
+                override fun windowActivated(e: WindowEvent?) = syncBounds()
+                override fun windowClosing(e: WindowEvent?) {
+                    if (dialog.isVisible) dialog.isVisible = false
+                }
+
+                override fun windowClosed(e: WindowEvent?) {
+                    if (dialog.isVisible) dialog.isVisible = false
+                }
+            }
+            val dialogWinListener = object : WindowAdapter() {
+                override fun windowClosing(e: WindowEvent?) {
+                    owner.dispatchEvent(WindowEvent(owner, WindowEvent.WINDOW_CLOSING))
+                }
+            }
+
+            activeHost.addComponentListener(compListener)
+            owner.addComponentListener(compListener)
+            owner.addWindowListener(winListener)
+            dialog.addWindowListener(dialogWinListener)
+            syncBounds()
+            dialogInstance = dialog
+
+            onDispose {
+                if (controller.onRequestOverlayFocus != null) {
+                    controller.onRequestOverlayFocus = null
+                }
+                activeHost.removeComponentListener(compListener)
+                owner.removeComponentListener(compListener)
+                owner.removeWindowListener(winListener)
+                dialog.removeWindowListener(dialogWinListener)
+                dialogInstance = null
+                dialog.isVisible = false
+                dialog.dispose()
+            }
+        }
+    }
+
+    LaunchedEffect(dialogInstance, activeHost.width, activeHost.height) {
+        val dialog = dialogInstance ?: return@LaunchedEffect
+        val owner = ownerWindow ?: return@LaunchedEffect
+        if (activeHost.isShowing && owner.isVisible && activeHost.width > 1 && activeHost.height > 1) {
+            val loc = runCatching { activeHost.locationOnScreen }.getOrNull()
+            if (loc != null) {
+                val targetBounds = computeOverlayDialogBounds(
+                    hostX = loc.x,
+                    hostY = loc.y,
+                    hostWidth = activeHost.width,
+                    hostHeight = activeHost.height,
+                    monitorBounds = (activeHost.graphicsConfiguration ?: owner.graphicsConfiguration)?.bounds,
+                    isFullscreen = isDesktopAppFullscreen(owner),
+                )
+                dialog.setBounds(
+                    targetBounds.x,
+                    targetBounds.y,
+                    targetBounds.width,
+                    targetBounds.height,
+                )
+                if (!dialog.isVisible) dialog.isVisible = true
+            }
+        }
+    }
+
+    LaunchedEffect(dialogInstance, activeHost, ownerWindow) {
+        val dialog = dialogInstance ?: return@LaunchedEffect
+        val owner = ownerWindow ?: return@LaunchedEffect
+        desktopFullscreenChanges.drop(1).collect {
+            fun syncNow() {
+                if (!activeHost.isShowing || !owner.isVisible || !dialog.isDisplayable) return
+                val w = activeHost.width
+                val h = activeHost.height
+                if (w <= 1 || h <= 1) return
+                val loc = runCatching { activeHost.locationOnScreen }.getOrNull() ?: return
+                val targetBounds = computeOverlayDialogBounds(
+                    hostX = loc.x,
+                    hostY = loc.y,
+                    hostWidth = w,
+                    hostHeight = h,
+                    monitorBounds = (activeHost.graphicsConfiguration ?: owner.graphicsConfiguration)?.bounds,
+                    isFullscreen = isDesktopAppFullscreen(owner),
+                )
+                dialog.setBounds(
+                    targetBounds.x,
+                    targetBounds.y,
+                    targetBounds.width,
+                    targetBounds.height,
+                )
+                dialog.repaint()
+            }
+            SwingUtilities.invokeLater { syncNow() }
+            delay(60L)
+            SwingUtilities.invokeLater { syncNow() }
+        }
+    }
+}
+
+@Composable
+internal fun DesktopInlinePlayerOverlay(
+    controller: NativePlayerController,
+    state: PlayerControlsState,
+    onScrubChange: (Long) -> Boolean,
+    onScrubFinished: (Long) -> Boolean,
+) {
+    var overlayNeedsTimeUpdates by remember { mutableStateOf(true) }
+    val effectiveState = remember(state, overlayNeedsTimeUpdates) {
+        stabilizeOverlayStateForHiddenChrome(state, overlayNeedsTimeUpdates)
+    }
+    val focusRequester = remember { FocusRequester() }
+
+    DisposableEffect(controller, focusRequester) {
+        controller.onRequestOverlayFocus = {
+            runCatching { focusRequester.requestFocus() }
+        }
+        onDispose {
+            if (controller.onRequestOverlayFocus != null) {
+                controller.onRequestOverlayFocus = null
+            }
+        }
+    }
+
+    DesktopNativePlayerOverlayContent(
+        dialog = null,
+        controller = controller,
+        state = effectiveState,
+        isInPip = false,
+        externalFocusRequester = focusRequester,
+        onNeedsTimeUpdatesChanged = { overlayNeedsTimeUpdates = it },
+        onScrubChange = onScrubChange,
+        onScrubFinished = onScrubFinished,
+    )
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun DesktopNativePlayerOverlayContent(
+    dialog: ComposeDialog?,
+    controller: NativePlayerController,
+    state: PlayerControlsState,
+    isInPip: Boolean,
+    externalFocusRequester: FocusRequester? = null,
+    onNeedsTimeUpdatesChanged: (Boolean) -> Unit,
+    onScrubChange: (Long) -> Boolean,
+    onScrubFinished: (Long) -> Boolean,
+) {
+    val theme = rememberDesktopPlayerThemeColors(state)
+    val focusRequester = externalFocusRequester ?: remember { FocusRequester() }
+
+    var activeModal by remember { mutableStateOf(DesktopPlayerModal.None) }
+    var audioTracks by remember { mutableStateOf<List<AudioTrack>>(emptyList()) }
+    var chromeVisible by remember { mutableStateOf(true) }
+    val lastActivityAtMs = remember { AtomicLong(System.currentTimeMillis()) }
+    val lastCursorEventAtMs = remember { AtomicLong(0L) }
+    var showRemainingTime by remember { mutableStateOf(false) }
+    var pipLocked by remember { mutableStateOf(false) }
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubPositionMs by remember { mutableLongStateOf(0L) }
+    var preMuteVolume by remember { mutableFloatStateOf(1f) }
+    var localVolume by remember { mutableFloatStateOf(controller.volumeLevel) }
+    var toastMessage by remember { mutableStateOf<String?>(null) }
+    var toastIcon by remember { mutableStateOf<ImageVector?>(null) }
+    var toastToken by remember { mutableLongStateOf(0L) }
+    var isFullscreen by remember { mutableStateOf(controller.isFullscreen()) }
+    var lastPointerPos by remember { mutableStateOf<Offset?>(null) }
+    var showStatsHud by remember { mutableStateOf(false) }
+    var liveStats by remember { mutableStateOf(DesktopPlayerLiveStats()) }
+    val pictureState by DesktopPlayerPictureSettings.uiState.collectAsState()
+
+    LaunchedEffect(controller) {
+        desktopFullscreenChanges.collect {
+            isFullscreen = controller.isFullscreen()
+        }
+    }
+
+    LaunchedEffect(showStatsHud) {
+        if (!showStatsHud) return@LaunchedEffect
+        while (true) {
+            liveStats = withContext(Dispatchers.IO) { controller.collectLiveStats() }
+            delay(1_000L)
+        }
+    }
+
+    LaunchedEffect(state.volumeLevel) {
+        state.volumeLevel?.let { localVolume = it }
+    }
+    LaunchedEffect(state.closeModalsToken) {
+        if (state.closeModalsToken > 0L) {
+            activeModal = DesktopPlayerModal.None
+        }
+    }
+    LaunchedEffect(state.submitIntroSuccessToken) {
+        if (state.submitIntroSuccessToken > 0L && activeModal == DesktopPlayerModal.SubmitIntro) {
+            activeModal = DesktopPlayerModal.None
+        }
+    }
+    LaunchedEffect(state.notificationToken) {
+        if (state.notificationToken > 0L && state.notificationMessage.isNotBlank()) {
+            toastMessage = state.notificationMessage
+            toastIcon = DesktopPlayerIcons.Info
+            toastToken++
+        }
+    }
+    LaunchedEffect(isInPip) {
+        if (!isInPip) pipLocked = false
+        if (isInPip) activeModal = DesktopPlayerModal.None
+    }
+
+    fun showToast(text: String, icon: ImageVector? = null) {
+        if (text.isBlank()) return
+        toastMessage = text
+        toastIcon = icon
+        toastToken++
+    }
+
+    LaunchedEffect(toastToken) {
+        if (toastToken > 0L && toastMessage != null) {
+            delay(1800L)
+            toastMessage = null
+        }
+    }
+
+    fun noteActivity() {
+        val now = System.currentTimeMillis()
+        lastActivityAtMs.set(now)
+        if (!chromeVisible) chromeVisible = true
+        val prevDispatch = lastCursorEventAtMs.get()
+        if (now - prevDispatch >= 400L && lastCursorEventAtMs.compareAndSet(prevDispatch, now)) {
+            controller.dispatchOverlayEvent("cursorActivity", 0.0)
+        }
+    }
+
+    // Auto-hide chrome & mouse cursor when playing uninterrupted, polling a plain AtomicLong so
+    // mouse movement over the video never triggers full-overlay recomposition.
+    LaunchedEffect(chromeVisible, state.isPlaying, activeModal, isScrubbing, state.showOpeningOverlay, state.playbackErrorMessage) {
+        if (!chromeVisible ||
+            !state.isPlaying ||
+            activeModal != DesktopPlayerModal.None ||
+            isScrubbing ||
+            state.showOpeningOverlay ||
+            state.playbackErrorMessage.isNotBlank()
+        ) {
+            return@LaunchedEffect
+        }
+        while (true) {
+            val remaining = 3000L - (System.currentTimeMillis() - lastActivityAtMs.get())
+            if (remaining <= 0L) {
+                chromeVisible = false
+                break
+            }
+            delay(remaining.coerceIn(100L, 500L))
+        }
+    }
+
+    val hideCursor = !chromeVisible &&
+        activeModal == DesktopPlayerModal.None &&
+        state.isPlaying &&
+        !state.showOpeningOverlay &&
+        state.playbackErrorMessage.isBlank() &&
+        !(isInPip && pipLocked)
+
+    if (dialog != null) {
+        LaunchedEffect(hideCursor) {
+            SwingUtilities.invokeLater {
+                val cursor = if (hideCursor) EmptyHiddenAwtCursor else Cursor.getDefaultCursor()
+                dialog.cursor = cursor
+                dialog.contentPane?.cursor = cursor
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        runCatching { focusRequester.requestFocus() }
+    }
+
+    fun adjustVolumeFraction(delta: Float) {
+        val next = (localVolume + delta).coerceIn(0f, 2.0f)
+        localVolume = next
+        if (next > 0.01f) preMuteVolume = next
+        controller.dispatchOverlayEvent("volumeChange", next.toDouble())
+        showToast("${(next * 100f).roundToInt()}%", if (next <= 0.001f) DesktopPlayerIcons.VolumeMuted else DesktopPlayerIcons.Volume)
+    }
+
+    fun toggleMute() {
+        val next = if (localVolume > 0.001f) {
+            preMuteVolume = localVolume
+            0f
+        } else {
+            preMuteVolume.coerceAtLeast(0.5f)
+        }
+        localVolume = next
+        controller.dispatchOverlayEvent("volumeChange", next.toDouble())
+        showToast("${(next * 100f).roundToInt()}%", if (next <= 0.001f) DesktopPlayerIcons.VolumeMuted else DesktopPlayerIcons.Volume)
+    }
+
+    fun openModal(target: DesktopPlayerModal) {
+        noteActivity()
+        when (target) {
+            DesktopPlayerModal.Audio -> {
+                audioTracks = controller.getAudioTracks()
+                activeModal = DesktopPlayerModal.Audio
+            }
+            DesktopPlayerModal.Sources -> {
+                controller.dispatchOverlayAction(PlayerControlsAction.Sources)
+                activeModal = DesktopPlayerModal.Sources
+            }
+            DesktopPlayerModal.Episodes -> {
+                controller.dispatchOverlayAction(PlayerControlsAction.Episodes)
+                activeModal = DesktopPlayerModal.Episodes
+            }
+            DesktopPlayerModal.StreamInfo -> {
+                controller.dispatchOverlayEvent("streamInfo", 0.0)
+                activeModal = DesktopPlayerModal.StreamInfo
+            }
+            DesktopPlayerModal.SubmitIntro -> {
+                controller.dispatchOverlayAction(PlayerControlsAction.SubmitIntro)
+                activeModal = DesktopPlayerModal.SubmitIntro
+            }
+            else -> activeModal = target
+        }
+    }
+
+    fun handleKeyEvent(event: KeyEvent): Boolean {
+        if (event.type != KeyEventType.KeyDown) return false
+        noteActivity()
+        if (pipLocked && isInPip) return false
+
+        when (event.key) {
+            Key.Escape -> {
+                when {
+                    activeModal != DesktopPlayerModal.None -> activeModal = DesktopPlayerModal.None
+                    controller.isFullscreen() -> {
+                        controller.dispatchOverlayEvent("toggleFullscreen", 1.0)
+                        isFullscreen = !isFullscreen
+                    }
+                    else -> controller.dispatchOverlayAction(PlayerControlsAction.Back)
+                }
+                return true
+            }
+            Key.Spacebar, Key.K -> {
+                controller.dispatchOverlayAction(PlayerControlsAction.KeyboardTogglePlayback)
+                return true
+            }
+            Key.DirectionLeft, Key.J -> {
+                val delta = if (event.isShiftPressed) -5_000L else -10_000L
+                val action = PlayerControlsAction.KeyboardSeekBack
+                if (event.isShiftPressed) controller.seekBy(delta) else controller.dispatchOverlayAction(action)
+                showToast("${delta / 1000L}s")
+                return true
+            }
+            Key.DirectionRight, Key.L -> {
+                val delta = if (event.isShiftPressed) 5_000L else 10_000L
+                if (event.isShiftPressed) controller.seekBy(delta) else controller.dispatchOverlayAction(PlayerControlsAction.KeyboardSeekForward)
+                showToast("+${delta / 1000L}s")
+                return true
+            }
+            Key.DirectionUp -> {
+                adjustVolumeFraction(0.05f)
+                return true
+            }
+            Key.DirectionDown -> {
+                adjustVolumeFraction(-0.05f)
+                return true
+            }
+            Key.M -> {
+                toggleMute()
+                return true
+            }
+            Key.F, Key.F11 -> {
+                controller.dispatchOverlayEvent("toggleFullscreen", 0.0)
+                isFullscreen = !isFullscreen
+                return true
+            }
+            Key.C -> {
+                if (activeModal == DesktopPlayerModal.Subtitles) activeModal = DesktopPlayerModal.None else openModal(DesktopPlayerModal.Subtitles)
+                return true
+            }
+            Key.A -> {
+                if (activeModal == DesktopPlayerModal.Audio) activeModal = DesktopPlayerModal.None else openModal(DesktopPlayerModal.Audio)
+                return true
+            }
+            Key.I -> {
+                if (event.isShiftPressed) {
+                    showStatsHud = !showStatsHud
+                    showToast(if (showStatsHud) "Stats HUD: On" else "Stats HUD: Off", DesktopPlayerIcons.Info)
+                } else {
+                    if (activeModal == DesktopPlayerModal.StreamInfo) activeModal = DesktopPlayerModal.None else openModal(DesktopPlayerModal.StreamInfo)
+                }
+                return true
+            }
+            Key.V -> {
+                if (activeModal == DesktopPlayerModal.Picture) activeModal = DesktopPlayerModal.None else openModal(DesktopPlayerModal.Picture)
+                return true
+            }
+            Key.H -> {
+                if (activeModal == DesktopPlayerModal.Shortcuts) activeModal = DesktopPlayerModal.None else openModal(DesktopPlayerModal.Shortcuts)
+                return true
+            }
+            Key.MediaPlayPause -> {
+                controller.dispatchMediaPlayback(null)
+                return true
+            }
+            Key.MediaPlay -> {
+                controller.dispatchMediaPlayback(true)
+                return true
+            }
+            Key.MediaPause, Key.MediaStop -> {
+                controller.dispatchMediaPlayback(false)
+                return true
+            }
+            Key.MediaNext -> {
+                if (state.nextEpisodePlayable) {
+                    controller.dispatchOverlayEvent("playNextEpisode", 0.0)
+                } else {
+                    controller.dispatchOverlayAction(PlayerControlsAction.KeyboardSeekForward)
+                }
+                return true
+            }
+            Key.MediaPrevious -> {
+                controller.dispatchOverlayAction(PlayerControlsAction.KeyboardSeekBack)
+                return true
+            }
+            Key.VolumeMute -> {
+                toggleMute()
+                return true
+            }
+            Key.VolumeUp -> {
+                adjustVolumeFraction(0.05f)
+                return true
+            }
+            Key.VolumeDown -> {
+                adjustVolumeFraction(-0.05f)
+                return true
+            }
+            else -> return false
+        }
+    }
+
+    val displayedPositionMs = if (isScrubbing) scrubPositionMs else state.positionMs
+    val effectiveDurationMs = state.durationMs.coerceAtLeast(0L)
+    val isError = state.playbackErrorMessage.isNotBlank()
+    val chromeTarget = chromeVisible &&
+        !state.showOpeningOverlay &&
+        !isError &&
+        !(isInPip && pipLocked) &&
+        activeModal == DesktopPlayerModal.None
+    val chromeProgressState = animateFloatAsState(
+        targetValue = if (chromeTarget) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = if (chromeTarget) 260 else 360,
+            easing = PlayerEaseOut,
+        ),
+    )
+    val chromeMounted by remember {
+        derivedStateOf { chromeProgressState.value > 0.005f }
+    }
+    val needsTimeUpdates = shouldOverlayReceiveTimeUpdates(
+        chromeTarget = chromeTarget,
+        chromeMounted = chromeMounted,
+        activeModal = activeModal,
+        skipPromptVisible = state.skipPromptVisible,
+        skipPromptDismissed = state.skipPromptDismissed,
+    )
+    LaunchedEffect(needsTimeUpdates) {
+        onNeedsTimeUpdatesChanged(needsTimeUpdates)
+    }
+
+    // When hosted inside a transparent ComposeDialog (PiP / non-streaming mode), a tiny
+    // non-zero alpha keeps DirectComposition routing pointer & keyboard events cleanly.
+    // Inside DesktopInlinePlayerOverlay (dialog == null), Transparent keeps crisp frames
+    // inside the single Skia window with zero extra tint.
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (dialog != null) Color.Black.copy(alpha = 1f / 255f) else Color.Transparent)
+            .focusRequester(focusRequester)
+            .focusable()
+            .onPreviewKeyEvent(::handleKeyEvent)
+            .pointerHoverIcon(
+                icon = if (hideCursor) HiddenPointerIcon else PointerIcon.Default,
+                overrideDescendants = hideCursor,
+            )
+            .onPointerEvent(PointerEventType.Move) { event ->
+                val pos = event.changes.firstOrNull()?.position ?: return@onPointerEvent
+                val prev = lastPointerPos
+                if (prev == null) {
+                    lastPointerPos = pos
+                } else if (hasMeaningfulPointerMove(prev, pos)) {
+                    lastPointerPos = pos
+                    noteActivity()
+                }
+            }
+            .onPointerEvent(PointerEventType.Scroll) { event ->
+                noteActivity()
+                if (!(isInPip && pipLocked) && activeModal == DesktopPlayerModal.None) {
+                    val dy = event.changes.firstOrNull()?.scrollDelta?.y ?: 0f
+                    if (dy != 0f) {
+                        adjustVolumeFraction((-dy * 0.05f).coerceIn(-0.15f, 0.15f))
+                    }
+                }
+            }
+            .pointerInput(isInPip, pipLocked, activeModal) {
+                if (isInPip && pipLocked) {
+                    detectDragGestures { _, _ ->
+                        controller.dispatchOverlayEvent("dragWindow", 0.0)
+                    }
+                } else {
+                    detectTapGestures(
+                        onTap = {
+                            noteActivity()
+                            if (activeModal != DesktopPlayerModal.None) {
+                                activeModal = DesktopPlayerModal.None
+                            } else {
+                                controller.dispatchOverlayAction(PlayerControlsAction.TogglePlayback)
+                            }
+                        },
+                        onDoubleTap = {
+                            if (!isInPip && activeModal == DesktopPlayerModal.None) {
+                                controller.dispatchOverlayEvent("toggleFullscreen", 0.0)
+                                isFullscreen = !isFullscreen
+                            }
+                        },
+                    )
+                }
+            },
+    ) {
+        // Scrim Gradients
+        if (chromeMounted) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(if (isInPip) 64.dp else 148.dp)
+                    .align(Alignment.TopCenter)
+                    .graphicsLayer { alpha = chromeProgressState.value }
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Black.copy(alpha = 0.68f), Color.Transparent),
+                        ),
+                    ),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(if (isInPip) 110.dp else 250.dp)
+                    .align(Alignment.BottomCenter)
+                    .graphicsLayer { alpha = chromeProgressState.value }
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f)),
+                        ),
+                    ),
+            )
+        }
+
+        // Pause Metadata Overlay
+        val showPauseMeta = !isError &&
+            !state.showOpeningOverlay &&
+            !(isInPip && pipLocked) &&
+            state.pauseOverlayEnabled &&
+            !state.isPlaying &&
+            !state.isLoading &&
+            !chromeVisible &&
+            activeModal == DesktopPlayerModal.None
+        AnimatedVisibility(
+            visible = showPauseMeta,
+            enter = fadeIn(tween(360, easing = PlayerEaseOut)) +
+                slideInVertically(tween(360, easing = PlayerEaseOut)) { 18 },
+            exit = fadeOut(tween(240, easing = PlayerEaseIn)),
+        ) {
+            PauseMetadataView(state = state, isInPip = isInPip)
+        }
+
+        // Center Buffering Spinner
+        AnimatedVisibility(
+            visible = state.isLoading && !state.showOpeningOverlay && !isError && !(isInPip && pipLocked),
+            enter = fadeIn(tween(200)) + scaleIn(tween(220, easing = PlayerEaseOut), initialScale = 0.85f),
+            exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.85f),
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    trackColor = Color.White.copy(alpha = 0.25f),
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(44.dp),
+                )
+                val rebufferMsg = state.rebufferMessage
+                if (!rebufferMsg.isNullOrBlank()) {
+                    Column(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color.Black.copy(alpha = 0.68f))
+                            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            text = rebufferMsg,
+                            color = Color.White.copy(alpha = 0.90f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                        state.rebufferProgress?.let { progress ->
+                            Box(
+                                modifier = Modifier
+                                    .width(160.dp)
+                                    .height(3.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color.White.copy(alpha = 0.2f)),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .fillMaxWidth(progress.coerceIn(0f, 1f))
+                                        .background(theme.accent),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Top-Right Header Buttons
+        if (chromeMounted) {
+            val hPad = if (isInPip) 10.dp else 24.dp
+            val vPad = if (isInPip) 10.dp else 20.dp
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(horizontal = hPad, vertical = vPad)
+                    .graphicsLayer {
+                        val p = chromeProgressState.value
+                        alpha = p
+                        translationY = (1f - p) * (-14.dp.toPx())
+                        val scale = 0.96f + 0.04f * p
+                        scaleX = scale
+                        scaleY = scale
+                    },
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (!isInPip) {
+                    if (state.showSubmitIntro) {
+                        OverlayCircleIconButton(
+                            icon = DesktopPlayerIcons.Flag,
+                            contentDescription = state.submitIntroLabel,
+                            hoverColor = theme.selectedSurface,
+                            onClick = { openModal(DesktopPlayerModal.SubmitIntro) },
+                        )
+                    }
+                    if (state.party.available) {
+                        OverlayCircleIconButton(
+                            icon = DesktopPlayerIcons.Party,
+                            contentDescription = "Watch party",
+                            hoverColor = theme.selectedSurface,
+                            onClick = { openModal(DesktopPlayerModal.Party) },
+                        )
+                    }
+                    if (state.showVideoSettings) {
+                        OverlayCircleIconButton(
+                            icon = DesktopPlayerIcons.Build,
+                            contentDescription = state.videoSettingsLabel,
+                            hoverColor = theme.selectedSurface,
+                            onClick = { controller.dispatchOverlayAction(PlayerControlsAction.VideoSettings) },
+                        )
+                    }
+                } else {
+                    OverlayCircleIconButton(
+                        icon = DesktopPlayerIcons.Lock,
+                        contentDescription = state.lockLabel,
+                        hoverColor = theme.selectedSurface,
+                        onClick = { pipLocked = true },
+                    )
+                }
+                if (state.pipLabel.isNotBlank()) {
+                    OverlayCircleIconButton(
+                        icon = DesktopPlayerIcons.Pip,
+                        contentDescription = state.pipLabel,
+                        hoverColor = theme.selectedSurface,
+                        onClick = { controller.dispatchOverlayAction(PlayerControlsAction.PictureInPicture) },
+                    )
+                }
+                if (!isInPip) {
+                    OverlayCircleIconButton(
+                        icon = if (isFullscreen) DesktopPlayerIcons.FullscreenExit else DesktopPlayerIcons.Fullscreen,
+                        contentDescription = "Fullscreen",
+                        hoverColor = theme.selectedSurface,
+                        onClick = {
+                            controller.dispatchOverlayEvent("toggleFullscreen", 0.0)
+                            isFullscreen = !isFullscreen
+                        },
+                    )
+                    OverlayCircleIconButton(
+                        icon = DesktopPlayerIcons.Close,
+                        contentDescription = state.closeLabel,
+                        hoverColor = theme.selectedSurface,
+                        onClick = { controller.dispatchOverlayAction(PlayerControlsAction.Back) },
+                    )
+                }
+            }
+        }
+
+        // Skip Prompt Pill (Bottom Left)
+        val floatingBottomOffset by animateDpAsState(
+            targetValue = if (chromeTarget) {
+                if (isInPip) 96.dp else 156.dp
+            } else {
+                28.dp
+            },
+            animationSpec = tween(300, easing = PlayerEaseOut),
+        )
+        AnimatedVisibility(
+            visible = state.skipPromptVisible &&
+                !state.skipPromptDismissed &&
+                !state.showOpeningOverlay &&
+                !isError &&
+                !(isInPip && pipLocked) &&
+                activeModal == DesktopPlayerModal.None,
+            enter = fadeIn(tween(260, easing = PlayerEaseOut)) +
+                slideInVertically(tween(280, easing = PlayerEaseOut)) { it / 3 } +
+                scaleIn(tween(260, easing = PlayerEaseOut), initialScale = 0.95f),
+            exit = fadeOut(tween(200, easing = PlayerEaseOut)) +
+                slideOutVertically(tween(220, easing = PlayerEaseOut)) { it / 3 },
+            modifier = Modifier
+                .align(if (isInPip) Alignment.TopStart else Alignment.BottomStart)
+                .padding(
+                    start = if (isInPip) 10.dp else 24.dp,
+                    top = if (isInPip) 10.dp else 0.dp,
+                    bottom = if (isInPip) 0.dp else floatingBottomOffset,
+                ),
+        ) {
+            SkipPromptPill(
+                state = state,
+                positionMs = displayedPositionMs,
+                isInPip = isInPip,
+                onClick = { controller.dispatchOverlayEvent("skipInterval", 0.0) },
+            )
+        }
+
+        // Next Episode Card (Bottom Right)
+        AnimatedVisibility(
+            visible = state.nextEpisodeVisible &&
+                !isInPip &&
+                !state.showOpeningOverlay &&
+                !isError &&
+                activeModal == DesktopPlayerModal.None,
+            enter = fadeIn(tween(280, easing = PlayerEaseOut)) +
+                slideInVertically(tween(300, easing = PlayerEaseOut)) { it / 3 } +
+                scaleIn(tween(280, easing = PlayerEaseOut), initialScale = 0.96f),
+            exit = fadeOut(tween(200, easing = PlayerEaseOut)) +
+                slideOutVertically(tween(220, easing = PlayerEaseOut)) { it / 3 },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 24.dp, bottom = floatingBottomOffset),
+        ) {
+            NextEpisodeFloatingCard(
+                state = state,
+                onPlay = { controller.dispatchOverlayEvent("playNextEpisode", 0.0) },
+                onDismiss = { controller.dispatchOverlayEvent("dismissNextEpisode", 0.0) },
+            )
+        }
+
+        // Bottom Metadata + Progress Bar + Controls Bar
+        if (chromeMounted) {
+            val hPad = if (isInPip) 12.dp else 24.dp
+            val bPad = if (isInPip) 12.dp else 22.dp
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(start = hPad, end = hPad, bottom = bPad)
+                    .graphicsLayer {
+                        val p = chromeProgressState.value
+                        alpha = p
+                        translationY = (1f - p) * 20.dp.toPx()
+                    }
+                    // Consume clicks on bottom controls bar so they don't bubble to video play/pause
+                    .pointerInput(Unit) {
+                        detectTapGestures { noteActivity() }
+                    },
+            ) {
+                if (!isInPip) {
+                    BottomMetadataBlock(state = state, positionMs = displayedPositionMs)
+                    Spacer(Modifier.height(6.dp))
+                }
+
+                SegmentedChapterSeekBar(
+                    positionMs = displayedPositionMs,
+                    bufferedMs = state.bufferedPositionMs,
+                    durationMs = effectiveDurationMs,
+                    chapters = state.chapters,
+                    accentColors = state.themeAccentGradientColors,
+                    fillFallback = parsePlayerCssColor(state.themeTimelineFillColor, Color.White),
+                    trackColor = parsePlayerCssColor(state.themeTimelineTrackColor, Color.White.copy(alpha = 0.24f)),
+                    bufferColor = Color(0xFFD8DCE4).copy(alpha = 0.54f),
+                    onScrubStartOrMove = { targetMs ->
+                        noteActivity()
+                        isScrubbing = true
+                        scrubPositionMs = targetMs
+                        if (!onScrubChange(targetMs)) {
+                            controller.dispatchOverlayEvent("scrubChange", targetMs.toDouble())
+                        }
+                    },
+                    onScrubCommit = { targetMs ->
+                        noteActivity()
+                        isScrubbing = false
+                        scrubPositionMs = targetMs
+                        if (!onScrubFinished(targetMs)) {
+                            controller.dispatchOverlayEvent("scrubFinish", targetMs.toDouble())
+                        }
+                    },
+                )
+
+                Spacer(Modifier.height(if (isInPip) 10.dp else 14.dp))
+
+                // Action Row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    // Left action buttons
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (isInPip) 6.dp else 8.dp),
+                    ) {
+                        // Signature Solid White Circular Play/Pause Button
+                        val playInteraction = remember { MutableInteractionSource() }
+                        val playHovered by playInteraction.collectIsHoveredAsState()
+                        val playPressed by playInteraction.collectIsPressedAsState()
+                        val playScale by animateFloatAsState(
+                            targetValue = when {
+                                playPressed -> 0.91f
+                                playHovered -> 1.07f
+                                else -> 1f
+                            },
+                            animationSpec = PlayerSpringMicro,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(if (isInPip) 36.dp else 44.dp)
+                                .graphicsLayer {
+                                    scaleX = playScale
+                                    scaleY = playScale
+                                }
+                                .clip(CircleShape)
+                                .background(Color.White)
+                                .hoverable(playInteraction)
+                                .pointerHoverIcon(PointerIcon.Hand)
+                                .clickable(interactionSource = playInteraction, indication = null) {
+                                    noteActivity()
+                                    controller.dispatchOverlayAction(PlayerControlsAction.TogglePlayback)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (state.isPlaying) DesktopPlayerIcons.Pause else DesktopPlayerIcons.Play,
+                                contentDescription = if (state.isPlaying) state.pauseLabel else state.playLabel,
+                                tint = Color(0xFF101116),
+                                modifier = Modifier.size(if (isInPip) 18.dp else 21.dp),
+                            )
+                        }
+
+                        if (!isInPip) {
+                            if (state.nextEpisodePlayable) {
+                                BottomBarActionIcon(
+                                    icon = DesktopPlayerIcons.SkipNext,
+                                    label = state.nextEpisodeActionLabel,
+                                    hoverColor = theme.selectedSurface,
+                                ) {
+                                    noteActivity()
+                                    controller.dispatchOverlayEvent("playNextEpisode", 0.0)
+                                }
+                            }
+                            BottomBarActionIcon(
+                                icon = DesktopPlayerIcons.Aspect,
+                                label = state.resizeModeLabel,
+                                hoverColor = theme.selectedSurface,
+                            ) {
+                                noteActivity()
+                                controller.dispatchOverlayAction(PlayerControlsAction.ResizeMode)
+                            }
+                            BottomBarActionIcon(
+                                icon = DesktopPlayerIcons.Speed,
+                                label = state.playbackSpeedLabel,
+                                hoverColor = theme.selectedSurface,
+                            ) {
+                                openModal(DesktopPlayerModal.Speed)
+                            }
+                        }
+
+                        BottomBarActionIcon(
+                            icon = DesktopPlayerIcons.Subtitles,
+                            label = state.subtitlesLabel,
+                            hoverColor = theme.selectedSurface,
+                        ) {
+                            openModal(DesktopPlayerModal.Subtitles)
+                        }
+
+                        BottomBarActionIcon(
+                            icon = DesktopPlayerIcons.Audio,
+                            label = state.audioLabel,
+                            hoverColor = theme.selectedSurface,
+                        ) {
+                            openModal(DesktopPlayerModal.Audio)
+                        }
+
+                        if (!isInPip) {
+                            if (state.showSources) {
+                                BottomBarActionIcon(
+                                    icon = DesktopPlayerIcons.Sources,
+                                    label = state.sourcesLabel,
+                                    hoverColor = theme.selectedSurface,
+                                ) {
+                                    openModal(DesktopPlayerModal.Sources)
+                                }
+                            }
+                            if (state.showEpisodes) {
+                                BottomBarActionIcon(
+                                    icon = DesktopPlayerIcons.Episodes,
+                                    label = state.episodesLabel,
+                                    hoverColor = theme.selectedSurface,
+                                ) {
+                                    openModal(DesktopPlayerModal.Episodes)
+                                }
+                            }
+                            if (state.chapters.isNotEmpty()) {
+                                BottomBarActionIcon(
+                                    icon = DesktopPlayerIcons.Chapters,
+                                    label = state.chaptersLabel,
+                                    hoverColor = theme.selectedSurface,
+                                ) {
+                                    openModal(DesktopPlayerModal.Chapters)
+                                }
+                            }
+                            BottomBarActionIcon(
+                                icon = DesktopPlayerIcons.Tune,
+                                label = "Picture & HDR",
+                                hoverColor = theme.selectedSurface,
+                            ) {
+                                openModal(DesktopPlayerModal.Picture)
+                            }
+                            BottomBarActionIcon(
+                                icon = DesktopPlayerIcons.Info,
+                                label = state.streamInfoLabel,
+                                hoverColor = theme.selectedSurface,
+                            ) {
+                                openModal(DesktopPlayerModal.StreamInfo)
+                            }
+                        }
+                    }
+
+                    // Right Volume + Tabular Time
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (isInPip) 8.dp else 14.dp),
+                    ) {
+                        BottomBarActionIcon(
+                            icon = if (localVolume <= 0.001f) DesktopPlayerIcons.VolumeMuted else DesktopPlayerIcons.Volume,
+                            label = if (localVolume <= 0.001f) state.unmuteLabel else state.muteLabel,
+                            hoverColor = theme.selectedSurface,
+                            size = 34.dp,
+                            iconSize = 20.dp,
+                            onClick = {
+                                noteActivity()
+                                toggleMute()
+                            },
+                        )
+
+                        BoostVolumeSlider(
+                            level = localVolume,
+                            accentColor = theme.accent,
+                            width = if (isInPip) 76.dp else 144.dp,
+                            onChanging = { next ->
+                                noteActivity()
+                                localVolume = next
+                                controller.dispatchOverlayEvent("volumeChangeTemporary", next.toDouble())
+                            },
+                            onCommitted = { next ->
+                                noteActivity()
+                                localVolume = next
+                                if (next > 0.01f) preMuteVolume = next
+                                controller.dispatchOverlayEvent("volumeChange", next.toDouble())
+                                showToast("${(next * 100f).roundToInt()}%", DesktopPlayerIcons.Volume)
+                            },
+                        )
+
+                        val timeText = if (showRemainingTime && effectiveDurationMs > 0L) {
+                            val remaining = (effectiveDurationMs - displayedPositionMs).coerceAtLeast(0L)
+                            "-${formatClockDuration(remaining)} / ${formatClockDuration(effectiveDurationMs)}"
+                        } else {
+                            "${formatClockDuration(displayedPositionMs)} / ${formatClockDuration(effectiveDurationMs)}"
+                        }
+                        Text(
+                            text = timeText,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            style = TextStyle(
+                                fontFeatureSettings = "tnum",
+                                shadow = Shadow(Color.Black.copy(alpha = 0.7f), Offset(0f, 2f), 8f),
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .pointerHoverIcon(PointerIcon.Hand)
+                                .clickable {
+                                    noteActivity()
+                                    showRemainingTime = !showRemainingTime
+                                }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // PiP Lock Hover Unlock Button
+        val unlockInteraction = remember { MutableInteractionSource() }
+        val unlockHovered by unlockInteraction.collectIsHoveredAsState()
+        AnimatedVisibility(
+            visible = isInPip && pipLocked && (unlockHovered || chromeVisible),
+            enter = fadeIn(tween(180)) + scaleIn(tween(200, easing = PlayerEaseOut), initialScale = 0.88f),
+            exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.88f),
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF121318).copy(alpha = 0.85f))
+                    .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                    .hoverable(unlockInteraction)
+                    .pointerHoverIcon(PointerIcon.Hand)
+                    .clickable { pipLocked = false },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = DesktopPlayerIcons.LockOpen,
+                    contentDescription = state.unlockLabel,
+                    tint = Color.White,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+        }
+
+        // Opening Loading Overlay
+        AnimatedVisibility(
+            visible = state.showOpeningOverlay && !isInPip,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(340, easing = PlayerEaseOut)),
+        ) {
+            OpeningOverlayView(
+                state = state,
+                theme = theme,
+                isFullscreen = isFullscreen,
+                onToggleFullscreen = {
+                    controller.dispatchOverlayEvent("toggleFullscreen", 0.0)
+                    isFullscreen = !isFullscreen
+                },
+                onBack = { controller.dispatchOverlayAction(PlayerControlsAction.Back) },
+            )
+        }
+
+        // Error Overlay
+        AnimatedVisibility(
+            visible = isError,
+            enter = fadeIn(tween(220, easing = PlayerEaseOut)),
+            exit = fadeOut(tween(180)),
+        ) {
+            PlaybackErrorOverlayView(
+                state = state,
+                theme = theme,
+                onBack = { controller.dispatchOverlayAction(PlayerControlsAction.Back) },
+            )
+        }
+
+        // Modals
+        val modalPositionMs = if (activeModal == DesktopPlayerModal.Chapters || activeModal == DesktopPlayerModal.SubmitIntro) {
+            displayedPositionMs
+        } else {
+            0L
+        }
+        DesktopPlayerModalHost(
+            modal = activeModal,
+            state = state,
+            positionMs = modalPositionMs,
+            durationMs = effectiveDurationMs,
+            currentSpeed = controller.cachedPlaybackSpeed,
+            audioTracks = audioTracks,
+            showStatsHud = showStatsHud,
+            pictureState = pictureState,
+            theme = theme,
+            onDismiss = { activeModal = DesktopPlayerModal.None },
+            onSendEvent = { type, value ->
+                noteActivity()
+                controller.dispatchOverlayEvent(type, value)
+            },
+            onSelectSpeed = { speed ->
+                noteActivity()
+                controller.dispatchOverlayEvent("setPlaybackSpeed", speed.toDouble())
+                activeModal = DesktopPlayerModal.None
+            },
+            onSelectAudioTrack = { index ->
+                noteActivity()
+                controller.selectAudioTrack(index)
+                audioTracks = controller.getAudioTracks()
+                activeModal = DesktopPlayerModal.None
+            },
+            onToggleStatsHud = {
+                noteActivity()
+                showStatsHud = !showStatsHud
+            },
+            onPictureStateChange = { nextState ->
+                noteActivity()
+                DesktopPlayerPictureSettings.setToneMapping(nextState.toneMapping)
+                DesktopPlayerPictureSettings.setBrightness(nextState.brightness)
+                DesktopPlayerPictureSettings.setContrast(nextState.contrast)
+                DesktopPlayerPictureSettings.setSaturation(nextState.saturation)
+                DesktopPlayerPictureSettings.setGamma(nextState.gamma)
+                DesktopPlayerPictureSettings.setSharpen(nextState.sharpen)
+                controller.applyVideoPicture(nextState)
+            },
+            onResetPictureState = {
+                noteActivity()
+                DesktopPlayerPictureSettings.reset()
+                controller.applyVideoPicture(DesktopVideoPictureState())
+            },
+        )
+
+        if (showStatsHud && !isInPip && !state.showOpeningOverlay) {
+            LiveStatsHudCard(
+                stats = liveStats,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 24.dp, top = if (chromeVisible) 86.dp else 24.dp),
+            )
+        }
+
+        // Toast Notification (Top-Center)
+        AnimatedVisibility(
+            visible = toastMessage != null,
+            enter = fadeIn(tween(180, easing = PlayerEaseOut)) +
+                slideInVertically(tween(200, easing = PlayerEaseOut)) { -it / 2 } +
+                scaleIn(tween(180, easing = PlayerEaseOut), initialScale = 0.92f),
+            exit = fadeOut(tween(200, easing = PlayerEaseOut)) +
+                slideOutVertically(tween(200, easing = PlayerEaseOut)) { -it / 2 } +
+                scaleOut(tween(180, easing = PlayerEaseOut), targetScale = 0.94f),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 20.dp),
+        ) {
+            toastMessage?.let { text ->
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF161618).copy(alpha = 0.90f))
+                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(18.dp))
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    toastIcon?.let { icon ->
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Text(
+                        text = text,
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BottomMetadataBlock(
+    state: PlayerControlsState,
+    positionMs: Long,
+) {
+    val activeChapterTitle = remember(state.chapters, state.chapterTitleEnabled, positionMs) {
+        if (!state.chapterTitleEnabled || state.chapters.isEmpty()) {
+            ""
+        } else {
+            state.chapters.lastOrNull { it.startMs <= positionMs }?.title.orEmpty()
+        }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        if (state.title.isNotBlank()) {
+            Text(
+                text = state.title,
+                color = Color.White,
+                fontSize = 23.sp,
+                lineHeight = 28.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = TextStyle(shadow = Shadow(Color.Black.copy(alpha = 0.7f), Offset(0f, 2f), 10f)),
+            )
+        }
+        if (state.episodeText.isNotBlank()) {
+            Text(
+                text = state.episodeText,
+                color = Color.White.copy(alpha = 0.88f),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (state.streamTitle.isNotBlank() || state.providerName.isNotBlank()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (state.streamTitle.isNotBlank()) {
+                    Text(
+                        text = state.streamTitle,
+                        color = Color.White.copy(alpha = 0.72f),
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+                if (state.providerName.isNotBlank()) {
+                    Text(
+                        text = state.providerName,
+                        color = Color.White.copy(alpha = 0.58f),
+                        fontSize = 13.sp,
+                        fontStyle = FontStyle.Italic,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        if (activeChapterTitle.isNotBlank()) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = activeChapterTitle,
+                color = Color.White.copy(alpha = 0.90f),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SegmentedChapterSeekBar(
+    positionMs: Long,
+    bufferedMs: Long,
+    durationMs: Long,
+    chapters: List<PlayerControlChapter>,
+    accentColors: List<String>,
+    fillFallback: Color,
+    trackColor: Color,
+    bufferColor: Color,
+    onScrubStartOrMove: (Long) -> Unit,
+    onScrubCommit: (Long) -> Unit,
+) {
+    val safeDuration = durationMs.coerceAtLeast(1L)
+    val playedFraction = (positionMs.toFloat() / safeDuration).coerceIn(0f, 1f)
+    val bufferedFraction = (bufferedMs.toFloat() / safeDuration).coerceIn(0f, 1f)
+    val progressBrush = remember(accentColors, fillFallback) {
+        val parsed = accentColors.map { parsePlayerCssColor(it, fillFallback) }
+        if (parsed.size >= 2) {
+            Brush.horizontalGradient(parsed)
+        } else {
+            Brush.horizontalGradient(listOf(fillFallback, fillFallback))
+        }
+    }
+
+    var widthPx by remember { mutableFloatStateOf(1f) }
+    var hoverX by remember { mutableFloatStateOf(-1f) }
+    var lastTooltipHoverX by remember { mutableFloatStateOf(0f) }
+    if (hoverX >= 0f) lastTooltipHoverX = hoverX
+    val barHeight by animateDpAsState(
+        targetValue = if (hoverX >= 0f) 11.dp else 8.dp,
+        animationSpec = tween(160, easing = PlayerEaseOut),
+    )
+
+    fun xToMs(x: Float): Long =
+        ((x / widthPx.coerceAtLeast(1f)).coerceIn(0f, 1f) * safeDuration).roundToLong()
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        // Hover timestamp & chapter tooltip
+        val showTooltip = hoverX >= 0f && durationMs > 0L
+        val tooltipDensity = LocalDensity.current
+        val centerOffsetPx = (lastTooltipHoverX - with(tooltipDensity) { 48.dp.toPx() })
+            .coerceIn(0f, (widthPx - with(tooltipDensity) { 104.dp.toPx() }).coerceAtLeast(0f))
+        AnimatedVisibility(
+            visible = showTooltip,
+            enter = fadeIn(tween(140, easing = PlayerEaseOut)) +
+                scaleIn(tween(140, easing = PlayerEaseOut), initialScale = 0.92f),
+            exit = fadeOut(tween(120, easing = PlayerEaseOut)),
+            modifier = Modifier.offset {
+                IntOffset(centerOffsetPx.roundToInt(), with(tooltipDensity) { (-32).dp.roundToPx() })
+            },
+        ) {
+            val hoverMs = xToMs(lastTooltipHoverX)
+            val hoverChapter = chapters.lastOrNull { it.startMs <= hoverMs }?.title.orEmpty()
+            val label = if (hoverChapter.isNotBlank()) {
+                "${formatClockDuration(hoverMs)} · $hoverChapter"
+            } else {
+                formatClockDuration(hoverMs)
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF14151B).copy(alpha = 0.92f))
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(22.dp)
+                .pointerHoverIcon(PointerIcon.Hand)
+                .onSizeChanged { widthPx = it.width.toFloat().coerceAtLeast(1f) }
+                .pointerInput(safeDuration) {
+                    detectTapGestures { offset ->
+                        val target = xToMs(offset.x)
+                        onScrubStartOrMove(target)
+                        onScrubCommit(target)
+                    }
+                }
+                .pointerInput(safeDuration) {
+                    var lastDragMs = 0L
+                    detectDragGestures(
+                        onDragStart = { start ->
+                            lastDragMs = xToMs(start.x)
+                            onScrubStartOrMove(lastDragMs)
+                        },
+                        onDrag = { change, _ ->
+                            change.consume()
+                            lastDragMs = xToMs(change.position.x)
+                            onScrubStartOrMove(lastDragMs)
+                        },
+                        onDragEnd = { onScrubCommit(lastDragMs) },
+                        onDragCancel = { onScrubCommit(lastDragMs) },
+                    )
+                }
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            when (ev.type) {
+                                PointerEventType.Move, PointerEventType.Enter -> {
+                                    hoverX = ev.changes.firstOrNull()?.position?.x ?: -1f
+                                }
+                                PointerEventType.Exit -> hoverX = -1f
+                                else -> Unit
+                            }
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(barHeight)
+                    .clip(RoundedCornerShape(999.dp)),
+            ) {
+                val radius = CornerRadius(size.height / 2f, size.height / 2f)
+                drawRoundRect(color = trackColor, cornerRadius = radius)
+                if (bufferedFraction > 0f) {
+                    drawRect(
+                        color = bufferColor,
+                        size = Size(size.width * bufferedFraction, size.height),
+                    )
+                }
+                if (playedFraction > 0f) {
+                    drawRect(
+                        brush = progressBrush,
+                        size = Size(size.width * playedFraction, size.height),
+                    )
+                }
+                // Chapter tick separators matching controls.css `.chapter-mark`
+                if (durationMs > 0L && chapters.size > 1) {
+                    val markW = 2.dp.toPx()
+                    chapters.forEach { chapter ->
+                        if (chapter.startMs > 0L && chapter.startMs < safeDuration) {
+                            val x = (chapter.startMs.toFloat() / safeDuration) * size.width
+                            drawRect(
+                                color = Color.Black.copy(alpha = 0.65f),
+                                topLeft = Offset((x - markW / 2f).coerceIn(0f, size.width - markW), 0f),
+                                size = Size(markW, size.height),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BoostVolumeSlider(
+    level: Float,
+    accentColor: Color,
+    width: Dp,
+    onChanging: (Float) -> Unit,
+    onCommitted: (Float) -> Unit,
+) {
+    val fraction = (level / 2f).coerceIn(0f, 1f)
+    var widthPx by remember { mutableFloatStateOf(1f) }
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    var dragging by remember { mutableStateOf(false) }
+    val thumbScale by animateFloatAsState(
+        targetValue = if (hovered || dragging) 1.15f else 1f,
+        animationSpec = PlayerSpringMicro,
+    )
+    val trackHeight = 6.dp
+    val thumbDiameter = 20.dp
+
+    fun xToLevel(x: Float): Float =
+        ((x / widthPx.coerceAtLeast(1f)).coerceIn(0f, 1f) * 2f)
+
+    Box(
+        modifier = Modifier
+            .width(width)
+            .height(24.dp)
+            .hoverable(interaction)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .onSizeChanged { widthPx = it.width.toFloat().coerceAtLeast(1f) }
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    val next = xToLevel(offset.x)
+                    onChanging(next)
+                    onCommitted(next)
+                }
+            }
+            .pointerInput(Unit) {
+                var lastLevel = level
+                detectDragGestures(
+                    onDragStart = { start ->
+                        dragging = true
+                        lastLevel = xToLevel(start.x)
+                        onChanging(lastLevel)
+                    },
+                    onDrag = { change, _ ->
+                        change.consume()
+                        lastLevel = xToLevel(change.position.x)
+                        onChanging(lastLevel)
+                    },
+                    onDragEnd = {
+                        dragging = false
+                        onCommitted(lastLevel)
+                    },
+                    onDragCancel = {
+                        dragging = false
+                        onCommitted(lastLevel)
+                    },
+                )
+            },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val cy = size.height / 2f
+            val th = trackHeight.toPx()
+            val top = cy - th / 2f
+            val r = CornerRadius(th / 2f, th / 2f)
+
+            // Base track
+            drawRoundRect(
+                color = Color.White.copy(alpha = 0.26f),
+                topLeft = Offset(0f, top),
+                size = Size(size.width, th),
+                cornerRadius = r,
+            )
+
+            // Left fill (0..200%)
+            if (fraction > 0f) {
+                drawRoundRect(
+                    color = Color.White,
+                    topLeft = Offset(0f, top),
+                    size = Size(size.width * fraction, th),
+                    cornerRadius = r,
+                )
+            }
+
+            // Boost region (100%..200% = right half gradient matching controls.css)
+            val halfW = size.width * 0.5f
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    colorStops = arrayOf(
+                        0.0f to Color.Transparent,
+                        0.2f to Color(0xFFE0BD55).copy(alpha = 0.28f),
+                        0.45f to Color(0xFFE0BD55).copy(alpha = 0.56f),
+                        0.72f to Color(0xFFFFAD32).copy(alpha = 0.84f),
+                        1.0f to Color(0xFFFF4D4D),
+                    ),
+                    startX = halfW,
+                    endX = size.width,
+                ),
+                topLeft = Offset(halfW, top),
+                size = Size(size.width - halfW, th),
+            )
+
+            // Crisp white thumb
+            val thumbR = (thumbDiameter.toPx() / 2f) * thumbScale
+            val cx = (size.width * fraction).coerceIn(thumbR, size.width - thumbR)
+            drawCircle(
+                color = Color.White,
+                radius = thumbR,
+                center = Offset(cx, cy),
+            )
+        }
+    }
+}
+
+@Composable
+private fun OverlayCircleIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    hoverColor: Color,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = when {
+            pressed -> 0.91f
+            hovered -> 1.08f
+            else -> 1f
+        },
+        animationSpec = PlayerSpringMicro,
+    )
+    val bgColor by animateColorAsState(
+        targetValue = if (hovered) hoverColor else Color.Black.copy(alpha = 0.35f),
+        animationSpec = tween(160, easing = PlayerEaseOut),
+    )
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(CircleShape)
+            .background(bgColor)
+            .hoverable(interaction)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = Color.White,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+@Composable
+private fun BottomBarActionIcon(
+    icon: ImageVector,
+    label: String,
+    hoverColor: Color,
+    size: Dp = 38.dp,
+    iconSize: Dp = 20.dp,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = when {
+            pressed -> 0.90f
+            hovered -> 1.10f
+            else -> 1f
+        },
+        animationSpec = PlayerSpringMicro,
+    )
+    val bgColor by animateColorAsState(
+        targetValue = if (hovered) hoverColor else Color.Transparent,
+        animationSpec = tween(160, easing = PlayerEaseOut),
+    )
+    Box(
+        modifier = Modifier
+            .size(size)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(CircleShape)
+            .background(bgColor)
+            .hoverable(interaction)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = Color.White,
+            modifier = Modifier.size(iconSize),
+        )
+    }
+}
+
+@Composable
+private fun PauseMetadataView(
+    state: PlayerControlsState,
+    isInPip: Boolean,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.horizontalGradient(
+                    0.0f to Color.Black.copy(alpha = 0.85f),
+                    0.48f to Color.Black.copy(alpha = 0.45f),
+                    1.0f to Color.Transparent,
+                ),
+            ),
+    ) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .widthIn(max = if (isInPip) 260.dp else 560.dp)
+                .padding(
+                    start = if (isInPip) 14.dp else 28.dp,
+                    bottom = if (isInPip) 48.dp else 96.dp,
+                    end = 24.dp,
+                ),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = state.pauseOverlayWatchingLabel,
+                color = Color(0xFFB8B8B8),
+                fontSize = if (isInPip) 11.sp else 18.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            if (!state.pauseOverlayLogo.isNullOrBlank() && !isInPip) {
+                AsyncImage(
+                    model = state.pauseOverlayLogo,
+                    contentDescription = state.title,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .widthIn(max = 360.dp)
+                        .height(110.dp),
+                )
+            } else if (state.title.isNotBlank()) {
+                Text(
+                    text = state.title,
+                    color = Color.White,
+                    fontSize = if (isInPip) 16.sp else 34.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (state.pauseOverlayEpisodeInfo.isNotBlank()) {
+                Text(
+                    text = state.pauseOverlayEpisodeInfo,
+                    color = Color.White.copy(alpha = 0.86f),
+                    fontSize = if (isInPip) 11.sp else 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            if (state.pauseOverlayEpisodeTitle.isNotBlank()) {
+                Text(
+                    text = state.pauseOverlayEpisodeTitle,
+                    color = Color.White,
+                    fontSize = if (isInPip) 12.sp else 17.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (state.pauseOverlayDescription.isNotBlank() && !isInPip) {
+                Text(
+                    text = state.pauseOverlayDescription,
+                    color = Color.White.copy(alpha = 0.72f),
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SkipPromptPill(
+    state: PlayerControlsState,
+    positionMs: Long,
+    isInPip: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val span = (state.skipPromptEndMs - state.skipPromptStartMs).coerceAtLeast(1L)
+    val fraction = ((positionMs - state.skipPromptStartMs).toFloat() / span).coerceIn(0f, 1f)
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xFF1E1E1E).copy(alpha = 0.85f))
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                horizontal = if (isInPip) 10.dp else 18.dp,
+                vertical = if (isInPip) 7.dp else 12.dp,
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = DesktopPlayerIcons.SkipNext,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = state.skipPromptLabel,
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(3.dp)
+                .background(Color.White.copy(alpha = 0.15f)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(fraction)
+                    .background(Color.White),
+            )
+        }
+    }
+}
+
+@Composable
+private fun NextEpisodeFloatingCard(
+    state: PlayerControlsState,
+    modifier: Modifier = Modifier,
+    onPlay: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Surface(
+        modifier = modifier
+            .width(380.dp)
+            .clickable(enabled = state.nextEpisodePlayable, onClick = onPlay),
+        shape = RoundedCornerShape(18.dp),
+        color = Color(0xFF191919).copy(alpha = 0.90f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (state.nextEpisodeThumbnail.isNotBlank()) {
+                AsyncImage(
+                    model = state.nextEpisodeThumbnail,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .width(108.dp)
+                        .height(62.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .then(if (state.nextEpisodeThumbnailBlurred) Modifier.blur(12.dp) else Modifier),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(state.nextEpisodeHeaderLabel, color = Color.White.copy(alpha = 0.78f), fontSize = 11.sp)
+                Text(state.nextEpisodeTitle, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (state.nextEpisodeStatus.isNotBlank()) {
+                    Text(state.nextEpisodeStatus, color = Color.White.copy(alpha = 0.74f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (state.nextEpisodePlayable) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
+                            .clickable(onClick = onPlay)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(DesktopPlayerIcons.Play, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                        Text(state.nextEpisodeActionLabel, color = Color.White, fontSize = 12.sp)
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.08f))
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(DesktopPlayerIcons.Close, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OpeningOverlayView(
+    state: PlayerControlsState,
+    theme: DesktopPlayerThemeColors,
+    isFullscreen: Boolean,
+    onToggleFullscreen: () -> Unit,
+    onBack: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
+        if (!state.openingArtwork.isNullOrBlank()) {
+            AsyncImage(
+                model = state.openingArtwork,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(0.45f),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.55f)),
+        )
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            OverlayCircleIconButton(
+                icon = if (isFullscreen) DesktopPlayerIcons.FullscreenExit else DesktopPlayerIcons.Fullscreen,
+                contentDescription = "Fullscreen",
+                hoverColor = theme.selectedSurface,
+                onClick = onToggleFullscreen,
+            )
+            OverlayCircleIconButton(
+                icon = DesktopPlayerIcons.Close,
+                contentDescription = state.closeLabel,
+                hoverColor = theme.selectedSurface,
+                onClick = onBack,
+            )
+        }
+        Column(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .widthIn(max = 680.dp)
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            if (!state.openingLogo.isNullOrBlank()) {
+                AsyncImage(
+                    model = state.openingLogo,
+                    contentDescription = state.openingTitle,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .width(280.dp)
+                        .height(140.dp),
+                )
+            } else if (state.openingTitle.isNotBlank()) {
+                Text(
+                    text = state.openingTitle,
+                    color = Color.White,
+                    fontSize = 38.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(40.dp))
+            if (!state.openingMessage.isNullOrBlank()) {
+                Text(
+                    text = state.openingMessage,
+                    color = Color.White.copy(alpha = 0.78f),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            state.openingProgress?.let { progress ->
+                Box(
+                    modifier = Modifier
+                        .width(240.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color.White.copy(alpha = 0.2f)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(progress.coerceIn(0f, 1f))
+                            .background(theme.accent),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlaybackErrorOverlayView(
+    state: PlayerControlsState,
+    theme: DesktopPlayerThemeColors,
+    onBack: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.90f))
+            .padding(32.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier.widthIn(max = 560.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Text(
+                text = state.playbackErrorTitle,
+                color = Color.White,
+                fontSize = 34.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = state.playbackErrorMessage,
+                color = Color.White.copy(alpha = 0.72f),
+                fontSize = 16.sp,
+                lineHeight = 22.sp,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Button(
+                onClick = onBack,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = theme.accent, contentColor = theme.onAccent),
+                modifier = Modifier.widthIn(min = 200.dp),
+            ) {
+                Text(state.playbackErrorActionLabel, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveStatsHudCard(
+    stats: DesktopPlayerLiveStats,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .widthIn(min = 240.dp, max = 330.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF0E1016).copy(alpha = 0.80f))
+            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Text(
+            text = "STATS FOR NERDS (Shift+I)",
+            color = Color(0xFF9ECAFF),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+        )
+        val rows = listOfNotNull(
+            stats.streamingModeLabel.takeIf { it.isNotBlank() }?.let { "Mode" to it },
+            stats.resolution.takeIf { it.isNotBlank() }?.let { "Video" to "$it ${stats.fps}".trim() },
+            stats.videoCodec.takeIf { it.isNotBlank() }?.let { "Codec" to "$it (${stats.hwDecoder})" },
+            stats.audioCodec.takeIf { it.isNotBlank() }?.let { "Audio" to it },
+            stats.bitrateMbps.takeIf { it.isNotBlank() }?.let { "Bitrate" to it },
+            stats.toneMapping.takeIf { it.isNotBlank() }?.let { tm ->
+                val pri = stats.primaries.takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
+                "Color" to "${pri}TM: $tm"
+            },
+            stats.bufferedAheadSec.takeIf { it.isNotBlank() }?.let { "Buffer Ahead" to it },
+            stats.droppedFrames.takeIf { it.isNotBlank() }?.let { "Dropped" to it },
+            stats.p2pSpeedText.takeIf { it.isNotBlank() }?.let { "P2P" to "$it (${stats.p2pPeersText})" },
+        )
+        rows.forEach { (label, value) ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = label,
+                    color = Color.White.copy(alpha = 0.65f),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.padding(end = 10.dp),
+                )
+                Text(
+                    text = value,
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}

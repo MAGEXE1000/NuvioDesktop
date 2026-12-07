@@ -1,5 +1,8 @@
 package com.nuvio.app.features.addons
 
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+
 internal expect object AddonStorage {
     fun loadInstalledAddonUrls(profileId: Int): List<String>
     fun saveInstalledAddonUrls(profileId: Int, urls: List<String>)
@@ -45,3 +48,34 @@ expect suspend fun httpRequestRaw(
     /** When present, sends these bytes verbatim instead of UTF-8 encoding [body]. */
     bodyBytes: ByteArray? = null,
 ): RawHttpResponse
+
+internal expect fun openAddonConfigurator(
+    url: String,
+    title: String,
+    onInstallUrlCaptured: (String) -> Unit,
+): Boolean
+
+internal class EmbeddedAddonWebViewController {
+    internal var onGoBack: (() -> Unit)? = null
+    internal var onReload: (() -> Unit)? = null
+
+    fun goBack() {
+        onGoBack?.invoke()
+    }
+
+    fun reload() {
+        onReload?.invoke()
+    }
+}
+
+internal expect fun isEmbeddedAddonConfiguratorSupported(): Boolean
+
+@Composable
+internal expect fun EmbeddedAddonWebView(
+    url: String,
+    controller: EmbeddedAddonWebViewController,
+    onInstallUrlCaptured: (String) -> Unit,
+    onNavigationStateChanged: (isLoading: Boolean, canGoBack: Boolean, currentUrl: String) -> Unit,
+    onClosed: () -> Unit,
+    modifier: Modifier,
+)

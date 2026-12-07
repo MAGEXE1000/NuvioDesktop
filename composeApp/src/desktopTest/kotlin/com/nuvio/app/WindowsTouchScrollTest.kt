@@ -21,6 +21,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
 import java.awt.Canvas
+import java.awt.Point
 import java.awt.event.MouseEvent
 import java.awt.event.MouseWheelEvent
 import java.awt.event.InvocationEvent
@@ -236,6 +237,44 @@ class WindowsTouchScrollTest {
             assertEquals(0, outerScrolls)
             assertEquals(0, clicks)
         }
+    }
+
+    @Test
+    fun postPreciseWheelUsesExplicitLocalPointAndGuardsUnshownComponent() {
+        val canvas = Canvas().apply { setSize(1000, 800) }
+        val events = mutableListOf<MouseWheelEvent>()
+
+        // Without localPoint on an unshown Canvas, postPreciseWheel must safely bail out instead of throwing.
+        val unshownRemainder = postPreciseWheel(
+            component = canvas,
+            pointer = Point(250, 300),
+            pixels = 40.0,
+            horizontal = false,
+            modifiers = 0,
+            postEvent = { events += it },
+        )
+        assertEquals(0.0, unshownRemainder)
+        assertTrue(events.isEmpty())
+
+        // With explicit localPoint (as WindowsTouchScroll passes), it posts SyntheticWheelEvent directly
+        // at exact local coordinates without calling convertPointFromScreen.
+        val shownRemainder = postPreciseWheel(
+            component = canvas,
+            pointer = Point(999, 888),
+            pixels = 40.0,
+            horizontal = false,
+            modifiers = 0,
+            localPoint = Point(120, 140),
+            postEvent = { events += it },
+        )
+        assertEquals(0.0, shownRemainder)
+        assertEquals(1, events.size)
+        val posted = events.single()
+        assertTrue(posted is SyntheticWheelEvent)
+        assertEquals(0, posted.wheelRotation)
+        assertEquals(120, posted.x)
+        assertEquals(140, posted.y)
+        assertTrue(posted.preciseWheelRotation > 0.0)
     }
 
     private fun showContent(touch: Boolean, child: Modifier = Modifier) {

@@ -3,10 +3,13 @@ package com.nuvio.app
 import androidx.compose.runtime.Composable
 import com.nuvio.app.features.downloads.DownloadItem
 import com.nuvio.app.features.downloads.DownloadsScreen
+import com.nuvio.app.features.player.PlayerLaunchStore
+import com.nuvio.app.features.preload.createPreloadPlayerLaunch
 import com.nuvio.app.navigation.DetailRoute
 import com.nuvio.app.navigation.DownloadShowRoute
 import com.nuvio.app.navigation.DownloadsRoute
 import com.nuvio.app.navigation.NuvioNavigator
+import com.nuvio.app.navigation.PlayerRoute
 
 @Composable
 internal fun DownloadsDestination(
@@ -24,6 +27,12 @@ internal fun DownloadsDestination(
             { showId, title -> navController.navigate(DownloadShowRoute(showId, title)) }
         } else {
             null
+        },
+        onOpenPreload = { item ->
+            createPreloadPlayerLaunch(item)?.let { launch ->
+                val launchId = PlayerLaunchStore.put(launch)
+                navController.navigate(PlayerRoute(launchId = launchId, title = launch.title))
+            }
         },
     )
 }

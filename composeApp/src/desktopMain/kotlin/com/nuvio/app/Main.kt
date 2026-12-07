@@ -1,5 +1,7 @@
 package com.nuvio.app
 
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
 import com.nuvio.app.features.autosync.AutoSyncPreferencesDesktop
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,6 +16,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.painterResource
 import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.WindowPosition
@@ -22,17 +28,22 @@ import androidx.compose.ui.window.rememberWindowState
 import androidx.compose.ui.unit.dp
 import com.nuvio.app.core.deeplink.handleAppUrl
 import com.nuvio.app.core.diagnostics.SentryInitializer
+import com.nuvio.app.core.nativeopt.WindowsRustCore
+import com.nuvio.app.core.storage.DesktopStorage
 import com.nuvio.app.core.ui.NuvioTheme
 import com.nuvio.app.core.ui.ProvideDesktopWindowInsets
 import com.nuvio.app.core.ui.platformTouchScroll
 import com.nuvio.app.features.discordrpc.DiscordPresenceManager
 import com.nuvio.app.features.p2p.P2pStreamingEngine
 import com.nuvio.app.features.plugins.configureDesktopQuickJsLibrary
+import com.nuvio.app.features.player.DesktopNextEpisodePrewarmer
+import com.nuvio.app.features.player.NextEpisodePrewarmerRegistry
 import com.nuvio.app.features.player.PlatformPlayerSurface
 import com.nuvio.app.features.player.desktop.DesktopAppFullscreenController
 import com.nuvio.app.features.player.desktop.DesktopHostOs
 import com.nuvio.app.features.player.desktop.DesktopWindowGeometry
 import com.nuvio.app.features.player.desktop.DesktopWindowModeStorage
+import com.nuvio.app.features.player.desktop.AwtNativeViewResolver
 import com.nuvio.app.features.player.desktop.NativePlayerBridge
 import com.nuvio.app.features.player.desktop.applyNativeDesktopWindowChrome
 import com.nuvio.app.features.player.desktop.configureMacosWindowBeforePeer
@@ -42,39 +53,74 @@ import com.nuvio.app.features.player.desktop.MacosAppMenuBar
 import com.nuvio.app.features.player.desktop.preloadNativePlayerBridgeAsync
 import com.nuvio.app.features.player.desktop.registerDesktopAppFullscreenToggle
 import com.nuvio.app.features.player.desktop.trackMaximizedBoundsForCurrentScreen
+import com.nuvio.app.features.preload.DesktopPreloadManager
+import com.nuvio.app.features.preload.DesktopPreloadManagerRegistry
 import com.nuvio.app.features.profiles.ProfileRepository
+import com.nuvio.app.features.settings.AppIconPlatform
 import com.nuvio.app.features.settings.AppIconRepository
+import com.nuvio.app.features.settings.DesktopPerformanceControl
+import com.nuvio.app.features.settings.DesktopPerformanceControlRegistry
+import com.nuvio.app.features.settings.WindowsAppShortcutIconUpdater
 import com.nuvio.app.features.settings.applyDesktopRendererPreference
 import com.nuvio.app.features.settings.transparentPreviewResource
 import java.awt.Desktop
-import javax.imageio.ImageIO
+import java.awt.Frame
+import java.awt.Window
+import java.util.concurrent.atomic.AtomicBoolean
 import java.awt.Color as AwtColor
 import javax.swing.JComponent
+import javax.swing.SwingUtilities
+import kotlin.system.exitProcess
 
 private val NuvioDesktopNativeBackground = AwtColor(0x0D, 0x0D, 0x0D)
 private const val MacosDarkAquaAppearance = "NSAppearanceNameDarkAqua"
 
 @OptIn(ExperimentalComposeUiApi::class)
 fun main(args: Array<String>) {
+    if (System.getenv("NUVIO_ALLOW_MULTI_INSTANCE") != "1") {
+        DesktopSingleInstanceManager.acquireOrExit(DesktopStorage.rootDir, args)
+    }
     // On Linux, initialize GTK BEFORE AWT/Compose/Skia to prevent GdkDisplayManager
     // type registration conflict (Skiko partially loads GDK without full GTK init).
     if (System.getProperty("os.name", "").lowercase().contains("linux")) {
         runCatching { NativePlayerBridge.initGtkEarly() }
     }
     applyDesktopRendererPreference()
-    SentryInitializer.start()
-    configureDesktopQuickJsLibrary()
+    ensureComposeSmoothScrollingDisabled()
     configureDesktopChrome()
     configureLinuxSwingGlobalsBeforeAwt()
-    installDesktopOpenUriHandler()
     handleDesktopLaunchArgs(args)
-    preloadNativePlayerBridgeAsync()
     // Load cached profile data synchronously so the profile color is available
     // on the very first Compose frame (matching Android's SharedPreferences behavior).
     ProfileRepository.loadCachedProfiles()
     AppIconRepository.ensureLoaded()
-    AutoSyncPreferencesDesktop.initialize()
-    DiscordPresenceManager.start()
+    DesktopPerformanceControlRegistry.current = DesktopPerformanceControl
+    DesktopPreloadManagerRegistry.current = DesktopPreloadManager
+    NextEpisodePrewarmerRegistry.prewarmer = DesktopNextEpisodePrewarmer
+    DesktopPerformanceControl.applyStartupSettings()
+    // Defer non-frame-1 services & heavy native preloads until after first frame + Home hydration.
+    Thread {
+        runCatching { Thread.sleep(2_200L) }
+        preloadNativePlayerBridgeAsync()
+        runCatching { configureDesktopQuickJsLibrary() }
+        runCatching { installDesktopOpenUriHandler() }
+        runCatching { registerWindowsProtocolHandlers() }
+        runCatching { AutoSyncPreferencesDesktop.initialize() }
+        runCatching { DesktopPreloadManager.ensureLoaded() }
+        runCatching { P2pStreamingEngine.pruneIdleCachesNow() }
+        runCatching { P2pStreamingEngine.warmUpEngineAsync() }
+        if (System.getenv("NUVIO_ENABLE_SENTRY") == "1") {
+            runCatching { SentryInitializer.start() }
+        }
+        runCatching { Thread.sleep(2_800L) }
+        if (System.getenv("NUVIO_DISABLE_DISCORD_RPC") != "1") {
+            runCatching { DiscordPresenceManager.start() }
+        }
+    }.apply {
+        name = "nuvio-desktop-deferred-init"
+        isDaemon = true
+        start()
+    }
 
     application {
         val appIconState by AppIconRepository.state.collectAsState()
@@ -83,7 +129,13 @@ fun main(args: Array<String>) {
                 ?: System.getenv("NUVIO_DESKTOP_SMOKE_PLAYER_URL")
             )
             ?.takeIf { it.isNotBlank() }
-        val wasFullscreenOnLastExit = remember { DesktopWindowModeStorage.loadWasFullscreen() }
+        val wasFullscreenOnLastExit = remember {
+            val saved = DesktopWindowModeStorage.loadWasFullscreen()
+            if (DesktopHostOs.current == DesktopHostOs.WINDOWS && saved) {
+                DesktopWindowModeStorage.saveWasFullscreen(false)
+            }
+            saved
+        }
         val wasMaximizedOnLastExit = remember { DesktopWindowModeStorage.loadWasMaximized() }
         val savedGeometry = remember { DesktopWindowModeStorage.loadWindowedGeometry() }
         val restoresMaximizedWindowPlacement = DesktopHostOs.current != DesktopHostOs.MACOS
@@ -126,11 +178,36 @@ fun main(args: Array<String>) {
             placement = initialPlacement,
         )
         val fullscreenController = remember { DesktopAppFullscreenController() }
-        val closeApplication = {
-            P2pStreamingEngine.shutdown()
-            DiscordPresenceManager.shutdown()
-            SentryInitializer.close()
-            exitApplication()
+        val closing = remember { AtomicBoolean(false) }
+        val closeApplication: () -> Unit = {
+            if (closing.compareAndSet(false, true)) {
+                Window.getWindows().forEach { openWindow ->
+                    runCatching {
+                        openWindow.isVisible = false
+                        openWindow.dispose()
+                    }
+                }
+                exitApplication()
+                Thread({
+                    runCatching { Thread.sleep(2_500L) }
+                    Runtime.getRuntime().halt(0)
+                }, "nuvio-shutdown-watchdog").apply {
+                    isDaemon = true
+                    start()
+                }
+                Thread({
+                    runCatching { WindowsRustCore.setPlaybackQos(false) }
+                    runCatching { DiscordPresenceManager.shutdown(500L) }
+                    runCatching { DesktopPreloadManager.shutdownBlocking(800L) }
+                    runCatching { P2pStreamingEngine.shutdownBlocking(1_200L) }
+                    runCatching { SentryInitializer.close() }
+                    runCatching { DesktopSingleInstanceManager.release() }
+                    exitProcess(0)
+                }, "nuvio-shutdown-exit").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
         }
 
         SwingWindow(
@@ -151,24 +228,84 @@ fun main(args: Array<String>) {
                 (window.contentPane as? JComponent)?.isOpaque = true
             }
             LaunchedEffect(window, appIconState.selected) {
-                val backgroundSuffix = "-transparent"
-                val iconPath = "icons/app-icon-${appIconState.selected.key}$backgroundSuffix.png"
-                runCatching {
-                    Thread.currentThread().contextClassLoader.getResourceAsStream(iconPath)?.use { stream ->
-                        ImageIO.read(stream)
+                val selectedIcon = appIconState.selected
+                val (images, icoFile) = withContext(Dispatchers.IO) {
+                    val imgs = AppIconPlatform.loadWindowIconImages(selectedIcon)
+                    val ico = if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+                        WindowsAppShortcutIconUpdater.extractIconFile(selectedIcon)
+                    } else {
+                        null
                     }
-                }.getOrNull()?.let { image ->
-                    window.iconImages = listOf(image)
+                    imgs to ico
+                }
+                SwingUtilities.invokeLater {
+                    if (images.isNotEmpty()) {
+                        window.iconImages = images
+                    }
+                    if (DesktopHostOs.current == DesktopHostOs.WINDOWS && icoFile != null && window.isDisplayable) {
+                        runCatching {
+                            val hwnd = AwtNativeViewResolver.resolveNativeViewPointer(window)
+                            if (hwnd != 0L) {
+                                WindowsRustCore.setWindowIcon(hwnd, icoFile)
+                            }
+                        }
+                    }
+                }
+            }
+            LaunchedEffect(windowState) {
+                snapshotFlow { windowState.isMinimized }
+                    .distinctUntilChanged()
+                    .collect { minimized ->
+                        if (minimized) {
+                            runCatching {
+                                SingletonImageLoader.get(PlatformContext.INSTANCE).memoryCache?.clear()
+                            }
+                            withContext(Dispatchers.IO) {
+                                WindowsRustCore.trimWorkingSet()
+                            }
+                        }
+                    }
+            }
+            LaunchedEffect(Unit) {
+                delay(12_000L)
+                if (!WindowsRustCore.isPlaybackActive) {
+                    withContext(Dispatchers.IO) {
+                        WindowsRustCore.trimWorkingSet()
+                    }
+                }
+                delay(23_000L)
+                if (!WindowsRustCore.isPlaybackActive) {
+                    withContext(Dispatchers.IO) {
+                        WindowsRustCore.trimWorkingSet()
+                    }
                 }
             }
 
             LaunchedEffect(window) {
                 applyNativeDesktopWindowChrome(window)
+                if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+                    SwingUtilities.invokeLater {
+                        if (window.isDisplayable) {
+                            runCatching {
+                                val hwnd = AwtNativeViewResolver.resolveNativeViewPointer(window)
+                                WindowsRustCore.ensureTaskbarWindow(hwnd)
+                                val icoFile = WindowsAppShortcutIconUpdater.extractIconFile(appIconState.selected)
+                                if (hwnd != 0L && icoFile != null) {
+                                    WindowsRustCore.setWindowIcon(hwnd, icoFile)
+                                }
+                            }
+                            window.toFront()
+                            window.requestFocus()
+                        }
+                    }
+                }
                 installLinuxExtendedMouseButtons()
                 installWindowsTouchScroll()
                 // Windows fullscreen is emulated natively and isn't reflected by
-                // WindowPlacement, so it must be re-applied once the window peer exists.
-                fullscreenController.applyRestoredFullscreenState(window, windowState, wasFullscreenOnLastExit)
+                // WindowPlacement. Do not auto-restore borderless fullscreen on cold Windows startup.
+                if (DesktopHostOs.current != DesktopHostOs.WINDOWS) {
+                    fullscreenController.applyRestoredFullscreenState(window, windowState, wasFullscreenOnLastExit)
+                }
             }
             LaunchedEffect(windowState) {
                 // Covers OS-driven placement changes too (e.g. the native macOS
@@ -219,7 +356,33 @@ fun main(args: Array<String>) {
                 )
                 val uninstallFullscreenShortcuts = installDesktopAppFullscreenShortcuts(window)
                 val untrackMaximizedBounds = window.trackMaximizedBoundsForCurrentScreen()
+                DesktopSingleInstanceManager.registerActivationHandler { forwardedArgs ->
+                    if (forwardedArgs.isNotEmpty()) {
+                        handleDesktopLaunchArgs(forwardedArgs.toTypedArray())
+                    }
+                    SwingUtilities.invokeLater {
+                        windowState.isMinimized = false
+                        (window as? Frame)?.let { frame ->
+                            val state = frame.extendedState
+                            if ((state and Frame.ICONIFIED) != 0) {
+                                frame.extendedState = state and Frame.ICONIFIED.inv()
+                            }
+                        }
+                        if (!window.isVisible) {
+                            window.isVisible = true
+                        }
+                        if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+                            runCatching {
+                                val hwnd = AwtNativeViewResolver.resolveNativeViewPointer(window)
+                                WindowsRustCore.bringWindowToFront(hwnd)
+                            }
+                        }
+                        window.toFront()
+                        window.requestFocus()
+                    }
+                }
                 onDispose {
+                    DesktopSingleInstanceManager.registerActivationHandler { }
                     fullscreenController.dispose(window)
                     uninstallFullscreenShortcuts()
                     untrackMaximizedBounds()
@@ -238,7 +401,9 @@ fun main(args: Array<String>) {
                     ProvideDesktopWindowInsets(
                         isFullscreen = windowState.placement == WindowPlacement.Fullscreen,
                     ) {
-                        MiddleClickAutoscroll { App() }
+                        DesktopSmoothWheelScroll {
+                            MiddleClickAutoscroll { App() }
+                        }
                     }
                 }
             } else {

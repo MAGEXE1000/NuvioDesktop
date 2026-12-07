@@ -76,7 +76,7 @@ import com.nuvio.app.core.ui.isFullscreenActionSupported
 import com.nuvio.app.core.ui.WideDesktopViewportAspectRatio
 import com.nuvio.app.features.details.MetaDetails
 import com.nuvio.app.features.details.formatRuntimeForDisplay
-import com.nuvio.app.features.tmdb.originalTmdbImageUrl
+import com.nuvio.app.features.streams.MediaOriginalLanguageChip
 import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.detail_logo_content_description
 import nuvio.composeapp.generated.resources.hero_add_to_library
@@ -141,26 +141,28 @@ fun DesktopDetailBackdrop(
             .fillMaxHeight()
         val artworkModifier = if (blurBackdrop) backdropModifier.blur(30.dp) else backdropModifier
         val bottomSpreadStrength = ((21f / 9f - aspectRatio) / (5f / 9f)).coerceIn(0f, 1f)
-        val baseSideFade = Brush.horizontalGradient(
-            colorStops = arrayOf(
-                0.00f to sideGradientColor,
-                0.12f to sideGradientColor.copy(alpha = 0.98f * gradientIntensity),
-                0.34f to sideGradientColor.copy(alpha = opacity.overlayHeavy * gradientIntensity),
-                0.62f to sideGradientColor.copy(alpha = opacity.overlayLight * gradientIntensity),
-                0.86f to sideGradientColor.copy(alpha = opacity.subtle * gradientIntensity),
-                1.00f to Color.Transparent,
-            ),
-        )
+        val baseSideFade = remember(sideGradientColor, gradientIntensity, opacity) {
+            Brush.horizontalGradient(
+                colorStops = arrayOf(
+                    0.00f to sideGradientColor,
+                    0.12f to sideGradientColor.copy(alpha = 0.98f * gradientIntensity),
+                    0.34f to sideGradientColor.copy(alpha = opacity.overlayHeavy * gradientIntensity),
+                    0.62f to sideGradientColor.copy(alpha = opacity.overlayLight * gradientIntensity),
+                    0.86f to sideGradientColor.copy(alpha = opacity.subtle * gradientIntensity),
+                    1.00f to Color.Transparent,
+                ),
+            )
+        }
         val imageUrl = meta.background ?: meta.poster
         if (imageUrl != null) {
             AsyncImage(
-                model = originalTmdbImageUrl(imageUrl),
+                model = imageUrl,
                 contentDescription = meta.name,
                 desktopAnimation = NuvioDesktopAnimation.Always,
                 modifier = artworkModifier,
                 alignment = BiasAlignment(0f, DesktopBackdropVerticalBias),
                 contentScale = if (useWideArtworkFrame && !cropSideBackdrop) ContentScale.Fit else ContentScale.Crop,
-                desktopImageScaling = NuvioDesktopImageScaling.Disabled,
+                desktopImageScaling = NuvioDesktopImageScaling.Auto,
                 onSuccess = { state -> onBackdropLoaded(state.painter) },
             )
         } else {
@@ -472,6 +474,12 @@ private fun DesktopHeroMetaRow(meta: MetaDetails, showOverallRatings: Boolean) {
                     color = colorScheme.onSurfaceVariant,
                 )
             }
+        }
+        meta.language?.takeIf { it.isNotBlank() }?.let { language ->
+            MediaOriginalLanguageChip(
+                rawLanguage = language,
+                contentColor = colorScheme.onSurfaceVariant,
+            )
         }
         if (validImdbRating != null && showOverallRatings) {
             val imdbTextStyle = MaterialTheme.typography.titleSmall.copy(

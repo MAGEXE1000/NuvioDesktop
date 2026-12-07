@@ -739,6 +739,7 @@ fun NuvioPosterCard(
                                 .height(catalogLogoOverlaySize.height),
                             contentScale = ContentScale.Fit,
                             alignment = Alignment.CenterStart,
+                            desktopImageScaling = NuvioDesktopImageScaling.Card,
                         )
                     } else {
                         Text(

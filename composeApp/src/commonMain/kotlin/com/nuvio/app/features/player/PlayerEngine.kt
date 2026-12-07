@@ -267,6 +267,8 @@ data class PlayerControlsState(
     val openingTitle: String = "",
     val openingMessage: String? = null,
     val openingProgress: Float? = null,
+    val rebufferMessage: String? = null,
+    val rebufferProgress: Float? = null,
     val skipPromptVisible: Boolean = false,
     val skipPromptLabel: String = "Skip",
     val skipPromptStartMs: Long = 0L,

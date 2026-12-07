@@ -14,6 +14,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import com.nuvio.app.core.ui.PlatformTouchScrollState
 import java.awt.AWTEvent
 import java.awt.EventQueue
+import java.awt.Point
 import java.awt.Toolkit
 import java.awt.event.MouseEvent
 import java.awt.event.MouseWheelEvent
@@ -95,14 +96,18 @@ internal object WindowsTouchMouseEvents {
 @OptIn(ExperimentalComposeUiApi::class)
 private fun postTouchScroll(event: PointerEvent, pixels: Offset) {
     val native = event.awtEventOrNull ?: return
+    val component = native.component ?: return
     val queue = windowsTouchQueue ?: return
     PlatformTouchScrollState.isDragging = true
+    val localPoint = Point(native.x, native.y)
+    val screenPoint = runCatching { native.locationOnScreen }.getOrElse { localPoint }
     postPreciseWheel(
-        component = native.component,
-        pointer = native.locationOnScreen,
+        component = component,
+        pointer = screenPoint,
         pixels = if (pixels.x != 0f) pixels.x.toDouble() else pixels.y.toDouble(),
         horizontal = pixels.x != 0f,
         modifiers = native.modifiersEx,
+        localPoint = localPoint,
         postEvent = queue::afterCurrentEvent,
     )
 }

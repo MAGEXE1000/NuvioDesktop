@@ -32,7 +32,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -45,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -60,12 +63,14 @@ import com.nuvio.app.core.ui.accentBrush
 import com.nuvio.app.core.ui.appTheme
 import com.nuvio.app.core.ui.nuvio
 import nuvio.composeapp.generated.resources.Res
+import nuvio.composeapp.generated.resources.action_cancel
 import nuvio.composeapp.generated.resources.action_close
 import nuvio.composeapp.generated.resources.action_continue
 import nuvio.composeapp.generated.resources.action_install
 import nuvio.composeapp.generated.resources.action_later
 import nuvio.composeapp.generated.resources.action_retry
 import nuvio.composeapp.generated.resources.action_update
+import nuvio.composeapp.generated.resources.updates_check_failed
 import nuvio.composeapp.generated.resources.updates_debug_test_complete
 import nuvio.composeapp.generated.resources.updates_downloading_progress
 import nuvio.composeapp.generated.resources.updates_message_allow_installs
@@ -89,6 +94,7 @@ fun AppUpdaterHost(
     }
 
     val state by controller.uiState.collectAsStateWithLifecycle()
+    val uriHandler = LocalUriHandler.current
     var showReleaseNotes by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(controller) {
@@ -99,7 +105,12 @@ fun AppUpdaterHost(
     }
 
     val update = state.update
-    val showBanner = state.showDialog && update != null
+    val showBanner = state.showDialog && (update != null || state.errorMessage != null)
+    val openExternalRelease: (String) -> Unit = { url ->
+        if (!controller.openReleasePage()) {
+            runCatching { uriHandler.openUri(url) }
+        }
+    }
 
     Column(modifier = modifier) {
         AnimatedVisibility(
@@ -113,13 +124,21 @@ fun AppUpdaterHost(
                 animationSpec = tween(durationMillis = 240),
             ) + fadeOut(animationSpec = tween(durationMillis = 150)),
         ) {
-            update?.let { availableUpdate ->
+            if (update != null) {
                 AppUpdateBanner(
                     state = state,
-                    update = availableUpdate,
+                    update = update,
                     onDownload = controller::downloadUpdate,
+                    onCancelDownload = controller::cancelDownload,
                     onInstall = controller::installDownloadedUpdate,
+                    onOpenReleasePage = { update.releaseUrl?.let(openExternalRelease) },
                     onShowReleaseNotes = { showReleaseNotes = true },
+                    onDismiss = controller::dismissDialog,
+                )
+            } else if (state.errorMessage != null) {
+                AppUpdateErrorBanner(
+                    errorMessage = state.errorMessage.orEmpty(),
+                    onRetry = { controller.checkForUpdates(force = true, showNoUpdateFeedback = true) },
                     onDismiss = controller::dismissDialog,
                 )
             }
@@ -144,6 +163,11 @@ fun AppUpdaterHost(
     if (showReleaseNotes && update != null) {
         ReleaseNotesDialog(
             update = update,
+            onOpenReleasePage = update.releaseUrl?.let { url -> { openExternalRelease(url) } },
+            onIgnoreVersion = {
+                showReleaseNotes = false
+                controller.ignoreThisVersion()
+            },
             onDismiss = { showReleaseNotes = false },
         )
     }
@@ -157,16 +181,97 @@ fun AppUpdaterHost(
 }
 
 @Composable
+private fun AppUpdateErrorBanner(
+    errorMessage: String,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val tokens = MaterialTheme.nuvio
+    val containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    val dividerColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .drawBehind {
+                drawRect(containerColor)
+                drawRect(
+                    color = dividerColor,
+                    topLeft = Offset(0f, size.height - 1.dp.toPx()),
+                    size = Size(width = size.width, height = 1.dp.toPx()),
+                )
+            }
+            .windowInsetsPadding(WindowInsets.statusBars),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 64.dp)
+                .padding(horizontal = tokens.spacing.screenHorizontal, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.CloudDownload,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(24.dp),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = stringResource(Res.string.updates_check_failed),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Button(
+                onClick = onRetry,
+                modifier = Modifier.heightIn(min = 40.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Text(stringResource(Res.string.action_retry))
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(40.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = stringResource(Res.string.action_close),
+                    tint = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun AppUpdateBanner(
     state: AppUpdaterUiState,
     update: AppUpdate,
     onDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
     onInstall: () -> Unit,
+    onOpenReleasePage: () -> Unit,
     onShowReleaseNotes: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val tokens = MaterialTheme.nuvio
     val targetProgress = when {
+        state.isVerifying -> 1f
         state.isDownloading -> state.downloadProgress ?: 0f
         state.isDebugTest && !state.isUpdateAvailable -> 1f
         else -> 0f
@@ -179,26 +284,38 @@ private fun AppUpdateBanner(
     val containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
     val isWhiteTheme = MaterialTheme.appTheme == AppTheme.WHITE
     val progressBrush = MaterialTheme.themePalette.accentBrush()
-    val progressAlpha = if (isWhiteTheme) 0.18f else 1f
+    val progressAlpha = if (isWhiteTheme) 0.18f else 0.35f
     val dividerColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
     val debugTestComplete = state.isDebugTest && !state.isDownloading && !state.isUpdateAvailable
     val subtitle = when {
         state.errorMessage != null -> state.errorMessage
-        state.isDownloading && state.downloadProgress != null -> stringResource(
-            Res.string.updates_downloading_progress,
-            (state.downloadProgress * 100).toInt().coerceIn(0, 100),
-        )
+        state.isVerifying -> "Verifying SHA-256 checksum…"
+        state.isDownloading && state.downloadProgress != null -> {
+            val percentLabel = stringResource(
+                Res.string.updates_downloading_progress,
+                (state.downloadProgress * 100).toInt().coerceIn(0, 100),
+            )
+            val totalBytes = state.totalBytes
+            if (state.downloadedBytes > 0L && totalBytes != null && totalBytes > 0L) {
+                "$percentLabel (${formatFileSize(state.downloadedBytes)} / ${formatFileSize(totalBytes)})"
+            } else {
+                percentLabel
+            }
+        }
+        state.isDownloading && state.downloadedBytes > 0L ->
+            "Downloading ${formatFileSize(state.downloadedBytes)}…"
         state.isDownloading -> stringResource(Res.string.updates_preparing_download)
         debugTestComplete -> stringResource(Res.string.updates_debug_test_complete)
         state.downloadedUpdatePath != null -> stringResource(Res.string.updates_message_ready)
+        !update.hasDirectAsset -> "New release on GitHub (open release page to download)"
         else -> stringResource(Res.string.updates_title_available)
     }
     val updateLabel = listOfNotNull(
         update.tag,
-        update.assetSizeBytes?.let(::formatFileSize),
+        update.assetSizeBytes?.takeIf { update.hasDirectAsset }?.let(::formatFileSize),
     ).joinToString(separator = " • ")
 
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .drawBehind {
@@ -250,17 +367,17 @@ private fun AppUpdateBanner(
                     style = MaterialTheme.typography.bodySmall,
                     color = when {
                         state.errorMessage != null -> MaterialTheme.colorScheme.error
-                        state.isDownloading && isWhiteTheme -> MaterialTheme.colorScheme.onSurface
-                        state.isDownloading -> MaterialTheme.colorScheme.onPrimary
+                        state.isDownloading -> MaterialTheme.colorScheme.onSurface
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                     maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
 
             IconButton(
                 onClick = onShowReleaseNotes,
-                enabled = update.notes.isNotBlank(),
+                enabled = update.notes.isNotBlank() || update.releaseUrl != null,
                 modifier = Modifier.size(40.dp),
             ) {
                 Icon(
@@ -270,20 +387,34 @@ private fun AppUpdateBanner(
                 )
             }
 
-            if (!state.isDownloading && !debugTestComplete) {
+            if (state.isDownloading) {
+                OutlinedButton(
+                    onClick = onCancelDownload,
+                    modifier = Modifier.heightIn(min = 40.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text(stringResource(Res.string.action_cancel))
+                }
+            } else if (!debugTestComplete) {
                 Button(
-                    onClick = if (state.downloadedUpdatePath != null) onInstall else onDownload,
-                    enabled = state.downloadedUpdatePath != null || state.isUpdateAvailable,
+                    onClick = when {
+                        !update.hasDirectAsset -> onOpenReleasePage
+                        state.downloadedUpdatePath != null -> onInstall
+                        else -> onDownload
+                    },
+                    enabled = when {
+                        !update.hasDirectAsset -> !update.releaseUrl.isNullOrBlank()
+                        else -> state.downloadedUpdatePath != null || state.isUpdateAvailable
+                    },
                     modifier = Modifier.heightIn(min = 40.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 ) {
                     Text(
-                        if (state.downloadedUpdatePath != null) {
-                            stringResource(Res.string.action_install)
-                        } else if (state.errorMessage != null) {
-                            stringResource(Res.string.action_retry)
-                        } else {
-                            stringResource(Res.string.action_update)
+                        when {
+                            !update.hasDirectAsset -> "Open Release"
+                            state.downloadedUpdatePath != null -> stringResource(Res.string.action_install)
+                            state.errorMessage != null -> stringResource(Res.string.action_retry)
+                            else -> stringResource(Res.string.action_update)
                         },
                     )
                 }
@@ -302,6 +433,23 @@ private fun AppUpdateBanner(
                 }
             }
         }
+
+        if (state.isDownloading) {
+            if (state.downloadProgress != null && !state.isVerifying) {
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = tokens.colors.accent,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = tokens.colors.accent,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                )
+            }
+        }
     }
 }
 
@@ -309,6 +457,8 @@ private fun AppUpdateBanner(
 @Composable
 private fun ReleaseNotesDialog(
     update: AppUpdate,
+    onOpenReleasePage: (() -> Unit)?,
+    onIgnoreVersion: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     DialogSurface(
@@ -329,7 +479,10 @@ private fun ReleaseNotesDialog(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = update.title,
+                    text = listOfNotNull(
+                        update.title,
+                        update.assetName.takeIf { it.isNotBlank() },
+                    ).joinToString(separator = " • "),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -356,6 +509,24 @@ private fun ReleaseNotesDialog(
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+
+        DialogButtons {
+            DialogButton(
+                text = "Skip Version",
+                onClick = onIgnoreVersion,
+            )
+            if (onOpenReleasePage != null) {
+                DialogButton(
+                    text = "Open on GitHub",
+                    onClick = onOpenReleasePage,
+                )
+            }
+            DialogButton(
+                text = stringResource(Res.string.action_close),
+                onClick = onDismiss,
+                style = DialogButtonStyle.Primary,
+            )
+        }
     }
 }
 

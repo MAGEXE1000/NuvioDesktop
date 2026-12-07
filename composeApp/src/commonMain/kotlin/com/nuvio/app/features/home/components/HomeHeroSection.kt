@@ -90,7 +90,6 @@ import com.nuvio.app.core.ui.centeredVerticalBarPadding
 import com.nuvio.app.core.ui.withVerticalBar
 import com.nuvio.app.features.home.MetaPreview
 import com.nuvio.app.features.home.stableKey
-import com.nuvio.app.features.tmdb.originalTmdbImageUrl
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -306,7 +305,7 @@ private fun HeroBackgroundLayers(
                     .heroStretchZoom(stretchPx)
             }
             AsyncImage(
-                model = if (desktopFrame) originalTmdbImageUrl(imageUrl) else imageUrl,
+                model = imageUrl,
                 contentDescription = item.name,
                 desktopAnimation = NuvioDesktopAnimation.Always,
                 modifier = backgroundModifier
@@ -339,7 +338,7 @@ private fun HeroBackgroundLayers(
                     else -> Alignment.Center
                 },
                 contentScale = ContentScale.Crop,
-                desktopImageScaling = NuvioDesktopImageScaling.Disabled,
+                desktopImageScaling = NuvioDesktopImageScaling.Auto,
             )
         }
     }

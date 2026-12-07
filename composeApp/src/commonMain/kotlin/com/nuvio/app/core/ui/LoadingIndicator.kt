@@ -78,7 +78,7 @@ internal fun rememberLoadingIndicatorFrame(active: Boolean): State<Float> =
         rememberInfiniteTransition(label = "loading_indicator").animateFloat(
             initialValue = 0f,
             targetValue = 60f,
-            animationSpec = infiniteRepeatable(tween(durationMillis = 2000, easing = LinearEasing)),
+            animationSpec = infiniteRepeatable(tween(durationMillis = 1250, easing = LinearEasing)),
             label = "loading_frame",
         )
     } else {

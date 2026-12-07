@@ -2217,6 +2217,11 @@
     <string name="player_ios_preset_custom_label">Custom</string>
     <string name="player_ios_preset_custom_desc">Use your advanced values below.</string>
     <string name="player_ios_hardware_decoder_off">Off</string>
+    <!-- Playback settings Windows Streaming & Screen Share -->
+    <string name="settings_playback_streaming_section">Streaming &amp; Screen Share</string>
+    <string name="settings_playback_streaming_friendly_mode">Streaming-friendly video &amp; audio</string>
+    <string name="settings_playback_streaming_friendly_mode_desc">Prevents pitch-black video when screen-sharing in Discord, OBS, or Zoom, tone-maps HDR to SDR, and mixes surround audio to stereo for stream capture. Disable for native HDR and NVIDIA RTX Video output.</string>
+
     <!-- Playback settings Windows NVIDIA RTX Video -->
     <string name="settings_playback_nvidia_rtx_video_section">NVIDIA RTX Video</string>
     <string name="settings_playback_nvidia_rtx_super_resolution">RTX Video Super Resolution</string>

@@ -36,6 +36,7 @@ import com.nuvio.app.features.player.SubtitleRequestExtras
 import com.nuvio.app.features.player.resolveContentLanguage
 import com.nuvio.app.features.player.sanitizePlaybackHeaders
 import com.nuvio.app.features.player.sanitizePlaybackResponseHeaders
+import com.nuvio.app.features.preload.DesktopPreloadManagerRegistry
 import com.nuvio.app.features.servers.ServerPlayback
 import com.nuvio.app.features.servers.serverPlaybackMessage
 import com.nuvio.app.features.usenet.BUILT_IN_USENET_GROUP_ID
@@ -660,11 +661,22 @@ internal fun StreamDestination(
                 clearKeys = stream.behaviorHints.clearKeys,
             )
         }
+        val preloadedTarget = DesktopPreloadManagerRegistry.current?.let { controller ->
+            controller.findMatchingPreload(stream)
+                ?.takeIf { it.downloadedBytes > 0L || it.isFullyPreloaded }
+                ?.let { controller.preparePlayback(it.id) }
+        }
+        val effectiveSourceUrl = preloadedTarget?.sourceUrl?.takeIf { it.isNotBlank() } ?: sourceUrl
+        val effectiveSourceHeaders = if (preloadedTarget != null && (preloadedTarget.isOfflineLocalFile || preloadedTarget.isLocalProxy)) {
+            emptyMap()
+        } else {
+            sanitizePlaybackHeaders(stream.behaviorHints.proxyHeaders?.request)
+        }
         val playerLaunch = PlayerLaunch(
             profileId = launch.profileId,
             title = launch.title,
-            sourceUrl = sourceUrl,
-            sourceHeaders = sanitizePlaybackHeaders(stream.behaviorHints.proxyHeaders?.request),
+            sourceUrl = effectiveSourceUrl,
+            sourceHeaders = effectiveSourceHeaders,
             sourceResponseHeaders = sanitizePlaybackResponseHeaders(stream.behaviorHints.proxyHeaders?.response),
             externalSubtitles = stream.externalSubtitles,
             streamType = stream.streamType,
@@ -907,11 +919,22 @@ internal fun StreamDestination(
                 clearKeys = stream.behaviorHints.clearKeys,
             )
         }
+        val preloadedTarget = DesktopPreloadManagerRegistry.current?.let { controller ->
+            controller.findMatchingPreload(stream)
+                ?.takeIf { it.downloadedBytes > 0L || it.isFullyPreloaded }
+                ?.let { controller.preparePlayback(it.id) }
+        }
+        val effectiveSourceUrl = preloadedTarget?.sourceUrl?.takeIf { it.isNotBlank() } ?: sourceUrl
+        val effectiveSourceHeaders = if (preloadedTarget != null && (preloadedTarget.isOfflineLocalFile || preloadedTarget.isLocalProxy)) {
+            emptyMap()
+        } else {
+            sanitizePlaybackHeaders(stream.behaviorHints.proxyHeaders?.request)
+        }
         val playerLaunch = PlayerLaunch(
             profileId = launch.profileId,
             title = launch.title,
-            sourceUrl = sourceUrl,
-            sourceHeaders = sanitizePlaybackHeaders(stream.behaviorHints.proxyHeaders?.request),
+            sourceUrl = effectiveSourceUrl,
+            sourceHeaders = effectiveSourceHeaders,
             sourceResponseHeaders = sanitizePlaybackResponseHeaders(stream.behaviorHints.proxyHeaders?.response),
             externalSubtitles = stream.externalSubtitles,
             streamType = stream.streamType,

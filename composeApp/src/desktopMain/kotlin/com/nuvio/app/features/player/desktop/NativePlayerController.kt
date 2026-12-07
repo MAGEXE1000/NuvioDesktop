@@ -1,5 +1,6 @@
 package com.nuvio.app.features.player.desktop
 
+import androidx.compose.runtime.Stable
 import androidx.compose.ui.graphics.Color
 import co.touchlab.kermit.Logger
 import com.nuvio.app.features.player.PlayerControlAddonSubtitleItem
@@ -24,6 +25,7 @@ import com.nuvio.app.features.player.mpvHttpStatusCode
 import com.nuvio.app.features.player.mpvMediaInfo
 import com.nuvio.app.features.player.PlayerPlaybackSnapshot
 import com.nuvio.app.features.player.PlayerResizeMode
+import com.nuvio.app.features.player.resolveEndedResumeSeekTargetMs
 import com.nuvio.app.features.player.SUBTITLE_DELAY_MAX_MS
 import com.nuvio.app.features.player.findPreferredAudioTrackIndex
 import com.nuvio.app.features.player.SUBTITLE_DELAY_MIN_MS
@@ -38,12 +40,19 @@ import com.nuvio.app.features.player.toStorageHexString
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
+import com.nuvio.app.features.p2p.P2pStreamingEngine
+import com.nuvio.app.features.p2p.P2pStreamingState
+import com.nuvio.app.features.p2p.computeEffectiveBufferedPositionMs
 import java.awt.Component
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import javax.swing.SwingUtilities
 import kotlin.concurrent.Volatile
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal typealias NativePlayerCreate = (
@@ -60,9 +69,11 @@ internal typealias NativePlayerCreate = (
     NativePlayerEventSink,
 ) -> Long
 
+@Stable
 internal class NativePlayerController(
     private val host: NativePlayerHost,
     private val nativeCreate: NativePlayerCreate = { hostViewPtr, source, headers, lavfOptions, playWhenReady, positionMs, controlsUrl, decoder, rtx, rtxHdr, sink ->
+        runCatching { SingletonImageLoader.get(PlatformContext.INSTANCE).memoryCache?.clear() }
         NativePlayerBridge.ensureLoaded()
         NativePlayerBridge.create(hostViewPtr, source, headers, lavfOptions, playWhenReady, positionMs, controlsUrl, decoder, rtx, rtxHdr, sink)
     },
@@ -124,10 +135,79 @@ internal class NativePlayerController(
     private var pictureInPictureActive = false
     @Volatile
     private var currentVolumeLevel = rememberedVolumeLevel.coerceDesktopPlayerVolumeLevel()
+    @Volatile
+    private var pendingSeekTargetMs: Long = -1L
+    @Volatile
+    private var pendingSeekStartedAtMs: Long = 0L
+    @Volatile
+    private var lastKnownPositionMs: Long = 0L
+    @Volatile
+    private var lastKnownDurationMs: Long = 0L
+    @Volatile
+    private var requestedCaptureWidth: Int = 0
+    @Volatile
+    private var requestedCaptureHeight: Int = 0
+    val volumeLevel: Float
+        get() = currentVolumeLevel
+
+    fun setCaptureTargetSize(width: Int, height: Int) {
+        if (width < 16 || height < 16) return
+        requestedCaptureWidth = width
+        requestedCaptureHeight = height
+        val current = handle.takeIf { it != 0L } ?: return
+        runCatching { NativePlayerBridge.setCaptureTargetSize(current, width, height) }
+    }
+
+    fun setComposeVideoMode(enabled: Boolean) {
+        val current = handle.takeIf { it != 0L } ?: return
+        runCatching { NativePlayerBridge.setComposeVideoMode(current, enabled) }
+    }
+
+    fun copyCaptureFrame(
+        lastSeq: Long,
+        dstAddress: Long,
+        dstWidth: Int,
+        dstHeight: Int,
+        outMeta: LongArray,
+    ): Long {
+        val current = handle.takeIf { it != 0L } ?: return 0L
+        return runCatching {
+            NativePlayerBridge.copyCaptureFrame(current, lastSeq, dstAddress, dstWidth, dstHeight, outMeta)
+        }.getOrDefault(0L)
+    }
+
+    fun waitForCaptureFrame(lastSeq: Long, timeoutMs: Int): Long {
+        val current = handle.takeIf { it != 0L } ?: return 0L
+        return runCatching {
+            NativePlayerBridge.waitForCaptureFrame(current, lastSeq, timeoutMs)
+        }.getOrDefault(0L)
+    }
+
+    /**
+     * Preserves the live playback timestamp when re-attaching the same stream after toggling a
+     * native engine option (such as Stream & Screen-Share Friendly Mode).
+     */
+    fun currentPositionMsForReattach(sourceUrl: String, fallbackMs: Long): Long {
+        val live = handle.takeIf { it != 0L }
+            ?.let { current -> runCatching { NativePlayerBridge.positionMs(current) }.getOrNull() }
+            ?.takeIf { it > 0L }
+            ?: lastKnownPositionMs.takeIf { it > 0L }
+        return if (live != null && pendingSource?.sourceUrl == sourceUrl) {
+            live
+        } else {
+            fallbackMs
+        }
+    }
+    @Volatile
+    var cachedPlaybackSpeed: Float = 1f
+        private set
+    var onRequestOverlayFocus: (() -> Unit)? = null
     private var pendingSubtitleDelayMs: Int? = null
     private var pendingSubtitleStyle: SubtitleStyleState? = null
     private var pendingUseLibass: Boolean = false
     private var lastSentControlsStructureKey: NativeControlsStructureKey? = null
+    private var lastRawControlsStructureState: PlayerControlsState? = null
+    private var lastControlsVisible: Boolean? = null
     private var onAction: (PlayerControlsAction) -> Boolean = { false }
     private var onEvent: (String, Double) -> Boolean = { _, _ -> false }
     private var onScrubChange: (Long) -> Boolean = { false }
@@ -184,6 +264,10 @@ internal class NativePlayerController(
             requestedHeaders
         }
         fallbackUserAgentHostToRemember = null
+        pendingSeekTargetMs = -1L
+        pendingSeekStartedAtMs = 0L
+        lastKnownPositionMs = initialPositionMs.coerceAtLeast(0L)
+        lastKnownDurationMs = 0L
         attachSource(
             PendingSource(
                 sourceUrl = sourceUrl,
@@ -257,6 +341,7 @@ internal class NativePlayerController(
                 "playWhenReady=${pending.playWhenReady} initialPositionMs=${pending.initialPositionMs} " +
                 "decoderPriority=${pending.decoderPriority}"
         }
+        host.onHostResized = { layoutNativeSubviews() }
         host.onPeerReady = { attachPending() }
         if (isHostDisplayable()) {
             attachPending()
@@ -450,6 +535,12 @@ internal class NativePlayerController(
                             setNowPlayingMetadata(currentNowPlayingTitle, currentNowPlayingSubtitle, currentArtworkUrl)
                         }
                         applyPendingSubtitleSettings()
+                        applyVideoPicture(DesktopPlayerPictureSettings.uiState.value)
+                        val capW = requestedCaptureWidth
+                        val capH = requestedCaptureHeight
+                        if (capW >= 16 && capH >= 16) {
+                            runCatching { NativePlayerBridge.setCaptureTargetSize(created, capW, capH) }
+                        }
                     }
                 }.onFailure { error ->
                     log.w(error) { "attach failed source=${pending.sourceUrl.toPlaybackLogKey()}" }
@@ -521,10 +612,26 @@ internal class NativePlayerController(
 
     @Synchronized
     fun updateControls(state: PlayerControlsState) {
-        host.setControlsVisible(state.controlsVisible)
+        if (lastControlsVisible != state.controlsVisible) {
+            lastControlsVisible = state.controlsVisible
+            host.setControlsVisible(state.controlsVisible)
+        }
         val currentHandle = handle
         val current = currentHandle.takeIf { it != 0L } ?: run {
             controlsState = state
+            return
+        }
+        val isInPip = DesktopPlayerPictureInPicture.isEnabled
+        val incomingStructure = state.nativeControlsStructureKey()
+        val sentKey = lastSentControlsStructureKey
+        if (sentKey != null && sentKey.isInPip == isInPip && incomingStructure == lastRawControlsStructureState) {
+            controlsState = controlsState.copy(
+                isPlaying = state.isPlaying,
+                isLoading = state.isLoading,
+                durationMs = state.durationMs,
+                positionMs = state.positionMs,
+                bufferedPositionMs = state.bufferedPositionMs,
+            )
             return
         }
         val stateWithVolume = state.copy(
@@ -536,13 +643,23 @@ internal class NativePlayerController(
         )
         currentVolumeLevel = stateWithVolume.volumeLevel ?: currentVolumeLevel
         controlsState = stateWithVolume
+        if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+            lastSentControlsStructureKey = NativeControlsStructureKey(
+                state = incomingStructure,
+                isFullscreen = isDesktopAppFullscreen(SwingUtilities.getWindowAncestor(host)),
+                isInPip = isInPip,
+            )
+            lastRawControlsStructureState = incomingStructure
+            return
+        }
         val isFullscreen = isDesktopAppFullscreen(SwingUtilities.getWindowAncestor(host))
         val structureKey = NativeControlsStructureKey(
             state = stateWithVolume.nativeControlsStructureKey(),
             isFullscreen = isFullscreen,
-            isInPip = DesktopPlayerPictureInPicture.isEnabled,
+            isInPip = isInPip,
         )
-        if (structureKey == lastSentControlsStructureKey) return
+        lastRawControlsStructureState = incomingStructure
+        if (structureKey == sentKey) return
         lastSentControlsStructureKey = structureKey
         log.d {
             "updateControls handle=$current title=${stateWithVolume.title.take(40)} " +
@@ -562,6 +679,8 @@ internal class NativePlayerController(
     }
 
     fun onDesktopFullscreenChanged() {
+        layoutNativeSubviews()
+        SwingUtilities.invokeLater { layoutNativeSubviews() }
         lastSentControlsStructureKey = null
         updateControls(controlsState)
         requestKeyboardFocus()
@@ -581,8 +700,31 @@ internal class NativePlayerController(
         NativePlayerBridge.layoutNativeSubviews(current)
     }
 
+    fun isFullscreen(): Boolean =
+        isDesktopAppFullscreen(SwingUtilities.getWindowAncestor(host))
+
+    fun dispatchOverlayEvent(type: String, value: Double = 0.0) {
+        SwingUtilities.invokeLater {
+            if (!releaseRequested) {
+                handlePlayerEvent(type, value)
+            }
+        }
+    }
+
+    fun dispatchOverlayAction(action: PlayerControlsAction) {
+        SwingUtilities.invokeLater {
+            if (!releaseRequested && !onAction(action)) {
+                handleFallbackAction(action)
+            }
+        }
+    }
+
     fun requestKeyboardFocus() {
         SwingUtilities.invokeLater {
+            if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+                onRequestOverlayFocus?.invoke()
+                return@invokeLater
+            }
             val current = handle.takeIf { it != 0L } ?: return@invokeLater
             if (DesktopPlayerPictureInPicture.isEnabled) {
                 DesktopPlayerPictureInPicture.pipWindow?.videoHolderPanel?.requestFocusInWindow()
@@ -721,7 +863,20 @@ internal class NativePlayerController(
                 val isEnded = NativePlayerBridge.isEnded(current)
                 val isPaused = NativePlayerBridge.isPaused(current)
                 if (isEnded) {
-                    NativePlayerBridge.seekTo(current, 0L)
+                    val currentPos = NativePlayerBridge.positionMs(current)
+                    val currentDur = NativePlayerBridge.durationMs(current).takeIf { it > 0L } ?: lastKnownDurationMs
+                    val resumeTargetMs = resolveEndedResumeSeekTargetMs(
+                        positionMs = currentPos,
+                        durationMs = currentDur,
+                        lastKnownPositionMs = lastKnownPositionMs,
+                    )
+                    recordSeekIntent(resumeTargetMs)
+                    P2pStreamingEngine.notifyActivePlaybackSeek(
+                        localUrl = pendingSource?.sourceUrl,
+                        targetPositionMs = resumeTargetMs,
+                        durationMs = currentDur,
+                    )
+                    nativeSeekTo(current, resumeTargetMs)
                     NativePlayerBridge.setPaused(current, false)
                 } else {
                     NativePlayerBridge.setPaused(current, !isPaused)
@@ -799,9 +954,25 @@ internal class NativePlayerController(
         log.d { "applied remembered volume level=$level handle=$current" }
     }
 
+    private fun recordSeekIntent(targetPositionMs: Long) {
+        val safeTarget = targetPositionMs.coerceAtLeast(0L)
+        pendingSeekTargetMs = safeTarget
+        pendingSeekStartedAtMs = System.currentTimeMillis()
+        if (safeTarget > 0L) {
+            lastKnownPositionMs = safeTarget
+        }
+    }
+
     private fun fallbackSeekBy(offsetMs: Long) {
         val current = handle
         if (current != 0L) {
+            val targetMs = (controlsState.positionMs + offsetMs).coerceAtLeast(0L)
+            recordSeekIntent(targetMs)
+            P2pStreamingEngine.notifyActivePlaybackSeek(
+                localUrl = pendingSource?.sourceUrl,
+                targetPositionMs = targetMs,
+                durationMs = controlsState.durationMs,
+            )
             NativePlayerBridge.seekBy(current, offsetMs)
         }
     }
@@ -825,16 +996,90 @@ internal class NativePlayerController(
                 DesktopPlaybackUserAgent.rememberFallbackUserAgentHost(url)
             }
         }
+        val durationMs = NativePlayerBridge.durationMs(current)
+        val positionMs = NativePlayerBridge.positionMs(current)
+        val mpvBufferedMs = NativePlayerBridge.bufferedPositionMs(current)
+        val mpvSeeking = runCatching {
+            NativePlayerBridge.stringProperty(current, "seeking").trim().equals("yes", ignoreCase = true)
+        }.getOrDefault(false)
+        val targetSeekMs = pendingSeekTargetMs
+        val isSeekingInProgress = if (mpvSeeking) {
+            true
+        } else if (targetSeekMs >= 0L) {
+            val landedNearTarget = abs(positionMs - targetSeekMs) <= 15_000L
+            val timedOut = (System.currentTimeMillis() - pendingSeekStartedAtMs) > 15_000L
+            if (landedNearTarget || !isLoading || timedOut) {
+                pendingSeekTargetMs = -1L
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+        if (durationMs > 0L) {
+            lastKnownDurationMs = durationMs
+        }
+        if (!isEnded && !isSeekingInProgress && positionMs > 0L) {
+            lastKnownPositionMs = positionMs
+        }
+        val ramBufferedMs = if (isSeekingInProgress && isLoading) positionMs else mpvBufferedMs
+        val activeSourceUrl = pendingSource?.sourceUrl
+        val p2pBuffer = P2pStreamingEngine.activeBufferSnapshotFor(activeSourceUrl)
+        val mpvStreamPosBytes = if (p2pBuffer != null) {
+            runCatching { NativePlayerBridge.stringProperty(current, "stream-pos").trim().toLongOrNull() ?: -1L }
+                .getOrDefault(-1L)
+        } else {
+            -1L
+        }
+        val mpvCacheForwardBytes = if (p2pBuffer != null) {
+            runCatching {
+                NativePlayerBridge.stringProperty(current, "demuxer-cache-state/fw-bytes").trim().toLongOrNull() ?: -1L
+            }.getOrDefault(-1L)
+        } else {
+            -1L
+        }
+        P2pStreamingEngine.reportActivePlaybackState(
+            localUrl = activeSourceUrl,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            isBuffering = isLoading,
+            mpvBufferedAheadMs = (ramBufferedMs - positionMs).coerceAtLeast(0L),
+            mpvStreamPosBytes = mpvStreamPosBytes,
+            mpvCacheForwardBytes = mpvCacheForwardBytes,
+        )
+        val effectiveBufferedMs = if (p2pBuffer != null && !isSeekingInProgress) {
+            computeEffectiveBufferedPositionMs(
+                positionMs = positionMs,
+                durationMs = durationMs,
+                mpvBufferedPositionMs = mpvBufferedMs,
+                fileSizeBytes = p2pBuffer.fileSizeBytes,
+                contiguousReadyBytes = p2pBuffer.contiguousReadyBytes,
+                verifiedFileBytes = p2pBuffer.verifiedFileBytes,
+                readaheadAnchorBytes = p2pBuffer.readaheadAnchorBytes,
+                readaheadVerifiedEndBytes = p2pBuffer.readaheadVerifiedEndBytes,
+                seekContiguousAnchorBytes = p2pBuffer.seekContiguousAnchorBytes,
+                seekContiguousEndBytes = p2pBuffer.seekContiguousEndBytes,
+                mpvStreamPosBytes = mpvStreamPosBytes,
+                mpvCacheForwardBytes = mpvCacheForwardBytes,
+            )
+        } else {
+            ramBufferedMs
+        }
+        val speed = NativePlayerBridge.speed(current)
+        cachedPlaybackSpeed = speed
         PlayerPlaybackSnapshot(
             isLoading = isLoading,
             isPlaying = !NativePlayerBridge.isPaused(current) && !isLoading && !isEnded,
             isEnded = isEnded,
-            durationMs = NativePlayerBridge.durationMs(current),
-            positionMs = NativePlayerBridge.positionMs(current),
-            bufferedPositionMs = NativePlayerBridge.bufferedPositionMs(current),
-            playbackSpeed = NativePlayerBridge.speed(current),
+            durationMs = durationMs,
+            positionMs = positionMs,
+            bufferedPositionMs = effectiveBufferedMs,
+            playbackSpeed = speed,
             videoWidth = videoSize.width,
             videoHeight = videoSize.height,
+            ramBufferedPositionMs = ramBufferedMs,
+            isSeeking = isSeekingInProgress,
         )
     }
 
@@ -990,6 +1235,7 @@ internal class NativePlayerController(
         onEvent = { _, _ -> false }
         onScrubChange = { false }
         onScrubFinished = { false }
+        onRequestOverlayFocus = null
     }
 
     private fun awaitInFlightCreates() {
@@ -1093,18 +1339,37 @@ internal class NativePlayerController(
 
     override fun seekTo(positionMs: Long) {
         log.d { "seekTo positionMs=$positionMs handle=$handle" }
+        recordSeekIntent(positionMs)
+        P2pStreamingEngine.notifyActivePlaybackSeek(
+            localUrl = pendingSource?.sourceUrl,
+            targetPositionMs = positionMs,
+            durationMs = controlsState.durationMs,
+        )
         handle.takeIf { it != 0L }?.let { nativeSeekTo(it, positionMs) }
     }
 
     override fun trySeekTo(positionMs: Long): Boolean {
         val current = handle.takeIf { it != 0L } ?: return false
         log.d { "trySeekTo positionMs=$positionMs handle=$current" }
+        recordSeekIntent(positionMs)
+        P2pStreamingEngine.notifyActivePlaybackSeek(
+            localUrl = pendingSource?.sourceUrl,
+            targetPositionMs = positionMs,
+            durationMs = controlsState.durationMs,
+        )
         nativeSeekTo(current, positionMs)
         return true
     }
 
     override fun seekBy(offsetMs: Long) {
         log.d { "seekBy offsetMs=$offsetMs handle=$handle" }
+        val targetMs = (controlsState.positionMs + offsetMs).coerceAtLeast(0L)
+        recordSeekIntent(targetMs)
+        P2pStreamingEngine.notifyActivePlaybackSeek(
+            localUrl = pendingSource?.sourceUrl,
+            targetPositionMs = targetMs,
+            durationMs = controlsState.durationMs,
+        )
         handle.takeIf { it != 0L }?.let { NativePlayerBridge.seekBy(it, offsetMs) }
     }
 
@@ -1125,6 +1390,7 @@ internal class NativePlayerController(
 
     override fun setPlaybackSpeed(speed: Float) {
         log.d { "setPlaybackSpeed speed=$speed handle=$handle" }
+        cachedPlaybackSpeed = speed
         handle.takeIf { it != 0L }?.let { NativePlayerBridge.setSpeed(it, speed) }
     }
 
@@ -1286,6 +1552,109 @@ internal class NativePlayerController(
         pendingSubtitleStyle?.let { style ->
             applySubtitleStyle(current, style, pendingUseLibass)
         }
+    }
+
+    fun stringProperty(name: String): String {
+        val current = handle.takeIf { it != 0L } ?: return ""
+        return runCatching { NativePlayerBridge.stringProperty(current, name) }.getOrDefault("")
+    }
+
+    fun setStringProperty(name: String, value: String) {
+        val current = handle.takeIf { it != 0L } ?: return
+        runCatching { NativePlayerBridge.setStringProperty(current, name, value) }
+    }
+
+    fun applyVideoPicture(state: DesktopVideoPictureState) {
+        val current = handle.takeIf { it != 0L } ?: return
+        runCatching {
+            applyVideoPictureToHandle(current, state) { h, key, value ->
+                NativePlayerBridge.setStringProperty(h, key, value)
+            }
+        }
+    }
+
+    fun collectLiveStats(): DesktopPlayerLiveStats {
+        val current = handle.takeIf { it != 0L } ?: return DesktopPlayerLiveStats()
+        fun prop(name: String): String =
+            runCatching { NativePlayerBridge.stringProperty(current, name) }.getOrDefault("").trim()
+        val width = prop("video-params/w")
+        val height = prop("video-params/h")
+        val resolution = if (width.isNotBlank() && height.isNotBlank()) "${width}x${height}" else ""
+        val fpsRaw = prop("container-fps").toDoubleOrNull()
+        val fps = fpsRaw?.let { String.format(Locale.US, "%.2f fps", it) } ?: ""
+        val bitrateRaw = prop("video-bitrate").toDoubleOrNull()
+        val bitrateMbps = bitrateRaw?.takeIf { it > 0.0 }
+            ?.let { String.format(Locale.US, "%.1f Mbps", it / 1_000_000.0) }
+            ?: ""
+        val cacheSecRaw = prop("demuxer-cache-duration").toDoubleOrNull()
+        val p2pBuffer = P2pStreamingEngine.activeBufferSnapshotFor(pendingSource?.sourceUrl)
+        val livePosMs = runCatching { NativePlayerBridge.positionMs(current) }.getOrDefault(0L)
+        val liveDurMs = runCatching { NativePlayerBridge.durationMs(current) }.getOrDefault(0L)
+        val liveMpvBufMs = runCatching { NativePlayerBridge.bufferedPositionMs(current) }.getOrDefault(0L)
+        val ssdAheadSec = if (p2pBuffer != null && liveDurMs > 0L) {
+            val liveStreamPos = prop("stream-pos").toLongOrNull() ?: p2pBuffer.mpvStreamPosBytes
+            val liveFwBytes = prop("demuxer-cache-state/fw-bytes").toLongOrNull() ?: p2pBuffer.mpvCacheForwardBytes
+            val effectiveBufMs = computeEffectiveBufferedPositionMs(
+                positionMs = livePosMs,
+                durationMs = liveDurMs,
+                mpvBufferedPositionMs = liveMpvBufMs,
+                fileSizeBytes = p2pBuffer.fileSizeBytes,
+                contiguousReadyBytes = p2pBuffer.contiguousReadyBytes,
+                verifiedFileBytes = p2pBuffer.verifiedFileBytes,
+                readaheadAnchorBytes = p2pBuffer.readaheadAnchorBytes,
+                readaheadVerifiedEndBytes = p2pBuffer.readaheadVerifiedEndBytes,
+                seekContiguousAnchorBytes = p2pBuffer.seekContiguousAnchorBytes,
+                seekContiguousEndBytes = p2pBuffer.seekContiguousEndBytes,
+                mpvStreamPosBytes = liveStreamPos,
+                mpvCacheForwardBytes = liveFwBytes,
+            )
+            ((effectiveBufMs - livePosMs).coerceAtLeast(0L) / 1000.0)
+        } else {
+            null
+        }
+        val bufferedAheadSec = when {
+            cacheSecRaw != null && ssdAheadSec != null && ssdAheadSec > cacheSecRaw + 5.0 ->
+                String.format(Locale.US, "%.1fs RAM · %.0fs SSD", cacheSecRaw, ssdAheadSec)
+            cacheSecRaw != null -> String.format(Locale.US, "%.1fs", cacheSecRaw)
+            ssdAheadSec != null -> String.format(Locale.US, "%.0fs SSD", ssdAheadSec)
+            else -> ""
+        }
+        val dropped = prop("frame-drop-count")
+        val delayed = prop("vo-delayed-frame-count")
+        val dropText = buildString {
+            if (dropped.isNotBlank()) append(dropped) else append("0")
+            if (delayed.isNotBlank() && delayed != "0") append(" (+$delayed delayed)")
+        }
+        val p2p = P2pStreamingEngine.state.value as? P2pStreamingState.Streaming
+        val p2pSpeedText = p2p?.let {
+            val downMb = it.downloadSpeed / (1024.0 * 1024.0)
+            if (downMb >= 1.0) {
+                String.format(Locale.US, "%.2f MB/s", downMb)
+            } else {
+                String.format(Locale.US, "%.0f KB/s", it.downloadSpeed / 1024.0)
+            }
+        }.orEmpty()
+        val p2pPeersText = p2p?.let { "${it.seeds} seeds / ${it.peers} peers" }.orEmpty()
+        val streamingModeLabel = when {
+            DesktopHostOs.current != DesktopHostOs.WINDOWS -> "Native"
+            PlayerSettingsRepository.uiState.value.streamingFriendlyMode -> "Screen-Share (Direct3D)"
+            else -> "Native HDR"
+        }
+        return DesktopPlayerLiveStats(
+            streamingModeLabel = streamingModeLabel,
+            videoCodec = prop("video-codec"),
+            resolution = resolution,
+            fps = fps,
+            hwDecoder = prop("hwdec-current").ifBlank { "software" },
+            primaries = prop("video-params/primaries"),
+            toneMapping = prop("tone-mapping"),
+            audioCodec = prop("audio-codec-name"),
+            bitrateMbps = bitrateMbps,
+            bufferedAheadSec = bufferedAheadSec,
+            droppedFrames = dropText,
+            p2pSpeedText = p2pSpeedText,
+            p2pPeersText = p2pPeersText,
+        )
     }
 
     private fun applySubtitleStyle(handle: Long, style: SubtitleStyleState, useLibass: Boolean) {

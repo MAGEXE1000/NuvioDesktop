@@ -82,7 +82,7 @@ internal data class HomeCatalogSettingsSnapshot(
 )
 
 @Serializable
-private data class StoredHomeCatalogPreference(
+internal data class StoredHomeCatalogPreference(
     val key: String,
     val customTitle: String = "",
     val enabled: Boolean = true,
@@ -391,51 +391,13 @@ object HomeCatalogSettingsRepository {
     }
 
     private fun normalizePreferences() {
-        val current = preferences
-        data class UnifiedEntry(val key: String, val isCollection: Boolean)
-        val catalogEntries = definitions.map { UnifiedEntry(it.key, false) }
-        val collectionEntries = collectionDefinitions.map { UnifiedEntry(it.key, true) }
-        val allEntries = catalogEntries + collectionEntries
-        val knownKeys = allEntries.mapTo(linkedSetOf(), UnifiedEntry::key)
-        var nextOrder = (current.values.maxOfOrNull(StoredHomeCatalogPreference::order) ?: -1) + 1
-
-        val orderedEntries = allEntries.mapIndexed { defaultIndex, entry ->
-            Triple(
-                entry,
-                current[entry.key]?.order ?: (nextOrder + defaultIndex),
-                defaultIndex,
-            )
-        }.sortedWith(
-            compareBy<Triple<UnifiedEntry, Int, Int>>(
-                { it.second },
-                { it.third },
-            ),
-        ).map { it.first }
-
-        val normalized = current
-            .filterKeys { it !in knownKeys }
-            .toMutableMap()
-        var enabledHeroSourceCount = 0
-        orderedEntries.forEach { entry ->
-            val stored = current[entry.key]
-            val heroSourceEnabled = if (entry.isCollection) {
-                false
-            } else {
-                (stored?.heroSourceEnabled ?: true) &&
-                    enabledHeroSourceCount < HERO_SOURCE_SELECTION_LIMIT
-            }
-            if (heroSourceEnabled) {
-                enabledHeroSourceCount += 1
-            }
-            normalized[entry.key] = StoredHomeCatalogPreference(
-                key = entry.key,
-                customTitle = stored?.customTitle.orEmpty(),
-                enabled = stored?.enabled ?: true,
-                heroSourceEnabled = heroSourceEnabled,
-                order = stored?.order ?: nextOrder++,
-            )
-        }
-        preferences = normalized.toMap()
+        preferences = normalizeCatalogPreferencesMap(
+            current = preferences,
+            definitions = definitions,
+            collectionDefinitions = collectionDefinitions,
+            heroEnabled = heroEnabled,
+            heroSelectionLimit = HERO_SOURCE_SELECTION_LIMIT,
+        )
     }
 
     private fun publish() {
@@ -777,6 +739,125 @@ internal fun buildCollectionDefinitions(collections: List<Collection>): List<Col
             isPinnedToTop = collection.pinToTop,
         )
     }
+
+internal fun normalizeCatalogPreferencesMap(
+    current: Map<String, StoredHomeCatalogPreference>,
+    definitions: List<HomeCatalogDefinition>,
+    collectionDefinitions: List<CollectionCatalogDefinition>,
+    heroEnabled: Boolean,
+    heroSelectionLimit: Int = HomeCatalogSettingsRepository.HERO_SOURCE_SELECTION_LIMIT,
+): Map<String, StoredHomeCatalogPreference> {
+    data class UnifiedEntry(val key: String, val isCollection: Boolean)
+    val catalogEntries = definitions.map { UnifiedEntry(it.key, false) }
+    val collectionEntries = collectionDefinitions.map { UnifiedEntry(it.key, true) }
+    val allEntries = catalogEntries + collectionEntries
+    val knownKeys = allEntries.mapTo(linkedSetOf(), UnifiedEntry::key)
+    var nextOrder = (current.values.maxOfOrNull(StoredHomeCatalogPreference::order) ?: -1) + 1
+
+    val orderedEntries = allEntries.mapIndexed { defaultIndex, entry ->
+        Triple(
+            entry,
+            current[entry.key]?.order ?: (nextOrder + defaultIndex),
+            defaultIndex,
+        )
+    }.sortedWith(
+        compareBy<Triple<UnifiedEntry, Int, Int>>(
+            { it.second },
+            { it.third },
+        ),
+    ).map { it.first }
+
+    val hadOrphanedHeroSources = current.any { (key, pref) ->
+        key !in knownKeys && pref.heroSourceEnabled
+    }
+    val normalized = current
+        .filterKeys { it !in knownKeys }
+        .mapValues { (_, pref) ->
+            if (hadOrphanedHeroSources && pref.heroSourceEnabled) {
+                pref.copy(heroSourceEnabled = false)
+            } else {
+                pref
+            }
+        }
+        .toMutableMap()
+    var enabledHeroSourceCount = 0
+    orderedEntries.forEach { entry ->
+        val stored = current[entry.key]
+        val heroSourceEnabled = if (entry.isCollection) {
+            false
+        } else {
+            (stored?.heroSourceEnabled ?: true) &&
+                enabledHeroSourceCount < heroSelectionLimit
+        }
+        if (heroSourceEnabled) {
+            enabledHeroSourceCount += 1
+        }
+        normalized[entry.key] = StoredHomeCatalogPreference(
+            key = entry.key,
+            customTitle = stored?.customTitle.orEmpty(),
+            enabled = stored?.enabled ?: true,
+            heroSourceEnabled = heroSourceEnabled,
+            order = stored?.order ?: nextOrder++,
+        )
+    }
+    if (heroEnabled &&
+        enabledHeroSourceCount == 0 &&
+        (hadOrphanedHeroSources || current.values.none { it.heroSourceEnabled })
+    ) {
+        val typeByKey = definitions.associate { it.key to it.type }
+        val replacementKeys = autoSelectReplacementHeroSourceKeys(
+            candidates = orderedEntries.map { entry ->
+                HeroCandidateCatalog(
+                    key = entry.key,
+                    type = typeByKey[entry.key].orEmpty(),
+                    isCollection = entry.isCollection,
+                    enabled = normalized[entry.key]?.enabled ?: true,
+                )
+            },
+            limit = heroSelectionLimit,
+        )
+        replacementKeys.forEach { key ->
+            val existing = normalized[key] ?: return@forEach
+            normalized[key] = existing.copy(heroSourceEnabled = true)
+        }
+    }
+    return normalized.toMap()
+}
+
+internal data class HeroCandidateCatalog(
+    val key: String,
+    val type: String,
+    val isCollection: Boolean = false,
+    val enabled: Boolean = true,
+)
+
+/**
+ * Selects up to [limit] replacement hero catalog keys when active hero sources are removed or empty,
+ * preferring one movie catalog and one series catalog before filling remaining slots in display order.
+ */
+internal fun autoSelectReplacementHeroSourceKeys(
+    candidates: List<HeroCandidateCatalog>,
+    limit: Int = HomeCatalogSettingsRepository.HERO_SOURCE_SELECTION_LIMIT,
+): Set<String> {
+    if (limit <= 0) return emptySet()
+    val eligible = candidates.filter { !it.isCollection && it.enabled }
+    if (eligible.isEmpty()) return emptySet()
+
+    val selected = linkedSetOf<String>()
+    eligible.firstOrNull { it.type.equals("movie", ignoreCase = true) }?.let {
+        selected += it.key
+    }
+    if (selected.size < limit) {
+        eligible.firstOrNull { it.type.equals("series", ignoreCase = true) && it.key !in selected }?.let {
+            selected += it.key
+        }
+    }
+    for (candidate in eligible) {
+        if (selected.size >= limit) break
+        selected += candidate.key
+    }
+    return selected
+}
 
 private data class CatalogSyncInput(
     val addons: List<ManagedAddon>,

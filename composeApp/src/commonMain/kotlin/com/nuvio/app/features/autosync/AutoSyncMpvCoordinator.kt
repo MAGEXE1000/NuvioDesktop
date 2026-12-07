@@ -49,6 +49,7 @@ internal class AutoSyncMpvCoordinator(
     private val getPreferredLanguage: () -> String?,
     private val platform: AutoSyncMpvPlatform,
     private val audioFallbackFactory: (() -> AutoSyncMpvAudioFallback?)? = null,
+    private val awaitStartupReady: (suspend () -> Unit)? = null,
 ) {
     private var job: Job? = null
     private var operationToken = 0L
@@ -130,7 +131,9 @@ internal class AutoSyncMpvCoordinator(
         val subtitleHeaders = getSubtitleHeaders(url)
         val subtitleLanguage = candidates.firstOrNull { it.url == url }?.language
             ?.takeIf { it.isNotBlank() } ?: getPreferredLanguage()
-        EmbeddedSubtitleTimelineLoader.prefetch(scope, sourceUrl, sourceHeaders)
+        if (awaitStartupReady == null) {
+            EmbeddedSubtitleTimelineLoader.prefetch(scope, sourceUrl, sourceHeaders)
+        }
 
         val fallback = ensureAudioFallback()
         fallback?.arm()
@@ -139,6 +142,12 @@ internal class AutoSyncMpvCoordinator(
         job = scope.launch {
             var audioTookOver = false
             try {
+                if (awaitStartupReady != null) {
+                    awaitStartupReady.invoke()
+                    currentCoroutineContext().ensureActive()
+                    if (token != operationToken) return@launch
+                    EmbeddedSubtitleTimelineLoader.prefetch(scope, sourceUrl, sourceHeaders)
+                }
                 var outcome: AutoSyncAnalysisOutcome? = null
                 suspend fun search(searchScope: AutoSyncCandidateScope) =
                     AutomaticSubtitleSync.findTimelineRetime(

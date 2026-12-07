@@ -47,6 +47,7 @@ import com.nuvio.app.features.details.MetaDetails
 import com.nuvio.app.features.details.MetaExternalRating
 import com.nuvio.app.features.details.formatRuntimeForDisplay
 import com.nuvio.app.features.details.formatMetaReleaseLineForDetails
+import com.nuvio.app.features.streams.MediaOriginalLanguageChip
 import com.nuvio.app.features.mdblist.MdbListMetadataService.PROVIDER_AUDIENCE
 import com.nuvio.app.features.mdblist.MdbListMetadataService.PROVIDER_IMDB
 import com.nuvio.app.features.mdblist.MdbListMetadataService.PROVIDER_LETTERBOXD
@@ -90,6 +91,7 @@ fun DetailMetaInfo(
         val releaseLine = formatMetaReleaseLineForDetails(meta)
         val runtimeText = formatRuntimeForDisplay(meta.runtime)
         val ageBadge = meta.ageRating?.trim()?.takeIf { it.isNotBlank() }
+        val originalLanguage = meta.language?.trim()?.takeIf { it.isNotBlank() }
         val validImdbRating = meta.imdbRating
             ?.takeIf { showOverallRatings && !isMdbListActive }
             ?.toDoubleOrNull()
@@ -100,6 +102,7 @@ fun DetailMetaInfo(
         val hasMetaRow = releaseLine != null ||
             runtimeText != null ||
             ageBadge != null ||
+            originalLanguage != null ||
             validImdbRating != null ||
             ratingState.isAvailable
         if (hasMetaRow) {
@@ -126,6 +129,9 @@ fun DetailMetaInfo(
                 }
                 ageBadge?.let { badge ->
                     DetailHeroMetaBadge(text = badge)
+                }
+                originalLanguage?.let { language ->
+                    MediaOriginalLanguageChip(rawLanguage = language)
                 }
                 if (validImdbRating != null) {
                     val imdbTextStyle = MaterialTheme.typography.titleMedium.copy(

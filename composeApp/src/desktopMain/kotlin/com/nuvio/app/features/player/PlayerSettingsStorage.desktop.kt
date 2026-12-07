@@ -129,6 +129,7 @@ internal actual object PlayerSettingsStorage {
     private const val iosGammaKey = "ios_gamma"
     private const val nvidiaRtxSuperResolutionEnabledKey = "nvidia_rtx_super_resolution_enabled"
     private const val nvidiaRtxHdrEnabledKey = "nvidia_rtx_hdr_enabled"
+    private const val streamingFriendlyModeKey = "streaming_friendly_mode"
     private val syncKeys = listOf(
         showLoadingOverlayKey,
         showPlayerLoadingStatusKey,
@@ -139,6 +140,7 @@ internal actual object PlayerSettingsStorage {
         holdToSpeedValueKey,
         nvidiaRtxSuperResolutionEnabledKey,
         nvidiaRtxHdrEnabledKey,
+        streamingFriendlyModeKey,
         touchGesturesEnabledKey,
         externalPlayerEnabledKey,
         externalPlayerForwardSubtitlesKey,
@@ -469,6 +471,8 @@ internal actual object PlayerSettingsStorage {
     actual fun saveNvidiaRtxSuperResolutionEnabled(enabled: Boolean) = saveBoolean(nvidiaRtxSuperResolutionEnabledKey, enabled)
     actual fun loadNvidiaRtxHdrEnabled(): Boolean? = loadBoolean(nvidiaRtxHdrEnabledKey)
     actual fun saveNvidiaRtxHdrEnabled(enabled: Boolean) = saveBoolean(nvidiaRtxHdrEnabledKey, enabled)
+    actual fun loadStreamingFriendlyMode(): Boolean? = loadBoolean(streamingFriendlyModeKey)
+    actual fun saveStreamingFriendlyMode(enabled: Boolean) = saveBoolean(streamingFriendlyModeKey, enabled)
 
     private fun scoped(key: String): String = ProfileScopedKey.of(key)
     private fun loadString(key: String): String? = store.getString(scoped(key))
@@ -584,6 +588,7 @@ internal actual object PlayerSettingsStorage {
         loadIosGamma()?.let { put(iosGammaKey, encodeSyncInt(it)) }
         loadNvidiaRtxSuperResolutionEnabled()?.let { put(nvidiaRtxSuperResolutionEnabledKey, encodeSyncBoolean(it)) }
         loadNvidiaRtxHdrEnabled()?.let { put(nvidiaRtxHdrEnabledKey, encodeSyncBoolean(it)) }
+        loadStreamingFriendlyMode()?.let { put(streamingFriendlyModeKey, encodeSyncBoolean(it)) }
     }
 
     actual fun replaceFromSyncPayload(payload: JsonObject) {
@@ -688,5 +693,6 @@ internal actual object PlayerSettingsStorage {
         payload.decodeSyncInt(iosGammaKey)?.let(::saveIosGamma)
         payload.decodeSyncBoolean(nvidiaRtxSuperResolutionEnabledKey)?.let(::saveNvidiaRtxSuperResolutionEnabled)
         payload.decodeSyncBoolean(nvidiaRtxHdrEnabledKey)?.let(::saveNvidiaRtxHdrEnabled)
+        payload.decodeSyncBoolean(streamingFriendlyModeKey)?.let(::saveStreamingFriendlyMode)
     }
 }

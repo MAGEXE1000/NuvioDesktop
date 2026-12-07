@@ -1,11 +1,14 @@
 package com.nuvio.app.core.deeplink
 
 import com.nuvio.app.core.tracking.ensureTrackingProvidersRegistered
+import com.nuvio.app.features.addons.encodeUnsafeHttpUrlCharacters
+import com.nuvio.app.features.addons.normalizeManifestUrl
 import com.nuvio.app.features.party.PARTY_CODE_LENGTH
 import com.nuvio.app.features.party.normalizePartyCode
 import com.nuvio.app.features.player.infusePlaybackCallbacks
 import com.nuvio.app.features.tracking.TrackingProviderRegistry
 import io.ktor.http.Url
+import io.ktor.http.decodeURLQueryComponent
 import io.ktor.http.encodeURLParameter
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -68,11 +71,15 @@ fun buildMetaDeepLinkUrl(
 fun buildDownloadsDeepLinkUrl(): String = "nuvio://downloads"
 
 internal fun parseAppDeepLink(url: String): AppDeepLink? {
-    val parsedUrl = runCatching { Url(url) }.getOrNull() ?: return null
+    val sanitizedUrl = url.trim().encodeUnsafeHttpUrlCharacters()
+    unwrapStremioWebAddonInstallUrl(sanitizedUrl)?.let { unwrapped ->
+        return AppDeepLink.AddonInstall(unwrapped)
+    }
+    val parsedUrl = runCatching { Url(sanitizedUrl) }.getOrNull() ?: return null
     val scheme = parsedUrl.protocol.name.lowercase()
     if (scheme == "stremio") {
         return if (looksLikeAddonHost(parsedUrl.host.lowercase())) {
-            customSchemeToHttpsUrl(url, scheme)?.let(AppDeepLink::AddonInstall)
+            customSchemeToHttpsUrl(sanitizedUrl, scheme)?.let(AppDeepLink::AddonInstall)
         } else {
             null
         }
@@ -108,12 +115,32 @@ internal fun parseAppDeepLink(url: String): AppDeepLink? {
 
         else -> {
             if (looksLikeAddonHost(host)) {
-                customSchemeToHttpsUrl(url, scheme)?.let(AppDeepLink::AddonInstall)
+                customSchemeToHttpsUrl(sanitizedUrl, scheme)?.let(AppDeepLink::AddonInstall)
             } else {
                 null
             }
         }
     }
+}
+
+private val webStremioAddonParamRegex = Regex(
+    """(?:^|[?&#])addon=([^&#\s]+)""",
+    RegexOption.IGNORE_CASE,
+)
+
+internal fun unwrapStremioWebAddonInstallUrl(url: String): String? {
+    val trimmed = url.trim().trim('"', '\'')
+    if (trimmed.isBlank()) return null
+    val parsed = runCatching { Url(trimmed.encodeUnsafeHttpUrlCharacters()) }.getOrNull() ?: return null
+    val host = parsed.host.lowercase()
+    if (host != "web.stremio.com" && host != "app.strem.io" && host != "staging.strem.io") {
+        return null
+    }
+    val encodedAddon = parsed.parameters["addon"]
+        ?: webStremioAddonParamRegex.find(trimmed)?.groupValues?.getOrNull(1)
+        ?: return null
+    val decoded = runCatching { encodedAddon.decodeURLQueryComponent() }.getOrElse { encodedAddon }
+    return runCatching { normalizeManifestUrl(decoded) }.getOrNull()
 }
 
 private fun partyDeepLink(code: String?): AppDeepLink.Party? =

@@ -23,6 +23,7 @@ import com.nuvio.app.core.format.formatReleaseDateForDisplay
 import com.nuvio.app.core.i18n.localizedMediaStatusLabel
 import com.nuvio.app.features.details.MetaDetails
 import com.nuvio.app.features.details.formatRuntimeForDisplay
+import com.nuvio.app.features.streams.MediaOriginalLanguageInlineValue
 import com.nuvio.app.isDesktop
 import nuvio.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
@@ -41,18 +42,22 @@ fun DetailAdditionalInfoSection(
     }
     val rows = buildList {
         meta.status?.let {
-            add(stringResource(Res.string.details_status) to localizedMediaStatusLabel(it, isSeriesLike))
+            add(DetailInfoItem.TextValue(stringResource(Res.string.details_status), localizedMediaStatusLabel(it, isSeriesLike)))
         }
         meta.releaseInfo?.let {
-            add(stringResource(Res.string.details_release_info) to formatReleaseDateForDisplay(it))
+            add(DetailInfoItem.TextValue(stringResource(Res.string.details_release_info), formatReleaseDateForDisplay(it)))
         }
         formatRuntimeForDisplay(meta.runtime)?.let {
-            add(stringResource(Res.string.details_runtime) to it)
+            add(DetailInfoItem.TextValue(stringResource(Res.string.details_runtime), it))
         }
-        meta.ageRating?.let { add(stringResource(Res.string.details_certification) to it) }
-        meta.country?.let { add(stringResource(Res.string.details_origin_country) to it) }
-        meta.language?.let {
-            add(stringResource(Res.string.details_original_language) to it.uppercase())
+        meta.ageRating?.let {
+            add(DetailInfoItem.TextValue(stringResource(Res.string.details_certification), it))
+        }
+        meta.country?.let {
+            add(DetailInfoItem.TextValue(stringResource(Res.string.details_origin_country), it))
+        }
+        meta.language?.takeIf { it.isNotBlank() }?.let {
+            add(DetailInfoItem.LanguageValue(stringResource(Res.string.details_original_language), it))
         }
     }
     if (rows.isEmpty()) return
@@ -65,10 +70,9 @@ fun DetailAdditionalInfoSection(
         Column(
             modifier = if (isDesktop) Modifier.widthIn(max = 720.dp) else Modifier,
         ) {
-            rows.forEachIndexed { index, (label, value) ->
+            rows.forEachIndexed { index, item ->
                 DetailInfoRow(
-                    label = label,
-                    value = value,
+                    item = item,
                     showDivider = index < rows.lastIndex,
                 )
             }
@@ -76,10 +80,16 @@ fun DetailAdditionalInfoSection(
     }
 }
 
+private sealed interface DetailInfoItem {
+    val label: String
+
+    data class TextValue(override val label: String, val value: String) : DetailInfoItem
+    data class LanguageValue(override val label: String, val rawLanguage: String) : DetailInfoItem
+}
+
 @Composable
 private fun DetailInfoRow(
-    label: String,
-    value: String,
+    item: DetailInfoItem,
     showDivider: Boolean,
 ) {
     Column(
@@ -98,24 +108,37 @@ private fun DetailInfoRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = label,
+                text = item.label,
                 modifier = if (isDesktop) Modifier.width(176.dp) else Modifier,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
                 fontWeight = FontWeight.SemiBold,
             )
-            Text(
-                text = value,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(start = 16.dp),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                fontWeight = FontWeight.Medium,
-                textAlign = if (isDesktop) TextAlign.Start else TextAlign.End,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            when (item) {
+                is DetailInfoItem.TextValue -> {
+                    Text(
+                        text = item.value,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = 16.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = if (isDesktop) TextAlign.Start else TextAlign.End,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                is DetailInfoItem.LanguageValue -> {
+                    MediaOriginalLanguageInlineValue(
+                        rawLanguage = item.rawLanguage,
+                        alignEnd = !isDesktop,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = 16.dp),
+                    )
+                }
+            }
         }
 
         if (showDivider) {

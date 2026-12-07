@@ -62,6 +62,7 @@ import com.nuvio.app.core.ui.NuvioTokens
 import com.nuvio.app.core.ui.featherArtwork
 import com.nuvio.app.features.details.MetaDetails
 import com.nuvio.app.features.details.formatRuntimeForDisplay
+import com.nuvio.app.features.streams.MediaOriginalLanguageChip
 import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.detail_logo_content_description
 import nuvio.composeapp.generated.resources.details_season_count
@@ -462,6 +463,12 @@ private fun TabletHeroMetaRow(meta: MetaDetails, showImdbRating: Boolean) {
         }
         meta.ageRating?.takeIf { it.isNotBlank() }?.let { rating ->
             DetailHeroMetaBadge(text = rating)
+        }
+        meta.language?.takeIf { it.isNotBlank() }?.let { language ->
+            MediaOriginalLanguageChip(
+                rawLanguage = language,
+                contentColor = colorScheme.onSurfaceVariant,
+            )
         }
         if (validImdbRating != null) {
             Row(verticalAlignment = Alignment.CenterVertically) {

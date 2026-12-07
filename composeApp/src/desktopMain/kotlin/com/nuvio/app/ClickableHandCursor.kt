@@ -8,6 +8,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
+import com.nuvio.app.core.nativeopt.WindowsRustCore
 import java.awt.AWTEvent
 import java.awt.Component
 import java.awt.Cursor
@@ -72,6 +73,13 @@ internal class HandCursorController(private val window: ComposeWindow) : AWTEven
 
     override fun eventDispatched(event: AWTEvent) {
         if (disposed) return
+        if (WindowsRustCore.isPlaybackActive) {
+            deferredUpdateTimer.stop()
+            scheduledFireNanos = 0L
+            pending = null
+            release()
+            return
+        }
         val mouseEvent = event as? MouseEvent ?: return
         val source = mouseEvent.component ?: return
         if (source !== window && !SwingUtilities.isDescendingFrom(source, window)) return
@@ -130,6 +138,11 @@ internal class HandCursorController(private val window: ComposeWindow) : AWTEven
         val effectiveForce = force || pendingForce
         pendingForce = false
         if (disposed) return
+        if (WindowsRustCore.isPlaybackActive) {
+            pending = null
+            release()
+            return
+        }
         val event = pending ?: return
         pending = null
         val source = event.component ?: return

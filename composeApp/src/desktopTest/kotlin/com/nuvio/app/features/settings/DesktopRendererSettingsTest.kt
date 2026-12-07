@@ -51,4 +51,17 @@ class DesktopRendererSettingsTest {
         assertFalse(supportsWindowsOpenGlRenderer("Mac OS X", "aarch64"))
         assertFalse(supportsWindowsOpenGlRenderer("Linux", "amd64"))
     }
+
+    @Test
+    fun `Windows x64 respects explicit false preference when OpenGL is disabled`() {
+        assertFalse(
+            shouldApplyStoredOpenGlRenderer(
+                osName = "Windows 11",
+                osArchitecture = "amd64",
+                environmentRenderer = null,
+                systemPropertyRenderer = null,
+                storedOpenGlEnabled = false,
+            ),
+        )
+    }
 }

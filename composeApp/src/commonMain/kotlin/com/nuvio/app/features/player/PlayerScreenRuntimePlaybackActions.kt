@@ -42,6 +42,9 @@ internal fun PlayerScreenRuntime.updatePlaybackSnapshot(
     } else {
         reported
     }
+    if (!reported.isEnded && !reported.isSeeking && reported.positionMs > 0L) {
+        lastNonEndedPositionMs = reported.positionMs
+    }
     playbackSnapshotKey = playbackKey
     playbackSnapshotMark = TimeSource.Monotonic.markNow()
     val targetPositionMs = scrubbingPositionMs ?: return true

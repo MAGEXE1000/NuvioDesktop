@@ -8,7 +8,12 @@ internal object AutoSyncPreferencesDesktop {
     private const val aggressiveModeKey = "auto_sync_aggressive_mode"
     private const val syncToleranceMsKey = "auto_sync_tolerance_ms"
 
+    @Volatile
+    private var initialized = false
+
+    @Synchronized
     fun initialize() {
+        if (initialized) return
         val store = DesktopStorage.store("nuvio_autosync_settings")
         AutoSyncPreferencesRepository.installPersistence(
             load = { store.getBoolean(ProfileScopedKey.of(preferredSubtitleAutoSyncOnStartKey)) },
@@ -18,5 +23,6 @@ internal object AutoSyncPreferencesDesktop {
             loadSyncToleranceMs = { store.getInt(ProfileScopedKey.of(syncToleranceMsKey)) },
             saveSyncToleranceMs = { store.putInt(ProfileScopedKey.of(syncToleranceMsKey), it) },
         )
+        initialized = true
     }
 }

@@ -16,6 +16,7 @@ import com.nuvio.app.features.collection.CollectionSource
 import com.nuvio.app.features.collection.TmdbCollectionSourceResolver
 import com.nuvio.app.features.collection.catalogRouteKey
 import com.nuvio.app.features.collection.findCollectionCatalog
+import com.nuvio.app.features.profiles.ProfileRepository
 import com.nuvio.app.features.servers.ServerCatalog
 import com.nuvio.app.features.trakt.TraktPublicListSourceResolver
 import com.nuvio.app.features.watchprogress.CurrentDateProvider
@@ -35,6 +36,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlin.math.absoluteValue
 import kotlin.random.Random
 
@@ -101,7 +103,23 @@ object HomeRepository {
 
         activeJob?.cancel()
         _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+        val activeProfileId = ProfileRepository.activeProfileId
         activeJob = scope.launch {
+            if (cachedSections.isEmpty()) {
+                val diskCached = withContext(Dispatchers.IO) {
+                    HomeCatalogDiskCache.load(activeProfileId)
+                        .filterKeys(requestCacheKeys::contains)
+                }
+                if (activeRequestKey != requestKey) return@launch
+                if (diskCached.isNotEmpty()) {
+                    cachedSections = diskCached
+                    publishCurrentState(
+                        isLoading = true,
+                        requestKey = requestKey,
+                        heroSourcesResolved = true,
+                    )
+                }
+            }
             val settingsSnapshot = HomeCatalogSettingsRepository.snapshot()
             val prioritizedRequests = prioritizeDefinitions(
                 definitions = requests,
@@ -110,12 +128,14 @@ object HomeRepository {
             val loadedSections = linkedMapOf<String, HomeCatalogSection>().apply {
                 putAll(cachedSections)
             }
-            val heroSourceKeys = prioritizedRequests
-                .filter { definition ->
-                    settingsSnapshot.heroEnabled &&
-                        settingsSnapshot.preferences[definition.key]?.heroSourceEnabled != false
-                }
-                .mapTo(mutableSetOf(), HomeCatalogDefinition::cacheKey)
+            val heroSourceKeys = if (settingsSnapshot.heroEnabled) {
+                resolveEffectiveHeroDefinitions(
+                    definitions = prioritizedRequests,
+                    preferences = settingsSnapshot.preferences,
+                ).mapTo(mutableSetOf(), HomeCatalogDefinition::cacheKey)
+            } else {
+                emptySet()
+            }
             val attemptedKeys = mutableSetOf<String>()
             val desktopContinuations = mutableMapOf<String, DesktopRowContinuation>()
             var heroSourcesPublished = false
@@ -197,6 +217,7 @@ object HomeRepository {
             lastErrorMessage = firstErrorMessage
             activeRequestKey = null
             loadedRequestKey = requestKey
+            HomeCatalogDiskCache.saveAsync(activeProfileId, cachedSections)
             publishCurrentState(
                 isLoading = false,
                 requestKey = requestKey,
@@ -296,8 +317,14 @@ object HomeRepository {
 
         val catalogHeroItems = if (snapshot.heroEnabled) {
             val heroRandom = Random((requestKey?.hashCode() ?: 0).absoluteValue + 1)
-            currentDefinitions
-                .filter { definition -> preferences[definition.key]?.heroSourceEnabled != false }
+            val heroDefinitions = resolveEffectiveHeroDefinitions(
+                definitions = currentDefinitions,
+                preferences = preferences,
+                hasLoadedItems = { definition ->
+                    cachedSections[definition.cacheKey]?.items?.isNotEmpty() == true
+                },
+            )
+            heroDefinitions
                 .mapNotNull { definition -> cachedSections[definition.cacheKey] }
                 .map { section -> section.withPosterOverlay().withReleaseFilter() }
                 .flatMap { section -> section.items }
@@ -456,6 +483,7 @@ object HomeRepository {
             }
             if (changed) {
                 cachedSections = updated
+                HomeCatalogDiskCache.saveAsync(ProfileRepository.activeProfileId, cachedSections)
                 // The hero was picked when the home appeared; growing rows must not reshuffle it.
                 publishCurrentState(isLoading = false, requestKey = requestKey, keepHeroItems = true)
             }
@@ -647,9 +675,40 @@ object HomeRepository {
 private const val HOME_HERO_ITEM_LIMIT = 8
 private const val HOME_COLLECTION_HERO_SOURCE_LIMIT = 6
 private const val HOME_COLLECTION_HERO_SOURCE_ITEM_LIMIT = 8
-private const val HOME_CATALOG_FETCH_BATCH_SIZE = 4
+private const val HOME_CATALOG_FETCH_BATCH_SIZE = 10
 private const val HOME_CATALOG_PREVIEW_FETCH_LIMIT = 18
-private const val HOME_CATALOG_PUBLISH_INTERVAL = 2
+private const val HOME_CATALOG_PUBLISH_INTERVAL = 1
+
+internal fun resolveEffectiveHeroDefinitions(
+    definitions: List<HomeCatalogDefinition>,
+    preferences: Map<String, HomeCatalogPreference>,
+    limit: Int = HomeCatalogSettingsRepository.HERO_SOURCE_SELECTION_LIMIT,
+    hasLoadedItems: (HomeCatalogDefinition) -> Boolean = { true },
+): List<HomeCatalogDefinition> {
+    if (definitions.isEmpty()) return emptyList()
+    val explicit = definitions.filter { definition ->
+        preferences[definition.key]?.heroSourceEnabled != false && hasLoadedItems(definition)
+    }
+    if (explicit.isNotEmpty()) return explicit
+
+    val fallbackCandidates = definitions.filter { definition ->
+        preferences[definition.key]?.enabled != false && hasLoadedItems(definition)
+    }
+    if (fallbackCandidates.isEmpty()) return emptyList()
+
+    val selectedKeys = autoSelectReplacementHeroSourceKeys(
+        candidates = fallbackCandidates.map { definition ->
+            HeroCandidateCatalog(
+                key = definition.key,
+                type = definition.type,
+                isCollection = false,
+                enabled = true,
+            )
+        },
+        limit = limit,
+    )
+    return fallbackCandidates.filter { it.key in selectedKeys }
+}
 
 private fun prioritizeDefinitions(
     definitions: List<HomeCatalogDefinition>,

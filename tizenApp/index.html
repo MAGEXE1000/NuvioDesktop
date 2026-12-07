@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1920, height=1080, initial-scale=1.0, user-scalable=no" />
+  <title>Nuvio</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="nuvio-body">
+  <div id="video-layer" class="video-layer" aria-hidden="true">
+    <object id="av-player" type="application/avplayer" class="av-player"></object>
+    <video id="html-player" class="html-player" playsinline></video>
+  </div>
+  <div id="app" class="app-stage">
+    <div id="boot-splash" class="boot-splash">
+      <img src="assets/nuvio-wordmark.png" alt="Nuvio" class="boot-wordmark" />
+      <div class="boot-spinner-bar"></div>
+    </div>
+  </div>
+  <script type="text/javascript" src="$WEBAPIS/webapis/webapis.js" onerror="window.__nuvioNoWebapis=true"></script>
+  <script type="text/javascript" src="app.js"></script>
+</body>
+</html>

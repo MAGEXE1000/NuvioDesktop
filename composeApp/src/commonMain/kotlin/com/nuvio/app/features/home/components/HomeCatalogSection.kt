@@ -140,8 +140,8 @@ private fun HomeCatalogRowSectionContent(
     }
 }
 
-private const val DesktopRowPrefetchAheadCount = 6
-private const val DesktopRowPrefetchSettleDelayMs = 60L
+private const val DesktopRowPrefetchAheadCount = 4
+private const val DesktopRowPrefetchSettleDelayMs = 120L
 private const val DesktopPrefetchedKeyCapacity = 200
 
 // Bounded LRU smaller than the ~370-poster memory cache so evicted posters can be re-prefetched

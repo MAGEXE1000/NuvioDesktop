@@ -117,7 +117,10 @@ internal fun List<ManagedAddon>.firstEnabledManifestError(): String? =
         .firstOrNull()
 
 sealed interface AddAddonResult {
-    data class Success(val manifest: AddonManifest) : AddAddonResult
+    data class Success(
+        val manifest: AddonManifest,
+        val updated: Boolean = false,
+    ) : AddAddonResult
     data class TrackingConsentRequired(val manifest: AddonManifest) : AddAddonResult
     data class Error(val message: String) : AddAddonResult
 }

@@ -1,0 +1,7 @@
+{
+  "name": "nuvio-tizen-tv",
+  "appName": "Nuvio",
+  "appType": "app",
+  "packageType": "npm",
+  "mainFile": "dist/index.html"
+}

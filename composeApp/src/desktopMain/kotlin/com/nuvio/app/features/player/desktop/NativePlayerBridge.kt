@@ -20,7 +20,6 @@ internal object NativePlayerBridge {
         "msvcp140_atomic_wait.dll",
         "msvcp140_codecvt_ids.dll",
         "concrt140.dll",
-        "WebView2Loader.dll",
     )
     // Declared before loadFailure so the value recorded while loading is not reset by a later initializer.
     @Volatile
@@ -100,6 +99,23 @@ internal object NativePlayerBridge {
     external fun audioTracksJson(handle: Long): String
     external fun subtitleTracksJson(handle: Long): String
     external fun stringProperty(handle: Long, name: String): String
+    external fun setStringProperty(handle: Long, name: String, value: String)
+    external fun setDemuxerMaxMib(mib: Int)
+    external fun setStreamingFriendlyMode(enabled: Boolean)
+    external fun setComposeVideoMode(handle: Long, enabled: Boolean)
+    external fun setCaptureTargetSize(handle: Long, width: Int, height: Int)
+    external fun copyCaptureFrame(
+        handle: Long,
+        lastSeq: Long,
+        dstAddress: Long,
+        dstWidth: Int,
+        dstHeight: Int,
+        outMeta: LongArray,
+    ): Long
+    external fun nativeWaitForCaptureFrame(handle: Long, lastSeq: Long, timeoutMs: Int): Long
+
+    fun waitForCaptureFrame(handle: Long, lastSeq: Long, timeoutMs: Int): Long =
+        nativeWaitForCaptureFrame(handle, lastSeq, timeoutMs)
     external fun selectAudioTrack(handle: Long, trackId: Int)
     external fun setAudioLanguages(handle: Long, languages: String)
     external fun selectSubtitleTrack(handle: Long, trackId: Int)
@@ -151,11 +167,18 @@ internal object NativePlayerBridge {
 
     val controlsPageUrl: String by lazy {
         ensureLoaded()
-        controlsPageAssets.url
+        if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+            ""
+        } else {
+            controlsPageAssets.url
+        }
     }
     private val controlsPageAssets: ControlsPageAssets by lazy { exportControlsPageAssets() }
 
     fun preloadAsync() {
+        // On Windows, defer WebView2/player-ui extraction until playback actually starts so
+        // standby memory and launch latency avoid spawning an idle Edge WebView2 Chromium process.
+        if (DesktopHostOs.current != DesktopHostOs.LINUX) return
         if (!preloadStarted.compareAndSet(false, true)) return
         Thread {
             val controlsPage = runCatching { controlsPageAssets }
@@ -163,28 +186,19 @@ internal object NativePlayerBridge {
                 ?: return@Thread
             // Linux warms the WebKitGTK engine through the same entry point
             // (the bridge maps warmupWebView2 to a hidden WebKitGTK view).
-            if (DesktopHostOs.current == DesktopHostOs.WINDOWS ||
-                DesktopHostOs.current == DesktopHostOs.LINUX
-            ) {
-                runCatching { warmupWebView2(controlsPage.url) }
-            }
-            if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
-                runCatching { shutdownWebView2Warmup() }
-            }
+            runCatching { warmupWebView2(controlsPage.url) }
         }.apply {
             name = "nuvio-native-player-preload"
             isDaemon = true
             start()
         }
-        if (DesktopHostOs.current == DesktopHostOs.LINUX) {
-            Runtime.getRuntime().addShutdownHook(
-                Thread {
-                    runCatching { shutdownWebView2Warmup() }
-                }.apply {
-                    name = "nuvio-webview2-warmup-shutdown"
-                }
-            )
-        }
+        Runtime.getRuntime().addShutdownHook(
+            Thread {
+                runCatching { shutdownWebView2Warmup() }
+            }.apply {
+                name = "nuvio-webview2-warmup-shutdown"
+            }
+        )
     }
 
     private fun loadNativeLibrary() {

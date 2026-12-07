@@ -307,7 +307,64 @@ data class PlayerPlaybackSnapshot(
     val playbackSpeed: Float = 1f,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
+    val ramBufferedPositionMs: Long = bufferedPositionMs,
+    val isSeeking: Boolean = false,
 )
+
+internal const val EndOfPlaybackRestartMarginMs = 15_000L
+
+internal fun shouldRestartFromBeginningOnEnded(
+    isEnded: Boolean,
+    positionMs: Long,
+    durationMs: Long,
+    endMarginMs: Long = EndOfPlaybackRestartMarginMs,
+): Boolean {
+    if (!isEnded) return false
+    if (durationMs <= 0L) return true
+    return positionMs >= (durationMs - endMarginMs).coerceAtLeast(0L)
+}
+
+internal fun resolveEndedResumeSeekTargetMs(
+    positionMs: Long,
+    durationMs: Long,
+    lastKnownPositionMs: Long,
+    endMarginMs: Long = EndOfPlaybackRestartMarginMs,
+): Long {
+    if (shouldRestartFromBeginningOnEnded(
+            isEnded = true,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            endMarginMs = endMarginMs,
+        )
+    ) {
+        return 0L
+    }
+    val candidate = lastKnownPositionMs.takeIf { it > 0L } ?: positionMs.coerceAtLeast(0L)
+    return if (durationMs > 0L) candidate.coerceIn(0L, durationMs) else candidate.coerceAtLeast(0L)
+}
+
+internal fun computeP2pRebufferIndicator(
+    positionMs: Long,
+    ramBufferedPositionMs: Long,
+    isSeeking: Boolean,
+    peerInfo: String?,
+    downloadSpeed: String?,
+): Pair<String, Float> {
+    val ramBufferedMs = (ramBufferedPositionMs - positionMs).coerceAtLeast(0L)
+    val ramBufferedSeconds = ramBufferedMs / 1000L
+    val statsSuffix = listOfNotNull(
+        peerInfo?.takeIf { it.isNotBlank() },
+        downloadSpeed?.takeIf { it.isNotBlank() },
+    ).joinToString(" · ")
+    val prefix = if (isSeeking && ramBufferedSeconds == 0L) {
+        "Seeking..."
+    } else {
+        "${ramBufferedSeconds}s buffered"
+    }
+    val message = if (statsSuffix.isNotEmpty()) "$prefix · $statsSuffix" else prefix
+    val progress = ((ramBufferedMs / 1000f) / 2f).coerceIn(0f, 1f)
+    return message to progress
+}
 
 data class PlayerNowPlayingInfo(
     val title: String,

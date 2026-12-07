@@ -6,6 +6,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import com.nuvio.app.core.build.AppFeaturePolicy
 import com.nuvio.app.core.i18n.localizedByteUnit
 import com.nuvio.app.core.ui.NuvioToastController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -15,6 +16,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import nuvio.composeapp.generated.resources.*
@@ -28,7 +30,12 @@ data class AppUpdate(
     val assetName: String,
     val assetUrl: String,
     val assetSizeBytes: Long?,
-)
+    val checksumUrl: String? = null,
+    val checksumAssetName: String? = null,
+) {
+    val hasDirectAsset: Boolean
+        get() = assetName.isNotBlank() && assetUrl.isNotBlank()
+}
 
 data class AppUpdaterUiState(
     val updateChannel: UpdateChannel = UpdateChannel.STABLE,
@@ -36,7 +43,10 @@ data class AppUpdaterUiState(
     val update: AppUpdate? = null,
     val isUpdateAvailable: Boolean = false,
     val isDownloading: Boolean = false,
+    val isVerifying: Boolean = false,
     val downloadProgress: Float? = null,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long? = null,
     val downloadedUpdatePath: String? = null,
     val showDialog: Boolean = false,
     val showInstallPermissionDialog: Boolean = false,
@@ -70,11 +80,23 @@ class AppUpdaterController internal constructor(
                 }
             }
         }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            preferences.customReleaseRepo.drop(1).collect {
+                updateCheckJob?.cancel()
+                downloadJob?.cancel()
+                _uiState.value.downloadedUpdatePath?.let(AppUpdaterPlatform::deleteDownloadedUpdate)
+                _uiState.value = AppUpdaterUiState(updateChannel = preferences.channel.value)
+                if (!AppUpdaterPlatform.isDebugBuild) {
+                    checkForUpdates(force = true, showNoUpdateFeedback = false)
+                }
+            }
+        }
     }
 
     fun ensureAutoCheckStarted() {
         if (autoCheckStarted || !AppFeaturePolicy.inAppUpdaterEnabled ||
-            !AppUpdaterPlatform.isSupported || AppUpdaterPlatform.isDebugBuild
+            !AppUpdaterPlatform.isSupported || AppUpdaterPlatform.isDebugBuild ||
+            !preferences.autoCheckEnabled.value
         ) {
             return
         }
@@ -95,6 +117,7 @@ class AppUpdaterController internal constructor(
         if (_uiState.value.isDownloading) return
         updateCheckJob?.cancel()
         val channel = preferences.channel.value
+        val expectedRepo = preferences.customReleaseRepo.value
         updateCheckJob = scope.launch {
             _uiState.update { state ->
                 state.copy(
@@ -108,7 +131,9 @@ class AppUpdaterController internal constructor(
             val ignoredTag = AppUpdaterPlatform.getIgnoredTag()
             val result = fetchUpdate(channel)
             currentCoroutineContext().ensureActive()
-            if (channel != preferences.channel.value) return@launch
+            if (channel != preferences.channel.value || expectedRepo != preferences.customReleaseRepo.value) {
+                return@launch
+            }
 
             result.onSuccess { update ->
                 val remoteNewer = if (channel == UpdateChannel.ALL_RELEASES) {
@@ -125,7 +150,10 @@ class AppUpdaterController internal constructor(
                         update = update.takeIf { remoteNewer },
                         isUpdateAvailable = remoteNewer,
                         isDownloading = false,
+                        isVerifying = false,
                         downloadProgress = null,
+                        downloadedBytes = 0L,
+                        totalBytes = null,
                         downloadedUpdatePath = state.downloadedUpdatePath.takeIf {
                             remoteNewer && state.update?.tag == update.tag
                         },
@@ -143,7 +171,10 @@ class AppUpdaterController internal constructor(
                     state.copy(
                         isChecking = false,
                         isDownloading = false,
+                        isVerifying = false,
                         downloadProgress = null,
+                        downloadedBytes = 0L,
+                        totalBytes = null,
                         downloadedUpdatePath = null,
                         update = null,
                         isUpdateAvailable = false,
@@ -191,9 +222,34 @@ class AppUpdaterController internal constructor(
         dismissDialog()
     }
 
+    fun cancelDownload() {
+        val activeJob = downloadJob ?: return
+        downloadJob = null
+        activeJob.cancel()
+        _uiState.update { state ->
+            state.copy(
+                isDownloading = false,
+                isVerifying = false,
+                downloadProgress = null,
+                downloadedBytes = 0L,
+                totalBytes = null,
+                errorMessage = null,
+            )
+        }
+    }
+
+    fun openReleasePage(): Boolean {
+        val url = _uiState.value.update?.releaseUrl?.takeIf { it.isNotBlank() } ?: return false
+        return DesktopUpdaterExtrasRegistry.current?.openExternalUrl(url) ?: false
+    }
+
     fun downloadUpdate() {
         if (_uiState.value.isDownloading) return
         val update = _uiState.value.update ?: return
+        if (!update.hasDirectAsset) {
+            openReleasePage()
+            return
+        }
         if (_uiState.value.isDebugTest) {
             runDebugDownloadTest()
             return
@@ -202,37 +258,98 @@ class AppUpdaterController internal constructor(
         val previousDownload = downloadJob
         previousDownload?.cancel()
         val channel = preferences.channel.value
+        val expectedRepo = preferences.customReleaseRepo.value
         downloadJob = scope.launch {
             previousDownload?.join()
             val downloadContext = currentCoroutineContext()
             _uiState.update { state ->
                 state.copy(
                     isDownloading = true,
+                    isVerifying = false,
                     downloadProgress = 0f,
+                    downloadedBytes = 0L,
+                    totalBytes = update.assetSizeBytes,
                     errorMessage = null,
                 )
             }
 
-            val result = AppUpdaterPlatform.downloadUpdateAsset(
-                assetUrl = update.assetUrl,
-                assetName = update.assetName,
-            ) { downloadedBytes, totalBytes ->
-                downloadContext.ensureActive()
-                val progress = if (totalBytes != null && totalBytes > 0L) {
-                    (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+            val extras = DesktopUpdaterExtrasRegistry.current
+            val result = try {
+                if (extras != null) {
+                    extras.downloadAndVerifyUpdateAsset(
+                        assetUrl = update.assetUrl,
+                        assetName = update.assetName,
+                        checksumUrl = update.checksumUrl,
+                        checksumAssetName = update.checksumAssetName,
+                        onProgress = { downloadedBytes, totalBytes ->
+                            downloadContext.ensureActive()
+                            val effectiveTotal = totalBytes ?: update.assetSizeBytes
+                            val progress = if (effectiveTotal != null && effectiveTotal > 0L) {
+                                (downloadedBytes.toFloat() / effectiveTotal.toFloat()).coerceIn(0f, 1f)
+                            } else {
+                                null
+                            }
+                            _uiState.update { state ->
+                                if (state.updateChannel == channel) {
+                                    state.copy(
+                                        downloadProgress = progress,
+                                        downloadedBytes = downloadedBytes,
+                                        totalBytes = effectiveTotal,
+                                    )
+                                } else {
+                                    state
+                                }
+                            }
+                        },
+                        onVerifying = {
+                            downloadContext.ensureActive()
+                            _uiState.update { state ->
+                                if (state.updateChannel == channel) {
+                                    state.copy(isVerifying = true, downloadProgress = 1f)
+                                } else {
+                                    state
+                                }
+                            }
+                        },
+                    )
                 } else {
-                    null
+                    AppUpdaterPlatform.downloadUpdateAsset(
+                        assetUrl = update.assetUrl,
+                        assetName = update.assetName,
+                    ) { downloadedBytes, totalBytes ->
+                        downloadContext.ensureActive()
+                        val effectiveTotal = totalBytes ?: update.assetSizeBytes
+                        val progress = if (effectiveTotal != null && effectiveTotal > 0L) {
+                            (downloadedBytes.toFloat() / effectiveTotal.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            null
+                        }
+                        _uiState.update { state ->
+                            if (state.updateChannel == channel) {
+                                state.copy(
+                                    downloadProgress = progress,
+                                    downloadedBytes = downloadedBytes,
+                                    totalBytes = effectiveTotal,
+                                )
+                            } else {
+                                state
+                            }
+                        }
+                    }
                 }
-                _uiState.update { state ->
-                    if (state.updateChannel == channel) state.copy(downloadProgress = progress) else state
-                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             }
+
             currentCoroutineContext().ensureActive()
-            if (channel != preferences.channel.value) return@launch
+            if (channel != preferences.channel.value || expectedRepo != preferences.customReleaseRepo.value) {
+                return@launch
+            }
             result.onSuccess { path ->
                 _uiState.update { state ->
                     state.copy(
                         isDownloading = false,
+                        isVerifying = false,
                         downloadProgress = 1f,
                         downloadedUpdatePath = path,
                         errorMessage = null,
@@ -240,10 +357,14 @@ class AppUpdaterController internal constructor(
                 }
                 installDownloadedUpdate()
             }.onFailure { error ->
+                if (error is CancellationException) throw error
                 _uiState.update { state ->
                     state.copy(
                         isDownloading = false,
+                        isVerifying = false,
                         downloadProgress = null,
+                        downloadedBytes = 0L,
+                        totalBytes = null,
                         downloadedUpdatePath = null,
                         errorMessage = error.message ?: getString(Res.string.updates_download_failed),
                         showDialog = true,

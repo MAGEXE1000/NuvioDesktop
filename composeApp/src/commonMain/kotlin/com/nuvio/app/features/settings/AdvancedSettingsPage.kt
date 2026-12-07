@@ -7,6 +7,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -21,6 +22,7 @@ import com.nuvio.app.core.ui.DialogButtons
 import com.nuvio.app.core.ui.DialogButtonStyle
 import com.nuvio.app.core.ui.DialogSurface
 import com.nuvio.app.core.ui.NuvioTokens
+import com.nuvio.app.core.ui.NuvioToastController
 import com.nuvio.app.core.ui.nuvio
 import com.nuvio.app.features.profiles.ProfileRepository
 import com.nuvio.app.features.watchprogress.ContinueWatchingEnrichmentCache
@@ -240,6 +242,127 @@ internal fun LazyListScope.advancedSettingsContent(
                 )
             }
         }
+    }
+    DesktopPerformanceControlRegistry.current?.let { perfController ->
+        item {
+            DesktopPerformanceSettingsSection(
+                controller = perfController,
+                isTablet = isTablet,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DesktopPerformanceSettingsSection(
+    controller: DesktopPerformanceController,
+    isTablet: Boolean,
+) {
+    val perfState by controller.uiState.collectAsStateWithLifecycle()
+    val breakdown = perfState.diskBreakdown
+    val coroutineScope = rememberCoroutineScope()
+    var showBufferDialog by rememberSaveable { mutableStateOf(false) }
+    var showMaxAgeDialog by rememberSaveable { mutableStateOf(false) }
+    var lastClearedText by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(controller) {
+        controller.refreshDiskBreakdown()
+    }
+
+    SettingsSection(
+        title = "Desktop Performance & Cache",
+        isTablet = isTablet,
+    ) {
+        SettingsGroup(isTablet = isTablet) {
+            SettingsNavigationRow(
+                title = "Player Preload Buffer Target",
+                description = "${perfState.preloadBufferTarget.label} (disk-backed demuxer cache)",
+                isTablet = isTablet,
+                onClick = { showBufferDialog = true },
+            )
+            SettingsGroupDivider(isTablet = isTablet)
+            SettingsNavigationRow(
+                title = "Auto-Prune Cache Max Age",
+                description = "Remove inactive P2P caches older than ${perfState.cacheMaxAge.label}",
+                isTablet = isTablet,
+                onClick = { showMaxAgeDialog = true },
+            )
+            SettingsGroupDivider(isTablet = isTablet)
+            SettingsNavigationRow(
+                title = "Disk Cache Usage Breakdown",
+                description = when {
+                    breakdown.isMeasuring && !breakdown.hasMeasurement -> "Measuring desktop caches…"
+                    breakdown.isMeasuring -> "Refreshing… (${formatDesktopCacheSize(breakdown.totalBytes)})"
+                    else -> "Total: ${formatDesktopCacheSize(breakdown.totalBytes)} • " +
+                        "P2P: ${formatDesktopCacheSize(breakdown.p2pPayloadBytes)} • " +
+                        "Player: ${formatDesktopCacheSize(breakdown.mpvDemuxerBytes)} • " +
+                        "HTTP/Images: ${formatDesktopCacheSize(breakdown.httpAndImageBytes)}"
+                },
+                isTablet = isTablet,
+                onClick = { controller.refreshDiskBreakdown() },
+            )
+            SettingsGroupDivider(isTablet = isTablet)
+            SettingsNavigationRow(
+                title = "Clear All Desktop Caches",
+                description = when {
+                    breakdown.isClearing -> "Clearing desktop caches…"
+                    lastClearedText != null -> lastClearedText
+                    else -> "Clear P2P payloads, player demuxer buffer, HTTP & image caches"
+                },
+                enabled = !breakdown.isClearing,
+                isTablet = isTablet,
+                onClick = {
+                    lastClearedText = null
+                    coroutineScope.launch {
+                        controller.clearAllDesktopCaches()
+                            .onSuccess { freedBytes ->
+                                val msg = "Freed ${formatDesktopCacheSize(freedBytes)}"
+                                lastClearedText = msg
+                                NuvioToastController.show(msg)
+                            }
+                            .onFailure { err ->
+                                NuvioToastController.show(err.message ?: "Failed to clear caches")
+                            }
+                    }
+                },
+            )
+        }
+    }
+
+    if (showBufferDialog) {
+        SettingsChoiceDialog(
+            title = "Player Preload Buffer Target",
+            options = DesktopPreloadBufferTarget.entries,
+            selected = perfState.preloadBufferTarget,
+            label = { it.label },
+            description = { target ->
+                when (target) {
+                    DesktopPreloadBufferTarget.Mib512 -> "Best for smaller SSDs or quick seeks."
+                    DesktopPreloadBufferTarget.Mib1536 -> "Balanced 1.5 GiB disk-backed preload for smooth 4K playback."
+                    DesktopPreloadBufferTarget.Mib3072 -> "Up to 3 GiB disk-backed readahead for large 4K remuxes."
+                }
+            },
+            onSelect = { target ->
+                controller.setPreloadBufferTarget(target)
+                showBufferDialog = false
+            },
+            onDismiss = { showBufferDialog = false },
+        )
+    }
+
+    if (showMaxAgeDialog) {
+        SettingsChoiceDialog(
+            title = "Auto-Prune Cache Max Age",
+            options = DesktopCacheMaxAge.entries,
+            selected = perfState.cacheMaxAge,
+            label = { it.label },
+            description = { null },
+            onSelect = { age ->
+                controller.setCacheMaxAge(age)
+                showMaxAgeDialog = false
+            },
+            onDismiss = { showMaxAgeDialog = false },
+        )
     }
 }
 

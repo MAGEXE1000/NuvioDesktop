@@ -791,9 +791,12 @@ internal fun MainAppContent(
                         AddonRepository.initialize()
                         when (val result = AddonRepository.addAddon(deepLink.manifestUrl)) {
                             is AddAddonResult.Success -> {
-                                NuvioToastController.show(
-                                    getString(Res.string.addons_modal_success_message, result.manifest.name),
-                                )
+                                val msg = if (result.updated) {
+                                    "Updated ${result.manifest.name} configuration"
+                                } else {
+                                    getString(Res.string.addons_modal_success_message, result.manifest.name)
+                                }
+                                NuvioToastController.show(msg)
                             }
 
                             is AddAddonResult.TrackingConsentRequired -> {

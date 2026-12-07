@@ -1,5 +1,6 @@
 package com.nuvio.app
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -31,6 +32,7 @@ import com.nuvio.app.core.ui.addPlatformDecoders
 import com.nuvio.app.core.ui.configurePlatformImageLoader
 import com.nuvio.app.core.ui.desktopUiScaleForWindow
 import com.nuvio.app.core.ui.platformProvidesImageLoader
+import com.nuvio.app.features.addons.AddonConfiguratorOverlayHost
 import com.nuvio.app.features.servers.plex.PlexArtworkInterceptor
 import com.nuvio.app.features.servers.silo.SiloArtworkInterceptor
 import com.nuvio.app.features.settings.ThemeSettingsRepository
@@ -99,11 +101,13 @@ internal fun AppEnvironment(content: @Composable () -> Unit) {
                     add(SiloArtworkInterceptor())
                     addPlatformDecoders()
                     add(SvgDecoder.Factory())
-                    add(
-                        coil3.network.ktor3.KtorNetworkFetcherFactory(
-                            cacheStrategy = { coil3.network.cachecontrol.CacheControlCacheStrategy() },
-                        ),
-                    )
+                    if (!isDesktop) {
+                        add(
+                            coil3.network.ktor3.KtorNetworkFetcherFactory(
+                                cacheStrategy = { coil3.network.cachecontrol.CacheControlCacheStrategy() },
+                            ),
+                        )
+                    }
                 }
                 .configurePlatformImageLoader()
                 .build()
@@ -141,7 +145,10 @@ internal fun AppEnvironment(content: @Composable () -> Unit) {
                 LocalIsControllerNavigationActive provides isControllerNavigationActive,
             ) {
                 PlatformKeyboardNavigationHost()
-                content()
+                Box(modifier = Modifier.fillMaxSize()) {
+                    content()
+                    AddonConfiguratorOverlayHost()
+                }
             }
         }
     }

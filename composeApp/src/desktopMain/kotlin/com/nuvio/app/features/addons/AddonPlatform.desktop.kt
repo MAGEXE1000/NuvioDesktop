@@ -1,8 +1,28 @@
 package com.nuvio.app.features.addons
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.awt.SwingPanel
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import com.nuvio.app.core.build.AppVersionConfig
+import com.nuvio.app.core.ui.LocalNuvioPlatformDensity
+import com.nuvio.app.features.player.desktop.AwtNativeViewResolver
+import java.awt.Canvas
+import java.awt.Graphics
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
+import java.util.concurrent.atomic.AtomicLong
+import javax.swing.SwingUtilities
 import com.nuvio.app.core.storage.DesktopStorage
 import com.nuvio.app.core.network.DesktopIPv4FirstDns
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -10,6 +30,9 @@ import kotlinx.serialization.json.Json
 import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.network_empty_response_body
 import nuvio.composeapp.generated.resources.network_request_failed_http
+import okhttp3.Cache
+import okhttp3.CacheControl
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -17,7 +40,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.ResponseBody
 import org.jetbrains.compose.resources.getString
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 internal actual object AddonStorage {
@@ -43,14 +68,46 @@ internal actual object AddonStorage {
     }
 }
 
-internal val desktopHttpClient = OkHttpClient.Builder()
-    .dns(DesktopIPv4FirstDns())
-    .connectTimeout(60, TimeUnit.SECONDS)
-    .readTimeout(60, TimeUnit.SECONDS)
-    .writeTimeout(60, TimeUnit.SECONDS)
-    .followRedirects(true)
-    .followSslRedirects(true)
-    .build()
+private const val ADDON_HTTP_CACHE_BYTES = 50L * 1024L * 1024L
+
+internal val desktopHttpClient: OkHttpClient by lazy {
+    val httpCache = runCatching {
+        Cache(
+            directory = DesktopStorage.cacheDir.resolve("addon_http").toFile(),
+            maxSize = ADDON_HTTP_CACHE_BYTES,
+        )
+    }.getOrNull()
+
+    OkHttpClient.Builder()
+        .dns(DesktopIPv4FirstDns())
+        .connectionPool(ConnectionPool(16, 3, TimeUnit.MINUTES))
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .addInterceptor { chain ->
+            val request = chain.request()
+            if (request.header("User-Agent") == null) {
+                chain.proceed(
+                    request.newBuilder()
+                        .header(
+                            "User-Agent",
+                            "Nuvio/${AppVersionConfig.VERSION_NAME.ifBlank { "dev" }}",
+                        )
+                        .build(),
+                )
+            } else {
+                chain.proceed(request)
+            }
+        }
+        .apply {
+            if (httpCache != null) {
+                cache(httpCache)
+            }
+        }
+        .build()
+}
 
 private const val truncationSuffix = "\n...[truncated]"
 
@@ -131,23 +188,95 @@ actual suspend fun httpRequestRaw(
     }
 }
 
+private const val MAX_GET_RETRIES = 2
+private const val BROWSER_FALLBACK_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+
+internal fun isRetryableAddonHttpStatus(code: Int): Boolean =
+    code == 408 || code == 429 || code == 502 || code == 503 || code == 504
+
+internal fun shouldUseBrowserFallbackOnRetry(code: Int): Boolean =
+    code == 403 || code == 502 || code == 503 || code == 504
+
+internal fun addonHttpRetryDelayMs(retryIndex: Int): Long =
+    if (retryIndex <= 0) 750L else 1_500L
+
+private fun formatAddonHttpFailureMessage(code: Int): String = when (code) {
+    502, 503, 504 ->
+        "HTTP $code: Addon server timed out or is temporarily busy. Please try again in a moment."
+    else -> runBlocking { getString(Res.string.network_request_failed_http, code) }
+}
+
 private suspend fun executeTextRequest(
     method: String,
     url: String,
     headers: Map<String, String> = emptyMap(),
     body: String = "",
 ): String = withContext(Dispatchers.IO) {
-    val request = buildDesktopRequest(method, url, headers, body)
-    desktopHttpClient.newCall(request).execute().use { response ->
-        val payload = readResponseBody(response.body)
-        if (!response.isSuccessful) {
-            error(runBlocking { getString(Res.string.network_request_failed_http, response.code) })
-        }
-        if (payload.isBlank()) {
-            throw IllegalStateException(runBlocking { getString(Res.string.network_empty_response_body) })
-        }
-        payload
+    val normalizedMethod = method.trim().uppercase().ifBlank { "GET" }
+    val isIdempotentGet = normalizedMethod == "GET"
+    val maxAttempts = if (isIdempotentGet) 1 + MAX_GET_RETRIES else 1
+    val bypassCache = headers.entries.any { (k, v) ->
+        k.equals("Cache-Control", ignoreCase = true) && v.contains("no-cache", ignoreCase = true)
     }
+
+    var useBrowserFallback = false
+    var forceNetwork = bypassCache
+    var lastError: Throwable? = null
+
+    for (attempt in 0 until maxAttempts) {
+        val effectiveHeaders = if (useBrowserFallback) {
+            headers + mapOf(
+                "User-Agent" to BROWSER_FALLBACK_USER_AGENT,
+                "Accept" to "application/json, text/plain, */*",
+            )
+        } else {
+            headers
+        }
+        val request = buildDesktopRequest(
+            method = normalizedMethod,
+            url = url,
+            headers = effectiveHeaders,
+            body = body,
+            forceNetwork = forceNetwork,
+        )
+        try {
+            desktopHttpClient.newCall(request).execute().use { response ->
+                val payload = readResponseBody(response.body)
+                if (response.isSuccessful) {
+                    if (payload.isBlank()) {
+                        throw IllegalStateException(runBlocking { getString(Res.string.network_empty_response_body) })
+                    }
+                    return@withContext payload
+                }
+                val code = response.code
+                val canRetry = isIdempotentGet &&
+                    attempt + 1 < maxAttempts &&
+                    (isRetryableAddonHttpStatus(code) || (!useBrowserFallback && code == 403))
+                if (canRetry) {
+                    forceNetwork = true
+                    if (shouldUseBrowserFallbackOnRetry(code)) {
+                        useBrowserFallback = true
+                    }
+                    delay(addonHttpRetryDelayMs(attempt))
+                    continue
+                }
+                error(formatAddonHttpFailureMessage(code))
+            }
+        } catch (error: IOException) {
+            lastError = error
+            val canRetry = isIdempotentGet &&
+                attempt + 1 < maxAttempts &&
+                (error is SocketTimeoutException || error.message?.contains("timeout", ignoreCase = true) == true)
+            if (canRetry) {
+                forceNetwork = true
+                delay(addonHttpRetryDelayMs(attempt))
+                continue
+            }
+            throw error
+        }
+    }
+    throw (lastError ?: IllegalStateException("Request failed"))
 }
 
 private fun buildDesktopRequest(
@@ -156,10 +285,14 @@ private fun buildDesktopRequest(
     headers: Map<String, String>,
     body: String,
     bodyBytes: ByteArray? = null,
+    forceNetwork: Boolean = false,
 ): Request {
     val normalizedMethod = method.trim().uppercase().ifBlank { "GET" }
     val sanitizedHeaders = headers.withoutAcceptEncoding()
     val builder = Request.Builder().url(url.encodeUnsafeHttpUrlCharacters())
+    if (forceNetwork) {
+        builder.cacheControl(CacheControl.FORCE_NETWORK)
+    }
     sanitizedHeaders.forEach { (key, value) ->
         if (key.isNotBlank() && value.isNotBlank()) {
             builder.header(key, value)
@@ -239,5 +372,139 @@ private fun readResponseBody(body: ResponseBody?): String {
         String(bytes, charset)
     }.getOrElse {
         String(bytes, Charsets.UTF_8)
+    }
+}
+
+internal actual fun openAddonConfigurator(
+    url: String,
+    title: String,
+    onInstallUrlCaptured: (String) -> Unit,
+): Boolean = WindowsAddonConfigurator.open(
+    url = url,
+    title = title,
+    onInstallUrlCaptured = onInstallUrlCaptured,
+)
+
+internal actual fun isEmbeddedAddonConfiguratorSupported(): Boolean =
+    WindowsAddonConfigurator.isSupported()
+
+@Composable
+internal actual fun EmbeddedAddonWebView(
+    url: String,
+    controller: EmbeddedAddonWebViewController,
+    onInstallUrlCaptured: (String) -> Unit,
+    onNavigationStateChanged: (isLoading: Boolean, canGoBack: Boolean, currentUrl: String) -> Unit,
+    onClosed: () -> Unit,
+    modifier: Modifier,
+) {
+    val platformDensity = LocalNuvioPlatformDensity.current
+    val latestOnCaptured by rememberUpdatedState(onInstallUrlCaptured)
+    val latestOnStateChanged by rememberUpdatedState(onNavigationStateChanged)
+    val latestOnClosed by rememberUpdatedState(onClosed)
+    val handleRef = remember(url) { AtomicLong(0L) }
+
+    val hostCanvas = remember(url) {
+        object : Canvas() {
+            private var attachedForUrl = false
+
+            init {
+                background = java.awt.Color(0x0D, 0x0D, 0x0D)
+                addComponentListener(object : ComponentAdapter() {
+                    override fun componentResized(e: ComponentEvent?) {
+                        val h = handleRef.get()
+                        if (h > 0L) {
+                            WindowsAddonConfigurator.syncBounds(h)
+                        }
+                    }
+
+                    override fun componentShown(e: ComponentEvent?) {
+                        val h = handleRef.get()
+                        if (h > 0L) {
+                            WindowsAddonConfigurator.syncBounds(h)
+                        }
+                    }
+                })
+            }
+
+            override fun paint(g: Graphics) {
+                g.color = java.awt.Color(0x0D, 0x0D, 0x0D)
+                g.fillRect(0, 0, width, height)
+            }
+
+            override fun addNotify() {
+                super.addNotify()
+                if (!attachedForUrl && isDisplayable) {
+                    attachedForUrl = true
+                    val parentHwnd = runCatching {
+                        AwtNativeViewResolver.resolveNativeViewPointer(this)
+                    }.getOrDefault(0L)
+                    if (parentHwnd != 0L) {
+                        var attachedHandle = 0L
+                        val handle = WindowsAddonConfigurator.attachChild(
+                            parentHwnd = parentHwnd,
+                            url = url,
+                            onInstallUrlCaptured = { captured ->
+                                SwingUtilities.invokeLater { latestOnCaptured(captured) }
+                            },
+                            onNavigationStateChanged = { loading, canBack, curUrl ->
+                                SwingUtilities.invokeLater {
+                                    latestOnStateChanged(loading, canBack, curUrl)
+                                }
+                            },
+                            onClosed = {
+                                val h = attachedHandle
+                                if (h > 0L) {
+                                    handleRef.compareAndSet(h, 0L)
+                                }
+                                SwingUtilities.invokeLater { latestOnClosed() }
+                            },
+                        )
+                        attachedHandle = handle
+                        handleRef.set(handle)
+                        controller.onGoBack = {
+                            val h = handleRef.get()
+                            if (h > 0L) WindowsAddonConfigurator.goBack(h)
+                        }
+                        controller.onReload = {
+                            val h = handleRef.get()
+                            if (h > 0L) WindowsAddonConfigurator.reload(h)
+                        }
+                        if (handle > 0L) {
+                            WindowsAddonConfigurator.syncBounds(handle)
+                        }
+                    }
+                }
+            }
+
+            override fun removeNotify() {
+                attachedForUrl = false
+                controller.onGoBack = null
+                controller.onReload = null
+                val h = handleRef.getAndSet(0L)
+                if (h > 0L) {
+                    WindowsAddonConfigurator.close(h)
+                }
+                super.removeNotify()
+            }
+        }
+    }
+
+    DisposableEffect(url) {
+        onDispose {
+            controller.onGoBack = null
+            controller.onReload = null
+            val h = handleRef.getAndSet(0L)
+            if (h > 0L) {
+                WindowsAddonConfigurator.close(h)
+            }
+        }
+    }
+
+    CompositionLocalProvider(LocalDensity provides platformDensity) {
+        SwingPanel(
+            factory = { hostCanvas },
+            modifier = modifier,
+            background = Color(0xFF0D0D0D),
+        )
     }
 }

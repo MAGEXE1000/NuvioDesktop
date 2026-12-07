@@ -1,5 +1,7 @@
 package com.nuvio.app.features.addons
 
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.engine.darwin.Darwin
@@ -197,3 +199,21 @@ actual suspend fun httpRequestRaw(
                 },
             )
         }
+
+internal actual fun openAddonConfigurator(
+    url: String,
+    title: String,
+    onInstallUrlCaptured: (String) -> Unit,
+): Boolean = false
+
+internal actual fun isEmbeddedAddonConfiguratorSupported(): Boolean = false
+
+@Composable
+internal actual fun EmbeddedAddonWebView(
+    url: String,
+    controller: EmbeddedAddonWebViewController,
+    onInstallUrlCaptured: (String) -> Unit,
+    onNavigationStateChanged: (isLoading: Boolean, canGoBack: Boolean, currentUrl: String) -> Unit,
+    onClosed: () -> Unit,
+    modifier: Modifier,
+) = Unit

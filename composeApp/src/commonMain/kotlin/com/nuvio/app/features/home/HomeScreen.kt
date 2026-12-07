@@ -4,11 +4,15 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.gestures.stopScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -31,6 +35,7 @@ import com.nuvio.app.core.network.NetworkStatusRepository
 import com.nuvio.app.core.ui.LocalNuvioBottomNavigationOverlayPadding
 import com.nuvio.app.core.ui.LocalNuvioNavBarScrollState
 import com.nuvio.app.core.ui.LocalVerticalBarPadding
+import com.nuvio.app.core.ui.Chip
 import com.nuvio.app.core.ui.nuvioHorizontalScrollBleed
 import com.nuvio.app.core.ui.ScreenActivityEffect
 import com.nuvio.app.core.ui.NuvioScreen
@@ -892,6 +897,28 @@ fun HomeScreen(
     val sectionsMap = remember(homeUiState.sections) {
         homeUiState.sections.associateBy(HomeCatalogSection::key)
     }
+    var selectedGenresList by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    val selectedGenres = remember(selectedGenresList) { selectedGenresList.toSet() }
+    var selectedMediaTypeName by rememberSaveable { mutableStateOf(HomeMediaTypeFilter.All.name) }
+    val mediaTypeFilter = remember(selectedMediaTypeName) {
+        HomeMediaTypeFilter.entries.firstOrNull { it.name == selectedMediaTypeName }
+            ?: HomeMediaTypeFilter.All
+    }
+    val hasActiveHomeFilter = selectedGenres.isNotEmpty() || mediaTypeFilter != HomeMediaTypeFilter.All
+    val availableGenres = remember(homeUiState.sections) {
+        extractAvailableHomeGenres(homeUiState.sections)
+    }
+    LaunchedEffect(availableGenres, homeUiState.sections.isNotEmpty()) {
+        if (selectedGenresList.isNotEmpty() && homeUiState.sections.isNotEmpty()) {
+            val valid = selectedGenresList.filter { it in availableGenres }
+            if (valid.size != selectedGenresList.size) {
+                selectedGenresList = valid
+            }
+        }
+    }
+    val filteredSectionsMap = remember(sectionsMap, selectedGenres, mediaTypeFilter) {
+        filterHomeSections(sectionsMap, selectedGenres, mediaTypeFilter)
+    }
     val enabledHomeItems = remember(homeSettingsUiState.items) {
         homeSettingsUiState.items.filter { it.enabled }
     }
@@ -949,19 +976,20 @@ fun HomeScreen(
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val homeSectionPadding = homeSectionHorizontalPaddingForWidth(maxWidth.value)
         val posterCardStyle = rememberPosterCardStyleUiState()
-        if (isDesktop && sectionsMap.isNotEmpty()) {
+        if (isDesktop && filteredSectionsMap.isNotEmpty()) {
             val platformContext = coil3.compose.LocalPlatformContext.current
             val isLandscapeMode = posterCardStyle.catalogLandscapeModeEnabled
             val alwaysShowLandscapeClearlogo = posterCardStyle.alwaysShowLandscapeClearlogo
             val animatedPrefetch = posterCardStyle.animatedArtworkMode != com.nuvio.app.core.ui.AnimatedArtworkMode.Off
-            val orderedHomeRows = remember(keyedEnabledHomeItems, sectionsMap, collectionsMap) {
+            val orderedHomeRows = remember(keyedEnabledHomeItems, filteredSectionsMap, collectionsMap, hasActiveHomeFilter) {
                 keyedEnabledHomeItems.mapNotNull { keyedItem ->
                     val settingsItem = keyedItem.value
                     if (settingsItem.isCollection) {
+                        if (hasActiveHomeFilter) return@mapNotNull null
                         collectionsMap[settingsItem.key] ?: return@mapNotNull null
                         keyedItem.lazyKey to null
                     } else {
-                        val section = sectionsMap[settingsItem.key] ?: return@mapNotNull null
+                        val section = filteredSectionsMap[settingsItem.key] ?: return@mapNotNull null
                         if (section.items.isEmpty()) return@mapNotNull null
                         keyedItem.lazyKey to section
                     }
@@ -1232,38 +1260,108 @@ fun HomeScreen(
                 }
 
                 else -> {
-                    homeContinueWatchingSections(
-                        preferences = continueWatchingPreferences,
-                        continueWatchingItems = continueWatchingItems,
-                        upcomingItems = upcomingItems,
-                        dataSourceKey = effectiveWatchProgressSource,
-                        sectionPadding = homeSectionPadding,
-                        layout = continueWatchingLayout,
-                        continueWatchingListState = continueWatchingListState,
-                        upcomingListState = upcomingListState,
-                        onItemClick = onContinueWatchingClick,
-                        onItemLongPress = onContinueWatchingLongPress,
-                        disintegrationRequest = continueWatchingDisintegrationRequest,
-                    )
+                    if (homeUiState.sections.isNotEmpty()) {
+                        item(key = "home_genre_filter_bar", contentType = "genre_filter") {
+                            LazyRow(
+                                modifier = Modifier.padding(top = 8.dp, bottom = 14.dp),
+                                contentPadding = PaddingValues(
+                                    horizontal = if (isDesktop) homeSectionPadding else 16.dp,
+                                ),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                items(
+                                    items = HomeMediaTypeFilter.entries,
+                                    key = { typeFilter -> "media_type_${typeFilter.name}" },
+                                ) { typeFilter ->
+                                    Chip(
+                                        label = typeFilter.label,
+                                        selected = mediaTypeFilter == typeFilter,
+                                        onClick = { selectedMediaTypeName = typeFilter.name },
+                                    )
+                                }
+                                item(key = "home_surprise_me") {
+                                    Chip(
+                                        label = "Surprise Me",
+                                        selected = false,
+                                        onClick = {
+                                            val picked = pickSurpriseHomeItem(
+                                                sectionsMap = sectionsMap,
+                                                selectedGenres = selectedGenres,
+                                                mediaTypeFilter = mediaTypeFilter,
+                                            )
+                                            if (picked != null) {
+                                                onPosterClick?.invoke(picked)
+                                            }
+                                        },
+                                    )
+                                }
+                                if (availableGenres.isNotEmpty()) {
+                                    item(key = "genre_all") {
+                                        Chip(
+                                            label = "All Genres",
+                                            selected = selectedGenres.isEmpty(),
+                                            onClick = { selectedGenresList = emptyList() },
+                                        )
+                                    }
+                                    items(
+                                        items = availableGenres,
+                                        key = { genre -> "genre_$genre" },
+                                    ) { genre ->
+                                        Chip(
+                                            label = genre,
+                                            selected = genre in selectedGenres,
+                                            onClick = {
+                                                selectedGenresList = if (genre in selectedGenres) {
+                                                    selectedGenresList - genre
+                                                } else {
+                                                    selectedGenresList + genre
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
 
+                    if (!hasActiveHomeFilter) {
+                        homeContinueWatchingSections(
+                            preferences = continueWatchingPreferences,
+                            continueWatchingItems = continueWatchingItems,
+                            upcomingItems = upcomingItems,
+                            dataSourceKey = effectiveWatchProgressSource,
+                            sectionPadding = homeSectionPadding,
+                            layout = continueWatchingLayout,
+                            continueWatchingListState = continueWatchingListState,
+                            upcomingListState = upcomingListState,
+                            onItemClick = onContinueWatchingClick,
+                            onItemLongPress = onContinueWatchingLongPress,
+                            disintegrationRequest = continueWatchingDisintegrationRequest,
+                        )
+                    }
+
+                    var renderedFilteredCatalogCount = 0
                     keyedEnabledHomeItems.forEach { keyedSettingsItem ->
                         val settingsItem = keyedSettingsItem.value
                         if (settingsItem.isCollection) {
-                            val collection = collectionsMap[settingsItem.key]
-                            if (collection != null) {
-                                item(key = keyedSettingsItem.lazyKey, contentType = "collection") {
-                                    HomeCollectionRowSection(
-                                        collection = collection,
-                                        modifier = Modifier.padding(bottom = 12.dp),
-                                        sectionPadding = homeSectionPadding,
-                                        animateGifs = animateCollectionGifs,
-                                        onFolderClick = onFolderClick,
-                                    )
+                            if (!hasActiveHomeFilter) {
+                                val collection = collectionsMap[settingsItem.key]
+                                if (collection != null) {
+                                    item(key = keyedSettingsItem.lazyKey, contentType = "collection") {
+                                        HomeCollectionRowSection(
+                                            collection = collection,
+                                            modifier = Modifier.padding(bottom = 12.dp),
+                                            sectionPadding = homeSectionPadding,
+                                            animateGifs = animateCollectionGifs,
+                                            onFolderClick = onFolderClick,
+                                        )
+                                    }
                                 }
                             }
                         } else {
-                            val section = sectionsMap[settingsItem.key]
+                            val section = filteredSectionsMap[settingsItem.key]
                             if (section != null && section.items.isNotEmpty()) {
+                                renderedFilteredCatalogCount += 1
                                 item(key = keyedSettingsItem.lazyKey, contentType = "catalog") {
                                     val viewAllClick = remember(onCatalogClick, section, homeCatalogPreviewLimit) {
                                         if (section.canOpenCatalog(homeCatalogPreviewLimit)) {
@@ -1291,6 +1389,27 @@ fun HomeScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+
+                    if (hasActiveHomeFilter && renderedFilteredCatalogCount == 0 && !homeUiState.isLoading) {
+                        item(key = "home_genre_empty", contentType = "empty") {
+                            val activeLabel = buildList {
+                                if (mediaTypeFilter != HomeMediaTypeFilter.All) add(mediaTypeFilter.label)
+                                addAll(selectedGenresList)
+                            }.joinToString(" + ")
+                            HomeEmptyStateCard(
+                                modifier = Modifier.padding(
+                                    horizontal = if (isDesktop) homeSectionPadding else 16.dp,
+                                ),
+                                title = "No matching $activeLabel titles loaded".replace("  ", " "),
+                                message = "No items in the active Home catalogs match all selected filters yet.",
+                                actionLabel = "Clear Filters",
+                                onActionClick = {
+                                    selectedGenresList = emptyList()
+                                    selectedMediaTypeName = HomeMediaTypeFilter.All.name
+                                },
+                            )
                         }
                     }
 

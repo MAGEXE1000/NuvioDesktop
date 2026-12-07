@@ -167,8 +167,17 @@ internal fun PlayerScreenRuntime.togglePlayback(revealControls: Boolean = true) 
         shouldPlay = false
         playerController?.pause()
     } else {
-        if (playbackSnapshot.isEnded) {
-            playerController?.seekTo(0L)
+        val resumeSeekMs = if (playbackSnapshot.isEnded) {
+            resolveEndedResumeSeekTargetMs(
+                positionMs = playbackSnapshot.positionMs,
+                durationMs = playbackSnapshot.durationMs,
+                lastKnownPositionMs = lastNonEndedPositionMs,
+            )
+        } else {
+            null
+        }
+        if (resumeSeekMs != null) {
+            playerController?.seekTo(resumeSeekMs)
         }
         shouldPlay = true
         playerController?.play()
@@ -176,7 +185,16 @@ internal fun PlayerScreenRuntime.togglePlayback(revealControls: Boolean = true) 
     if (revealControls) {
         controlsVisible = true
     }
-    publishPartyPlayback(positionMs = if (playbackSnapshot.isEnded) 0L else currentPlaybackPositionMs())
+    val partyPos = if (playbackSnapshot.isEnded) {
+        resolveEndedResumeSeekTargetMs(
+            positionMs = playbackSnapshot.positionMs,
+            durationMs = playbackSnapshot.durationMs,
+            lastKnownPositionMs = lastNonEndedPositionMs,
+        )
+    } else {
+        currentPlaybackPositionMs()
+    }
+    publishPartyPlayback(positionMs = partyPos)
 }
 
 internal fun PlayerScreenRuntime.prepareTogglePlaybackForNativeFallback(revealControls: Boolean = true) {
@@ -197,7 +215,11 @@ internal fun PlayerScreenRuntime.toggleFromNativeControls(revealControls: Boolea
 
 internal fun PlayerScreenRuntime.applyNativePlaybackState(play: Boolean) {
     if (!isPartyControlLocked) {
-        val restart = play && playbackSnapshot.isEnded
+        val restart = play && shouldRestartFromBeginningOnEnded(
+            isEnded = playbackSnapshot.isEnded,
+            positionMs = playbackSnapshot.positionMs,
+            durationMs = playbackSnapshot.durationMs,
+        )
         shouldPlay = play
         publishPartyPlayback(positionMs = if (restart) 0L else currentPlaybackPositionMs())
         return
@@ -233,6 +255,7 @@ internal fun PlayerScreenRuntime.finishTimelineSeek(positionMs: Long) {
         return
     }
     finishTimelineScrub(targetMs)
+    if (targetMs > 0L) lastNonEndedPositionMs = targetMs
     playerController?.seekTo(targetMs)
     scheduleProgressSyncAfterSeek()
     publishPartyPlayback(positionMs = targetMs)
@@ -255,15 +278,24 @@ internal fun PlayerScreenRuntime.setPlaybackPlaying(playing: Boolean) {
         toggleOwnPlayback()
         return
     }
-    val restart = playing && playbackSnapshot.isEnded
-    if (restart) playerController?.seekTo(0L)
+    val resumeSeekMs = if (playing && playbackSnapshot.isEnded) {
+        resolveEndedResumeSeekTargetMs(
+            positionMs = playbackSnapshot.positionMs,
+            durationMs = playbackSnapshot.durationMs,
+            lastKnownPositionMs = lastNonEndedPositionMs,
+        )
+    } else {
+        null
+    }
+    if (resumeSeekMs != null) playerController?.seekTo(resumeSeekMs)
     shouldPlay = playing
     if (playing) playerController?.play() else playerController?.pause()
-    val positionMs = pendingSeekTarget
-        ?.takeIf { (_, mark) -> mark.elapsedNow() < PendingSeekWindow }
-        ?.first
+    val positionMs = resumeSeekMs
+        ?: pendingSeekTarget
+            ?.takeIf { (_, mark) -> mark.elapsedNow() < PendingSeekWindow }
+            ?.first
         ?: currentPlaybackPositionMs()
-    publishPartyPlayback(positionMs = if (restart) 0L else positionMs)
+    publishPartyPlayback(positionMs = positionMs)
 }
 
 internal fun PlayerScreenRuntime.seekBy(offsetMs: Long, revealControls: Boolean = true) {

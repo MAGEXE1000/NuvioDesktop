@@ -4,11 +4,13 @@ import com.nuvio.app.features.settings.PreloadAppBrandWordmark
 import com.nuvio.app.features.settings.ThemeSettingsRepository
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -72,26 +74,31 @@ import com.nuvio.app.features.watchprogress.WatchProgressRepository
 import com.nuvio.app.navigation.AppRoute
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private val LaunchGateEaseOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+
 internal suspend fun warmProfileBoundRepositories() {
     withContext(Dispatchers.Default) {
-        AddonRepository.initialize()
-        CollectionRepository.initialize()
+        coroutineScope {
+            launch { AddonRepository.initialize() }
+            launch { CollectionRepository.initialize() }
+            launch { ContinueWatchingPreferencesRepository.ensureLoaded() }
+            launch { DownloadsRepository.ensureLoaded() }
+            launch { EpisodeReleaseNotificationsRepository.ensureLoaded() }
+            launch { LibraryRepository.ensureLoaded() }
+            launch { P2pSettingsRepository.ensureLoaded() }
+            launch { PlayerSettingsRepository.ensureLoaded() }
+            launch { TraktAuthRepository.ensureLoaded() }
+            launch { TraktSettingsRepository.ensureLoaded() }
+            launch { WatchedRepository.ensureLoaded() }
+            launch { WatchProgressRepository.ensureLoaded() }
+            launch { ContinueWatchingEnrichmentCache.warm(ProfileRepository.activeProfileId) }
+        }
         val enabledAddons = AddonRepository.uiState.value.addons.enabledAddons()
-        ContinueWatchingPreferencesRepository.ensureLoaded()
-        DownloadsRepository.ensureLoaded()
-        EpisodeReleaseNotificationsRepository.ensureLoaded()
         HomeCatalogSettingsRepository.syncCatalogs(enabledAddons)
-        LibraryRepository.ensureLoaded()
-        P2pSettingsRepository.ensureLoaded()
-        PlayerSettingsRepository.ensureLoaded()
-        TraktAuthRepository.ensureLoaded()
-        TraktSettingsRepository.ensureLoaded()
-        WatchedRepository.ensureLoaded()
-        WatchProgressRepository.ensureLoaded()
-        ContinueWatchingEnrichmentCache.warm(ProfileRepository.activeProfileId)
         CollectionSyncService.startObserving()
         ProfileSettingsSync.startObserving()
     }
@@ -161,7 +168,9 @@ internal fun AppGate(
         NetworkStatusRepository.ensureStarted()
         MemberAccessRepository.ensureStarted()
         ProfileRepository.loadCachedProfiles()
-        AvatarRepository.fetchAvatars()
+        launch(Dispatchers.Default) {
+            runCatching { AvatarRepository.fetchAvatars() }
+        }
     }
 
     val authState by AuthRepository.state.collectAsStateWithLifecycle()
@@ -241,8 +250,10 @@ internal fun AppGate(
             ProfileRepository.switchToProfile(profile.profileIndex)
             warmProfileBoundRepositories()
             if (sync) {
-                withContext(Dispatchers.Default) {
-                    SyncManager.pullAllForProfile(profile.profileIndex)
+                scope.launch(Dispatchers.Default) {
+                    runCatching {
+                        SyncManager.pullAllForProfile(profile.profileIndex)
+                    }
                 }
             }
         } finally {
@@ -521,9 +532,10 @@ internal fun AppGate(
                 val enter = if (targetState == AppGateScreen.Main.name) {
                     EnterTransition.None
                 } else {
-                    fadeIn(tween(400)) + scaleIn(tween(400), initialScale = 0.94f)
+                    fadeIn(tween(240, easing = LaunchGateEaseOut)) +
+                        scaleIn(tween(240, easing = LaunchGateEaseOut), initialScale = 0.96f)
                 }
-                enter.togetherWith(fadeOut(tween(250)))
+                enter.togetherWith(fadeOut(tween(180)))
             },
         ) { currentGate ->
             when (currentGate) {
@@ -599,9 +611,10 @@ internal fun AppGate(
             enter = if (skipProfileSelectionEnterAnimation) {
                 EnterTransition.None
             } else {
-                fadeIn(tween(400))
+                fadeIn(tween(180, easing = LaunchGateEaseOut))
             },
-            exit = fadeOut(tween(400)),
+            exit = fadeOut(tween(180, easing = LaunchGateEaseOut)) +
+                scaleOut(tween(180, easing = LaunchGateEaseOut), targetScale = 1.025f),
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(NuvioTokens.Z.dialog),

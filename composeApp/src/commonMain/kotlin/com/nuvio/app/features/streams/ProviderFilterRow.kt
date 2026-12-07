@@ -65,7 +65,7 @@ internal fun ProviderFilterRow(
         RefreshChip(isLoading = isLoading, onClick = onClick)
     },
     filterChip: @Composable (AddonStreamGroup?, Boolean, () -> Unit) -> Unit = { group, isSelected, onClick ->
-        FilterChip(
+        StreamFilterChip(
             label = group?.addonName ?: stringResource(Res.string.collections_tab_all),
             isSelected = isSelected,
             onClick = onClick,
@@ -131,7 +131,7 @@ private fun RefreshChip(
     onClick: () -> Unit,
 ) {
     val rotation = rememberRefreshRotation(isLoading)
-    FilterChip(
+    StreamFilterChip(
         icon = Icons.Rounded.Refresh,
         contentDescription = stringResource(Res.string.streams_refresh),
         iconModifier = Modifier.graphicsLayer { rotationZ = rotation.value },
@@ -141,7 +141,7 @@ private fun RefreshChip(
 }
 
 @Composable
-private fun FilterChip(
+internal fun StreamFilterChip(
     label: String? = null,
     icon: ImageVector? = null,
     contentDescription: String? = null,

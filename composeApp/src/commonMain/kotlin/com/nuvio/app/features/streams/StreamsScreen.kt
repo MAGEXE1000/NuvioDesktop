@@ -38,6 +38,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -50,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -94,6 +96,7 @@ import com.nuvio.app.core.ui.featherArtwork
 import com.nuvio.app.core.ui.rememberArtworkBackdrop
 import com.nuvio.app.core.ui.platformTouchScroll
 import com.nuvio.app.features.downloads.DownloadsRepository
+import com.nuvio.app.features.details.MetaDetailsRepository
 import com.nuvio.app.features.details.MetaScreenSettingsRepository
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -109,6 +112,14 @@ import com.nuvio.app.features.debrid.DirectDebridPlaybackResolver
 import com.nuvio.app.features.debrid.toastMessage
 import com.nuvio.app.features.details.MetaScreenBackgroundMode
 import com.nuvio.app.features.player.PlayerSettingsRepository
+import com.nuvio.app.features.preload.DesktopPreloadManagerRegistry
+import com.nuvio.app.features.preload.PreloadItem
+import com.nuvio.app.features.preload.PreloadRequest
+import com.nuvio.app.features.preload.PreloadTargetPickerDialog
+import com.nuvio.app.features.preload.PreloadUiState
+import com.nuvio.app.features.preload.canStreamBePreloaded
+import com.nuvio.app.features.preload.preloadIdentityKey
+import com.nuvio.app.features.settings.DesktopPerformanceControlRegistry
 import com.nuvio.app.features.watchprogress.WatchProgressRepository
 import com.nuvio.app.features.watchprogress.WatchProgressEntry
 import com.nuvio.app.features.watched.WatchedRepository
@@ -120,6 +131,14 @@ import kotlin.math.roundToInt
 import nuvio.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 import com.nuvio.app.core.i18n.localizedEpisodeTitle
+import com.nuvio.app.core.i18n.localizedSeasonEpisodeCode
+
+private data class StreamPreloadHooks(
+    val itemsByIdentity: Map<String, PreloadItem> = emptyMap(),
+    val onRequestPreload: ((StreamItem) -> Unit)? = null,
+)
+
+private val LocalStreamPreloadHooks = staticCompositionLocalOf { StreamPreloadHooks() }
 
 // ---------------------------------------------------------------------------
 // Streams Screen
@@ -175,10 +194,34 @@ fun StreamsScreen(
         MetaScreenSettingsRepository.ensureLoaded()
         MetaScreenSettingsRepository.uiState
     }.collectAsStateWithLifecycle()
+    val metaDetailsState by MetaDetailsRepository.uiState.collectAsStateWithLifecycle()
+    val originalLanguage = remember(metaDetailsState.meta, parentMetaId, videoId) {
+        val meta = metaDetailsState.meta ?: return@remember null
+        val matchesItem = meta.id == parentMetaId ||
+            meta.imdbId == parentMetaId ||
+            videoId.startsWith(meta.id) ||
+            (meta.imdbId != null && videoId.startsWith(meta.imdbId))
+        if (matchesItem) meta.language?.trim()?.takeIf { it.isNotEmpty() } else null
+    }
     val watchedUiState by remember {
         WatchedRepository.ensureLoaded()
         WatchedRepository.uiState
     }.collectAsStateWithLifecycle()
+    val preloadController = remember { DesktopPreloadManagerRegistry.current }
+    val preloadUiState by if (preloadController != null) {
+        remember(preloadController) {
+            preloadController.ensureLoaded()
+            preloadController.uiState
+        }.collectAsStateWithLifecycle()
+    } else {
+        remember { mutableStateOf(PreloadUiState()) }
+    }
+    val preloadsByIdentity = remember(preloadUiState.items) {
+        preloadUiState.items
+            .filter { it.streamIdentityKey.isNotEmpty() }
+            .associateBy { it.streamIdentityKey }
+    }
+    var preloadPickerStream by remember(videoId) { mutableStateOf<StreamItem?>(null) }
     val dominantColorEnabled = isDesktop &&
         metaScreenSettings.backgroundMode == MetaScreenBackgroundMode.DominantColor
     remember {
@@ -193,6 +236,13 @@ fun StreamsScreen(
     var streamActionsTarget by remember(videoId) { mutableStateOf<StreamActionsTarget?>(null) }
     val downloadScope = rememberCoroutineScope()
     var preferredFilterApplied by remember(videoId) { mutableStateOf(false) }
+    var smartFilter by remember(videoId) { mutableStateOf(StreamFilterSpec()) }
+    val filteredStreamsResult = remember(uiState.groups, smartFilter) {
+        applyStreamSmartFilter(uiState.groups, smartFilter)
+    }
+    val displayUiState = remember(uiState, filteredStreamsResult) {
+        uiState.copy(groups = filteredStreamsResult.groups)
+    }
     val episodeProgress = watchProgressUiState.progressForVideo(
         videoId = videoId,
         parentMetaId = parentMetaId,
@@ -214,6 +264,7 @@ fun StreamsScreen(
     val effectiveResumeProgressFraction = resumeState.progressFraction
 
     LaunchedEffect(type, videoId, seasonNumber, episodeNumber, manualSelection) {
+        DesktopPerformanceControlRegistry.current?.warmUpP2pEngine()
         StreamsRepository.load(
             type = type,
             videoId = videoId,
@@ -259,6 +310,21 @@ fun StreamsScreen(
 
     if (showLoadingScreen) return
 
+    val streamPreloadHooks = remember(preloadController, preloadsByIdentity) {
+        if (preloadController != null) {
+            StreamPreloadHooks(
+                itemsByIdentity = preloadsByIdentity,
+                onRequestPreload = { stream -> preloadPickerStream = stream },
+            )
+        } else {
+            StreamPreloadHooks()
+        }
+    }
+
+    CompositionLocalProvider(
+        LocalStreamPreloadHooks provides streamPreloadHooks,
+        LocalMediaOriginalLanguage provides originalLanguage,
+    ) {
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
@@ -277,7 +343,11 @@ fun StreamsScreen(
                 seasonNumber = seasonNumber,
                 episodeNumber = episodeNumber,
                 episodeTitle = episodeTitle,
-                uiState = uiState,
+                uiState = displayUiState,
+                providerGroups = uiState.groups,
+                smartFilter = smartFilter,
+                duplicatesRemoved = filteredStreamsResult.duplicatesRemoved,
+                onSmartFilterChange = { smartFilter = it },
                 debridEnabled = debridSettings.canResolvePlayableLinks,
                 appendInstantServiceToDefaultName = debridSettings.canResolvePlayableLinks && !debridSettings.hasCustomStreamFormatting,
                 resumePositionMs = effectiveResumePositionMs,
@@ -305,7 +375,11 @@ fun StreamsScreen(
                 episodeNumber = episodeNumber,
                 episodeTitle = episodeTitle,
                 blurEpisodeThumbnail = blurEpisodeThumbnail,
-                uiState = uiState,
+                uiState = displayUiState,
+                providerGroups = uiState.groups,
+                smartFilter = smartFilter,
+                duplicatesRemoved = filteredStreamsResult.duplicatesRemoved,
+                onSmartFilterChange = { smartFilter = it },
                 debridEnabled = debridSettings.canResolvePlayableLinks,
                 appendInstantServiceToDefaultName = debridSettings.canResolvePlayableLinks && !debridSettings.hasCustomStreamFormatting,
                 resumePositionMs = effectiveResumePositionMs,
@@ -357,7 +431,10 @@ fun StreamsScreen(
             externalPlayerSupported = AppFeaturePolicy.externalPlayerSupported,
             externalPlayerEnabled = AppFeaturePolicy.externalPlayerSupported && playerSettings.externalPlayerEnabled,
             showDownloadAction = AppFeaturePolicy.downloadsEnabled,
+            showPreloadAction = preloadController != null &&
+                streamActionsTarget?.stream?.let { canStreamBePreloaded(it, debridSettings.canResolvePlayableLinks) } == true,
             onDismiss = { streamActionsTarget = null },
+            onPreload = { stream -> preloadPickerStream = stream },
             onCopyLink = { stream ->
                 val directUrl = stream.playableDirectUrl ?: stream.externalOpenUrl
                 if (!directUrl.isNullOrBlank()) {
@@ -455,6 +532,85 @@ fun StreamsScreen(
                 )
             },
         )
+
+        val activePreloadPickerStream = preloadPickerStream
+        if (activePreloadPickerStream != null && preloadController != null) {
+            val pickerEpisodeLabel = if (isEpisode) {
+                listOfNotNull(
+                    localizedSeasonEpisodeCode(seasonNumber, episodeNumber),
+                    episodeTitle?.trim()?.takeIf { it.isNotBlank() },
+                ).joinToString(" • ").takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+            PreloadTargetPickerDialog(
+                title = title,
+                episodeLabel = pickerEpisodeLabel,
+                stream = activePreloadPickerStream,
+                existingItem = preloadsByIdentity[activePreloadPickerStream.preloadIdentityKey()],
+                onSelectTarget = { targetPercent ->
+                    val chosenStream = activePreloadPickerStream
+                    preloadPickerStream = null
+                    if (DirectDebridPlaybackResolver.shouldResolveToPlayableStream(chosenStream)) {
+                        downloadScope.launch {
+                            val resolved = DirectDebridPlaybackResolver.resolveToPlayableStream(
+                                stream = chosenStream,
+                                season = seasonNumber,
+                                episode = episodeNumber,
+                            )
+                            when (resolved) {
+                                is DirectDebridPlayableResult.Success -> {
+                                    val result = preloadController.enqueuePreload(
+                                        PreloadRequest(
+                                            contentType = type,
+                                            videoId = videoId,
+                                            parentMetaId = parentMetaId,
+                                            parentMetaType = parentMetaType,
+                                            title = title,
+                                            logo = logo,
+                                            poster = poster,
+                                            background = background,
+                                            seasonNumber = seasonNumber,
+                                            episodeNumber = episodeNumber,
+                                            episodeTitle = episodeTitle,
+                                            episodeThumbnail = episodeThumbnail,
+                                            stream = resolved.stream,
+                                            targetPercent = targetPercent,
+                                        ),
+                                    )
+                                    NuvioToastController.show(result.toastMessage(targetPercent))
+                                }
+                                else -> {
+                                    resolved.toastMessage()?.let(NuvioToastController::show)
+                                }
+                            }
+                        }
+                    } else {
+                        val result = preloadController.enqueuePreload(
+                            PreloadRequest(
+                                contentType = type,
+                                videoId = videoId,
+                                parentMetaId = parentMetaId,
+                                parentMetaType = parentMetaType,
+                                title = title,
+                                logo = logo,
+                                poster = poster,
+                                background = background,
+                                seasonNumber = seasonNumber,
+                                episodeNumber = episodeNumber,
+                                episodeTitle = episodeTitle,
+                                episodeThumbnail = episodeThumbnail,
+                                stream = chosenStream,
+                                targetPercent = targetPercent,
+                            ),
+                        )
+                        NuvioToastController.show(result.toastMessage(targetPercent))
+                    }
+                },
+                onDismiss = { preloadPickerStream = null },
+            )
+        }
+    }
     }
 }
 
@@ -470,6 +626,10 @@ private fun MobileStreamsLayout(
     episodeTitle: String?,
     blurEpisodeThumbnail: Boolean,
     uiState: StreamsUiState,
+    providerGroups: List<AddonStreamGroup>,
+    smartFilter: StreamFilterSpec,
+    duplicatesRemoved: Int,
+    onSmartFilterChange: (StreamFilterSpec) -> Unit,
     debridEnabled: Boolean,
     appendInstantServiceToDefaultName: Boolean,
     resumePositionMs: Long?,
@@ -517,11 +677,18 @@ private fun MobileStreamsLayout(
                     )
                 }
                 ProviderFilterRow(
-                    groups = uiState.groups,
+                    groups = providerGroups,
                     selectedFilter = uiState.selectedFilter,
                     onFilterSelected = { addonId -> StreamsRepository.selectFilter(addonId) },
                     onRefresh = onRefresh,
                 )
+                if (providerGroups.any { it.streams.isNotEmpty() }) {
+                    StreamSmartFilterBar(
+                        spec = smartFilter,
+                        duplicatesRemoved = duplicatesRemoved,
+                        onSpecChange = onSmartFilterChange,
+                    )
+                }
                 StreamList(
                     uiState = uiState,
                     debridEnabled = debridEnabled,
@@ -791,6 +958,7 @@ internal fun StreamList(
     val checkingMoreAddonsText = stringResource(Res.string.streams_checking_more_addons)
     val formatStreamSize = rememberStreamSizeLabelFormat()
     val sharedStream = LocalSharedStream.current
+    val preloadHooks = LocalStreamPreloadHooks.current
     val streamBadgeSettings by remember {
         StreamBadgeSettingsRepository.ensureLoaded()
         StreamBadgeSettingsRepository.uiState
@@ -874,6 +1042,7 @@ internal fun StreamList(
                             onStreamSelected = onStreamSelected,
                             onStreamLongPress = onStreamLongPress,
                             onStreamSecondaryClick = onStreamSecondaryClick,
+                            preloadHooks = preloadHooks,
                             resumePositionMs = resumePositionMs,
                             resumeProgressFraction = resumeProgressFraction,
                         )
@@ -956,6 +1125,7 @@ private fun LazyListScope.streamSection(
     onStreamSelected: (stream: StreamItem, resumePositionMs: Long?, resumeProgressFraction: Float?) -> Unit,
     onStreamLongPress: (StreamItem) -> Unit,
     onStreamSecondaryClick: (StreamItem, Offset) -> Unit,
+    preloadHooks: StreamPreloadHooks,
     resumePositionMs: Long?,
     resumeProgressFraction: Float?,
 ) {
@@ -996,6 +1166,12 @@ private fun LazyListScope.streamSection(
                 stream.needsLocalDebridResolve &&
                     !AppFeaturePolicy.p2pEnabled &&
                     !(debridEnabled && stream.isAddonDebridCandidate)
+            val canPreload = preloadHooks.onRequestPreload != null && canStreamBePreloaded(stream, debridEnabled)
+            val matchingPreload = if (canPreload) {
+                preloadHooks.itemsByIdentity[stream.preloadIdentityKey()]
+            } else {
+                null
+            }
             StreamCard(
                 stream = stream,
                 enabled = isSelectable || isUnsupportedTorrentStream,
@@ -1011,14 +1187,20 @@ private fun LazyListScope.streamSection(
                     }
                 },
                 onLongClick = {
-                    if (stream.playableDirectUrl != null || stream.shouldOpenExternally || stream.isAddonDebridCandidate) {
+                    if (stream.playableDirectUrl != null || stream.shouldOpenExternally || stream.isAddonDebridCandidate || canPreload) {
                         onStreamLongPress(stream)
                     }
                 },
                 onSecondaryClick = { position ->
-                    if (stream.playableDirectUrl != null || stream.shouldOpenExternally || stream.isAddonDebridCandidate) {
+                    if (stream.playableDirectUrl != null || stream.shouldOpenExternally || stream.isAddonDebridCandidate || canPreload) {
                         onStreamSecondaryClick(stream, position)
                     }
+                },
+                preloadItem = matchingPreload,
+                onPreloadClick = if (canPreload) {
+                    { preloadHooks.onRequestPreload?.invoke(stream) }
+                } else {
+                    null
                 },
             )
             Spacer(modifier = Modifier.height(10.dp))
@@ -1130,7 +1312,9 @@ private fun StreamActionsHost(
     externalPlayerSupported: Boolean,
     externalPlayerEnabled: Boolean,
     showDownloadAction: Boolean,
+    showPreloadAction: Boolean,
     onDismiss: () -> Unit,
+    onPreload: (StreamItem) -> Unit,
     onCopyLink: (StreamItem) -> Unit,
     onDownload: (StreamItem) -> Unit,
     onOpen: (StreamItem, openExternally: Boolean) -> Unit,
@@ -1145,7 +1329,9 @@ private fun StreamActionsHost(
             externalPlayerSupported = externalPlayerSupported,
             externalPlayerEnabled = externalPlayerEnabled,
             showDownloadAction = showDownloadAction,
+            showPreloadAction = showPreloadAction,
             onDismiss = onDismiss,
+            onPreload = onPreload,
             onCopyLink = onCopyLink,
             onDownload = onDownload,
             onOpen = onOpen,
@@ -1156,7 +1342,9 @@ private fun StreamActionsHost(
             externalPlayerSupported = externalPlayerSupported,
             externalPlayerEnabled = externalPlayerEnabled,
             showDownloadAction = showDownloadAction,
+            showPreloadAction = showPreloadAction,
             onDismiss = onDismiss,
+            onPreload = onPreload,
             onCopyLink = onCopyLink,
             onDownload = onDownload,
             onOpen = onOpen,
@@ -1177,7 +1365,9 @@ private fun DesktopStreamActionsMenu(
     externalPlayerSupported: Boolean,
     externalPlayerEnabled: Boolean,
     showDownloadAction: Boolean,
+    showPreloadAction: Boolean,
     onDismiss: () -> Unit,
+    onPreload: (StreamItem) -> Unit,
     onCopyLink: (StreamItem) -> Unit,
     onDownload: (StreamItem) -> Unit,
     onOpen: (StreamItem, openExternally: Boolean) -> Unit,
@@ -1185,14 +1375,28 @@ private fun DesktopStreamActionsMenu(
     val density = LocalDensity.current
     val edgeMarginPx = with(density) { 8.dp.roundToPx() }
     val menuShape = RoundedCornerShape(8.dp)
+    val hasDirectOrDebridLink = stream.playableDirectUrl != null ||
+        stream.externalOpenUrl != null ||
+        stream.isAddonDebridCandidate
     val actions = buildList {
-        add(
-            DesktopStreamAction(
-                icon = Icons.Rounded.ContentCopy,
-                title = stringResource(Res.string.streams_copy_link),
-                onClick = { onCopyLink(stream) },
-            ),
-        )
+        if (showPreloadAction) {
+            add(
+                DesktopStreamAction(
+                    icon = Icons.Rounded.DownloadForOffline,
+                    title = "Preload for Smooth Playback",
+                    onClick = { onPreload(stream) },
+                ),
+            )
+        }
+        if (hasDirectOrDebridLink) {
+            add(
+                DesktopStreamAction(
+                    icon = Icons.Rounded.ContentCopy,
+                    title = stringResource(Res.string.streams_copy_link),
+                    onClick = { onCopyLink(stream) },
+                ),
+            )
+        }
         if (externalPlayerSupported) {
             add(
                 DesktopStreamAction(
@@ -1208,7 +1412,7 @@ private fun DesktopStreamActionsMenu(
                 ),
             )
         }
-        if (showDownloadAction) {
+        if (showDownloadAction && (stream.playableDirectUrl != null || stream.isAddonDebridCandidate)) {
             add(
                 DesktopStreamAction(
                     icon = Icons.Rounded.Download,
@@ -1218,6 +1422,7 @@ private fun DesktopStreamActionsMenu(
             )
         }
     }
+    if (actions.isEmpty()) return
 
     Popup(
         popupPositionProvider = remember(anchorInRoot, edgeMarginPx) {
@@ -1354,7 +1559,9 @@ private fun StreamActionsSheet(
     externalPlayerSupported: Boolean,
     externalPlayerEnabled: Boolean,
     showDownloadAction: Boolean,
+    showPreloadAction: Boolean,
     onDismiss: () -> Unit,
+    onPreload: (StreamItem) -> Unit,
     onCopyLink: (StreamItem) -> Unit,
     onDownload: (StreamItem) -> Unit,
     onOpen: (StreamItem, openExternally: Boolean) -> Unit,
@@ -1405,6 +1612,18 @@ private fun StreamActionsSheet(
             }
 
             NuvioBottomSheetDivider()
+            if (showPreloadAction) {
+                NuvioBottomSheetActionRow(
+                    icon = Icons.Rounded.DownloadForOffline,
+                    title = "Preload for Smooth Playback",
+                    onClick = {
+                        onPreload(stream)
+                        coroutineScope.launch {
+                            dismissNuvioBottomSheet(sheetState = sheetState, onDismiss = onDismiss)
+                        }
+                    },
+                )
+            }
             NuvioBottomSheetActionRow(
                 icon = Icons.Rounded.ContentCopy,
                 title = stringResource(Res.string.streams_copy_link),

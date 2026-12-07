@@ -21,8 +21,8 @@ import java.nio.ByteOrder
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
-private const val MaxFrameWidth = 1920
-private const val MaxFrameHeight = 1080
+private const val MaxFrameWidth = 1280
+private const val MaxFrameHeight = 720
 private const val MinFrameSide = 16
 private const val FirstFrameTimeoutNanos = 15_000_000_000L
 private const val EventWaitSeconds = 0.008
@@ -122,6 +122,10 @@ internal class NativeMpvSurfacePlayer(
         fun option(name: String, value: String) = api.mpv_set_option_string(mpv, name, value)
         option("vo", "libmpv")
         option("hwdec", "auto-copy")
+        option("ao", "wasapi")
+        option("audio-exclusive", "no")
+        option("target-colorspace-hint", "no")
+        option("tone-mapping", "bt.2390")
         option("ytdl", "no")
         option("osc", "no")
         option("input-default-bindings", "no")
@@ -135,7 +139,8 @@ internal class NativeMpvSurfacePlayer(
         option("pause", if (paused) "yes" else "no")
         option("panscan", if (fillFrame) "1.0" else "0.0")
         option("cache", "yes")
-        option("demuxer-max-bytes", "64MiB")
+        option("demuxer-max-bytes", "24MiB")
+        option("demuxer-max-back-bytes", "8MiB")
         option("demuxer-readahead-secs", "2")
         TrailerExtractionPlatform.defaultHeaders["user-agent"]?.let { option("user-agent", it) }
         if (startPositionMillis > 0L) {
@@ -172,63 +177,71 @@ internal class NativeMpvSurfacePlayer(
         val startedAt = System.nanoTime()
         var lastEndCheckAt = startedAt
 
-        while (!disposed) {
-            val event = api.mpv_wait_event(mpv, EventWaitSeconds)
-            when (event?.getInt(0L) ?: LibMpv.EVENT_NONE) {
-                LibMpv.EVENT_SHUTDOWN -> return
-                LibMpv.EVENT_END_FILE -> {
-                    val data = event?.getPointer(16L)
-                    if (data != null && data.getInt(0L) == LibMpv.END_FILE_REASON_ERROR) {
-                        error("playback error ${api.mpv_error_string(data.getInt(4L))}")
+        try {
+            while (!disposed) {
+                val event = api.mpv_wait_event(mpv, EventWaitSeconds)
+                when (event?.getInt(0L) ?: LibMpv.EVENT_NONE) {
+                    LibMpv.EVENT_SHUTDOWN -> return
+                    LibMpv.EVENT_END_FILE -> {
+                        val data = event?.getPointer(16L)
+                        if (data != null && data.getInt(0L) == LibMpv.END_FILE_REASON_ERROR) {
+                            error("playback error ${api.mpv_error_string(data.getInt(4L))}")
+                        }
+                    }
+                }
+                if (disposed) return
+
+                if (paused != appliedPaused) {
+                    appliedPaused = paused
+                    api.mpv_set_property_string(mpv, "pause", if (appliedPaused) "yes" else "no")
+                }
+                if (muted != appliedMuted) {
+                    appliedMuted = muted
+                    api.mpv_set_property_string(mpv, "mute", if (appliedMuted) "yes" else "no")
+                }
+
+                val size = requestedSize
+                val width = (size ushr 32).toInt()
+                val height = size.toInt()
+                var forceRender = false
+                if (width > 0 && height > 0 && (buffers == null || buffers[0].width != width || buffers[0].height != height)) {
+                    val previousBuffers = buffers
+                    frontBuffer = null
+                    previousBuffers?.forEach { runCatching { it.bitmap.close() } }
+                    buffers = arrayOf(allocateBuffer(width, height), allocateBuffer(width, height))
+                    backIndex = 0
+                    forceRender = ready
+                }
+
+                val frameAvailable = (api.mpv_render_context_update(renderContext) and LibMpv.RENDER_UPDATE_FRAME) != 0L
+                if (buffers != null && (frameAvailable || forceRender)) {
+                    val target = buffers[backIndex]
+                    if (renderer.render(target)) {
+                        backIndex = 1 - backIndex
+                        frontBuffer = target
+                        frameCounter.intValue++
+                        if (!ready) {
+                            ready = true
+                            report("mpv surface ready with first frame ${target.width}x${target.height}", onReady)
+                        }
+                    }
+                }
+
+                val now = System.nanoTime()
+                if (!ready && now - startedAt > FirstFrameTimeoutNanos) {
+                    error("no frame within ${FirstFrameTimeoutNanos / 1_000_000_000L}s")
+                }
+                if (ready && !ended && now - lastEndCheckAt > EndOfFilePollIntervalNanos) {
+                    lastEndCheckAt = now
+                    if (readFlag(api, mpv, "eof-reached")) {
+                        ended = true
+                        report("mpv surface ended", onEnded)
                     }
                 }
             }
-            if (disposed) return
-
-            if (paused != appliedPaused) {
-                appliedPaused = paused
-                api.mpv_set_property_string(mpv, "pause", if (appliedPaused) "yes" else "no")
-            }
-            if (muted != appliedMuted) {
-                appliedMuted = muted
-                api.mpv_set_property_string(mpv, "mute", if (appliedMuted) "yes" else "no")
-            }
-
-            val size = requestedSize
-            val width = (size ushr 32).toInt()
-            val height = size.toInt()
-            var forceRender = false
-            if (width > 0 && height > 0 && (buffers == null || buffers[0].width != width || buffers[0].height != height)) {
-                buffers = arrayOf(allocateBuffer(width, height), allocateBuffer(width, height))
-                backIndex = 0
-                forceRender = ready
-            }
-
-            val frameAvailable = (api.mpv_render_context_update(renderContext) and LibMpv.RENDER_UPDATE_FRAME) != 0L
-            if (buffers != null && (frameAvailable || forceRender)) {
-                val target = buffers[backIndex]
-                if (renderer.render(target)) {
-                    backIndex = 1 - backIndex
-                    frontBuffer = target
-                    frameCounter.intValue++
-                    if (!ready) {
-                        ready = true
-                        report("mpv surface ready with first frame ${target.width}x${target.height}", onReady)
-                    }
-                }
-            }
-
-            val now = System.nanoTime()
-            if (!ready && now - startedAt > FirstFrameTimeoutNanos) {
-                error("no frame within ${FirstFrameTimeoutNanos / 1_000_000_000L}s")
-            }
-            if (ready && !ended && now - lastEndCheckAt > EndOfFilePollIntervalNanos) {
-                lastEndCheckAt = now
-                if (readFlag(api, mpv, "eof-reached")) {
-                    ended = true
-                    report("mpv surface ended", onEnded)
-                }
-            }
+        } finally {
+            frontBuffer = null
+            buffers?.forEach { runCatching { it.bitmap.close() } }
         }
     }
 

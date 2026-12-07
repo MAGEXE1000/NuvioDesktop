@@ -39,6 +39,11 @@ import com.nuvio.app.core.ui.NuvioTokens
 import com.nuvio.app.core.ui.PlatformBackHandler
 import com.nuvio.app.core.ui.nuvio
 import com.nuvio.app.core.ui.nuvioTypeScale
+import com.nuvio.app.features.preload.DesktopPreloadManagerRegistry
+import com.nuvio.app.features.preload.PreloadItem
+import com.nuvio.app.features.preload.PreloadUiState
+import com.nuvio.app.features.preload.formatPreloadBytes
+import com.nuvio.app.features.preload.preloadedOfflineBufferSection
 import com.nuvio.app.features.watched.WatchedRepository
 import com.nuvio.app.features.watchprogress.WatchProgressRepository
 import nuvio.composeapp.generated.resources.Res
@@ -73,11 +78,21 @@ fun DownloadsScreen(
     initialShowId: String? = null,
     onNavigateToShow: ((showId: String, title: String) -> Unit)? = null,
     onBackFromShow: (() -> Unit)? = null,
+    onOpenPreload: ((PreloadItem) -> Unit)? = null,
 ) {
     val uiState by remember {
         DownloadsRepository.ensureLoaded()
         DownloadsRepository.uiState
     }.collectAsStateWithLifecycle()
+    val preloadController = remember { DesktopPreloadManagerRegistry.current }
+    val preloadUiState by if (preloadController != null) {
+        remember(preloadController) {
+            preloadController.ensureLoaded()
+            preloadController.uiState
+        }.collectAsStateWithLifecycle()
+    } else {
+        remember { mutableStateOf(PreloadUiState()) }
+    }
     val watchProgressState by remember {
         WatchProgressRepository.ensureLoaded()
         WatchProgressRepository.uiState
@@ -93,6 +108,7 @@ fun DownloadsScreen(
     var selectedShowId by rememberSaveable(initialShowId) { mutableStateOf(initialShowId) }
     var actionsItemId by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteItemId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showClearAllPreloadsDialog by remember { mutableStateOf(false) }
     val speeds = rememberDownloadSpeeds(uiState.items)
     val watchStatusOf = remember(watchProgressState, watchedState) {
         { item: DownloadItem -> item.watchStatus(watchProgressState) }
@@ -145,6 +161,8 @@ fun DownloadsScreen(
         if (showId == null) {
             downloadsRootContent(
                 items = uiState.items,
+                preloadState = preloadUiState,
+                preloadEnabled = preloadController != null,
                 speeds = speeds,
                 watchStatusOf = watchStatusOf,
                 onPlay = onOpenDownload,
@@ -152,6 +170,19 @@ fun DownloadsScreen(
                     onNavigateToShow?.invoke(item.parentMetaId, item.title) ?: run { selectedShowId = item.parentMetaId }
                 },
                 onOpenActions = onOpenActions,
+                onPlayPreload = onOpenPreload,
+                onPausePreload = { itemId -> preloadController?.pausePreload(itemId) },
+                onResumePreload = { itemId -> preloadController?.resumePreload(itemId) },
+                onFinishPreloadTo100 = { itemId ->
+                    preloadController?.upgradeTargetToFull(itemId)
+                    NuvioToastController.show("Queued to finish preloading to 100%")
+                },
+                onRemovePreload = { item ->
+                    val freed = preloadController?.removePreload(item.id) ?: 0L
+                    val freedSuffix = if (freed > 0L) " (${formatPreloadBytes(freed)} freed)" else ""
+                    NuvioToastController.show("Removed preloaded buffer$freedSuffix")
+                },
+                onClearAllPreloads = { showClearAllPreloadsDialog = true },
             )
         } else {
             downloadsShowContent(
@@ -188,25 +219,74 @@ fun DownloadsScreen(
             onDismiss = { deleteItemId = null },
         )
     }
+
+    if (showClearAllPreloadsDialog && preloadController != null) {
+        val totalCached = preloadUiState.totalCacheBytes
+        NuvioStatusModal(
+            title = "Clear all preloaded items?",
+            message = if (totalCached > 0L) {
+                "This removes all queued and ready offline buffers and frees ${formatPreloadBytes(totalCached)}."
+            } else {
+                "This removes all queued and ready offline buffers."
+            },
+            isVisible = true,
+            destructive = true,
+            confirmText = stringResource(Res.string.action_delete),
+            dismissText = stringResource(Res.string.action_cancel),
+            onConfirm = {
+                val freed = preloadController.clearAllPreloads()
+                showClearAllPreloadsDialog = false
+                val freedSuffix = if (freed > 0L) " (${formatPreloadBytes(freed)} freed)" else ""
+                NuvioToastController.show("Cleared preloaded buffer$freedSuffix")
+            },
+            onDismiss = { showClearAllPreloadsDialog = false },
+        )
+    }
 }
 
 private fun LazyListScope.downloadsRootContent(
     items: List<DownloadItem>,
+    preloadState: PreloadUiState,
+    preloadEnabled: Boolean,
     speeds: Map<String, Long>,
     watchStatusOf: (DownloadItem) -> DownloadWatchStatus,
     onPlay: (DownloadItem) -> Unit,
     onOpenShow: (DownloadItem) -> Unit,
     onOpenActions: (DownloadItem) -> Unit,
+    onPlayPreload: ((PreloadItem) -> Unit)?,
+    onPausePreload: (String) -> Unit,
+    onResumePreload: (String) -> Unit,
+    onFinishPreloadTo100: (String) -> Unit,
+    onRemovePreload: (PreloadItem) -> Unit,
+    onClearAllPreloads: () -> Unit,
 ) {
-    if (items.isEmpty()) {
+    if (items.isEmpty() && preloadState.items.isEmpty()) {
         item(key = "empty") {
             DownloadsEmptyState(
                 title = stringResource(Res.string.downloads_empty_title),
-                message = stringResource(Res.string.downloads_empty_message),
+                message = if (preloadEnabled) {
+                    "Preload movies or episodes from any stream card for smooth playback on slow Wi-Fi, or download files for offline viewing."
+                } else {
+                    stringResource(Res.string.downloads_empty_message)
+                },
             )
         }
         return
     }
+
+    if (preloadEnabled && preloadState.items.isNotEmpty()) {
+        preloadedOfflineBufferSection(
+            state = preloadState,
+            onPlay = onPlayPreload,
+            onPause = onPausePreload,
+            onResume = onResumePreload,
+            onFinishTo100 = onFinishPreloadTo100,
+            onRemove = onRemovePreload,
+            onClearAll = onClearAllPreloads,
+        )
+    }
+
+    if (items.isEmpty()) return
 
     val activeItems = items.filter { it.status != DownloadStatus.Completed }
     val entries = items.downloadedEntries()

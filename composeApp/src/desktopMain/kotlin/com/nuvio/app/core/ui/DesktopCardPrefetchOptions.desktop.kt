@@ -4,7 +4,7 @@ import coil3.request.ImageRequest
 import coil3.size.Precision
 import coil3.size.Scale
 
-private const val DesktopCardPrefetchSizePx = 640
+private const val DesktopCardPrefetchSizePx = 360
 
 internal actual fun ImageRequest.Builder.applyDesktopCardPrefetchOptions(
     animated: Boolean,

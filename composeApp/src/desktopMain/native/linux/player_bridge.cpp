@@ -2395,6 +2395,15 @@ JNIEXPORT void JNICALL NP(setWindowResizable)(JNIEnv *, jobject, jlong, jboolean
 JNIEXPORT void JNICALL NP(setWindowAspectRatio)(JNIEnv *, jobject, jlong, jfloat) {}
 JNIEXPORT void JNICALL NP(layoutNativeSubviews)(JNIEnv *, jobject, jlong) {}
 JNIEXPORT void JNICALL NP(reparentSurfaceNative)(JNIEnv *, jobject, jlong, jlong) {}
+JNIEXPORT void JNICALL NP(setStreamingFriendlyMode)(JNIEnv *, jobject, jboolean) {}
+JNIEXPORT void JNICALL NP(setComposeVideoMode)(JNIEnv *, jobject, jlong, jboolean) {}
+JNIEXPORT void JNICALL NP(setCaptureTargetSize)(JNIEnv *, jobject, jlong, jint, jint) {}
+JNIEXPORT jlong JNICALL NP(copyCaptureFrame)(JNIEnv *, jobject, jlong, jlong, jlong, jint, jint, jlongArray) {
+    return 0;
+}
+JNIEXPORT jlong JNICALL NP(nativeWaitForCaptureFrame)(JNIEnv *, jobject, jlong, jlong, jint) {
+    return 0;
+}
 
 #undef NP
 } // extern "C"

@@ -17,6 +17,7 @@ internal class NativePlayerHost : Canvas() {
     var onDisplayableChanged: ((Boolean) -> Unit)? = null
     var onFirstPaint: (() -> Unit)? = null
     var onFirstFullSizePaint: (() -> Unit)? = null
+    var onHostResized: (() -> Unit)? = null
     var onCursorActivity: (() -> Unit)? = null
     private var firstPaintNotified = false
     private var firstFullSizePaintNotified = false
@@ -47,19 +48,23 @@ internal class NativePlayerHost : Canvas() {
         // first-full-size-paint signal (which unlocks the native attach) can never fire and
         // playback silently never starts. componentResized fires reliably on layout, so use it
         // to drive the same signal. Linux-only to keep macOS/Windows behaviour byte-identical.
-        if (DesktopHostOs.current == DesktopHostOs.LINUX) {
-            addComponentListener(object : ComponentAdapter() {
-                override fun componentResized(event: ComponentEvent) {
+        addComponentListener(object : ComponentAdapter() {
+            override fun componentResized(event: ComponentEvent) {
+                onHostResized?.invoke()
+                if (DesktopHostOs.current == DesktopHostOs.LINUX) {
                     repaint()
                     notifyFirstPaints()
                 }
+            }
 
-                override fun componentShown(event: ComponentEvent) {
+            override fun componentShown(event: ComponentEvent) {
+                onHostResized?.invoke()
+                if (DesktopHostOs.current == DesktopHostOs.LINUX) {
                     repaint()
                     notifyFirstPaints()
                 }
-            })
-        }
+            }
+        })
     }
 
     private fun notifyFirstPaints() {
@@ -117,6 +122,7 @@ internal class NativePlayerHost : Canvas() {
         onPeerReady = null
         onFirstPaint = null
         onFirstFullSizePaint = null
+        onHostResized = null
         resetCursorVisibility()
         super.removeNotify()
     }

@@ -127,10 +127,11 @@ internal fun MiddleClickAutoscroll(content: @Composable () -> Unit) {
             var lastFrame = withFrameNanos { it }
             while (windowInfo.isWindowFocused) {
                 val frame = withFrameNanos { it }
-                val elapsedSeconds = (frame - lastFrame) / 1e9
+                val elapsedSeconds = ((frame - lastFrame) / 1e9).coerceIn(0.0, 0.05)
                 lastFrame = frame
-                val pointer = MouseInfo.getPointerInfo()?.location ?: continue
                 val component = scroll.component
+                if (!component.isShowing) break
+                val pointer = runCatching { MouseInfo.getPointerInfo()?.location }.getOrNull() ?: continue
                 val unitsPerAwt = component.awtScale / (component.displayScale * component.displayScale)
                 val velocityX = velocity((pointer.x - scroll.origin.x) * unitsPerAwt)
                 val velocityY = velocity((pointer.y - scroll.origin.y) * unitsPerAwt)
@@ -149,8 +150,12 @@ internal fun MiddleClickAutoscroll(content: @Composable () -> Unit) {
 }
 
 private fun startAutoscroll(event: PointerEvent): Autoscroll? {
-    val component = event.awtEventOrNull?.component ?: return null
-    val origin = MouseInfo.getPointerInfo()?.location ?: return null
+    val native = event.awtEventOrNull ?: return null
+    val component = native.component ?: return null
+    if (!component.isShowing) return null
+    val origin = runCatching { MouseInfo.getPointerInfo()?.location }.getOrNull()
+        ?: runCatching { native.locationOnScreen }.getOrNull()
+        ?: return null
     return Autoscroll(component, origin)
 }
 

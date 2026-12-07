@@ -10,21 +10,25 @@ import coil3.fetch.SourceFetchResult
 import coil3.request.Options
 import coil3.request.maxBitmapSize
 import coil3.size.Precision
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.Canvas
+import org.jetbrains.skia.Color as SkiaColor
 import org.jetbrains.skia.FilterMipmap
 import org.jetbrains.skia.FilterMode
 import org.jetbrains.skia.Image as SkiaImage
+import org.jetbrains.skia.ImageInfo
 import org.jetbrains.skia.MipmapMode
 import org.jetbrains.skia.Rect as SkiaRect
 
-// Cap concurrent CPU raster decodes + mipmap builds while leaving 2 cores free for UI/GPU rendering.
+// Cap concurrent CPU raster decodes + mipmap builds so image decoding never starves the UI/Skiko render thread.
 @OptIn(ExperimentalCoroutinesApi::class)
 private val DesktopSkiaDecodeDispatcher = Dispatchers.IO.limitedParallelism(
-    (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 8),
+    (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4),
 )
 
 /**
@@ -40,6 +44,7 @@ internal class HighQualitySkiaImageDecoder(
     override suspend fun decode(): DecodeResult? = withContext(DesktopSkiaDecodeDispatcher) {
         val bytes = source.source().use { it.readByteArray() }
         if (bytes.isEmpty()) return@withContext null
+        coroutineContext.ensureActive()
 
         val skiaImage = runCatching { SkiaImage.makeFromEncoded(bytes) }.getOrNull()
             ?: return@withContext null
@@ -70,11 +75,18 @@ internal class HighQualitySkiaImageDecoder(
             val dstWidth = (multiplier * srcWidth).toInt().coerceAtLeast(1)
             val dstHeight = (multiplier * srcHeight).toInt().coerceAtLeast(1)
             val isDownscaled = dstWidth < srcWidth || dstHeight < srcHeight
+            coroutineContext.ensureActive()
 
             val bitmap = Bitmap()
             try {
-                bitmap.allocN32Pixels(dstWidth, dstHeight)
+                // Zero-initialize pixels before SRC_OVER compositing so recycled native heap
+                // buffers never bleed opaque blocks behind transparent PNG/WebP logos.
+                bitmap.allocPixelsFlags(
+                    ImageInfo.makeN32Premul(dstWidth, dstHeight),
+                    zeroPixels = true,
+                )
                 Canvas(bitmap).use { canvas ->
+                    canvas.clear(SkiaColor.TRANSPARENT)
                     canvas.drawImageRect(
                         image = skiaImage,
                         src = SkiaRect.makeWH(srcWidth.toFloat(), srcHeight.toFloat()),

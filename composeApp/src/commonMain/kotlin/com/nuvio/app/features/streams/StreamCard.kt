@@ -53,6 +53,8 @@ import com.nuvio.app.core.ui.nuvioDesktopDragScroll
 import com.nuvio.app.core.ui.SkeletonBlock
 import com.nuvio.app.core.ui.nuvioFocusBorder
 import com.nuvio.app.features.debrid.DebridProviders
+import com.nuvio.app.features.preload.PreloadItem
+import com.nuvio.app.features.preload.StreamCardPreloadAction
 import com.nuvio.app.isDesktop
 import com.nuvio.app.features.usenet.isLabelBadge
 
@@ -80,6 +82,9 @@ internal fun StreamCard(
     isCurrent: Boolean = false,
     currentLabel: String? = null,
     outlined: Boolean = false,
+    preloadItem: PreloadItem? = null,
+    onPreloadClick: (() -> Unit)? = null,
+    originalLanguage: String? = LocalMediaOriginalLanguage.current,
 ) {
     val partyLabel = if (isCurrent) null else LocalStreamHighlight.current(stream)
     val cardShape = RoundedCornerShape(12.dp)
@@ -87,6 +92,9 @@ internal fun StreamCard(
     val labelBadges = stream.badges.filter { it.isLabelBadge() }
     val hasBadges = badgeImages.isNotEmpty() || labelBadges.isNotEmpty() ||
         (showFileSizeBadges && stream.behaviorHints.videoSize != null)
+    val languageInfo = remember(stream, originalLanguage) {
+        parseStreamLanguages(stream = stream, originalLanguage = originalLanguage)
+    }
     var cardPositionInRoot by remember { mutableStateOf(Offset.Zero) }
     Row(
         modifier = modifier
@@ -188,6 +196,11 @@ internal fun StreamCard(
                 )
             }
 
+            if (languageInfo.hasAnyInfo) {
+                Spacer(modifier = Modifier.height(6.dp))
+                StreamLanguageBadgesRow(info = languageInfo)
+            }
+
             if (hasBadges && badgePlacement == StreamBadgePlacement.BOTTOM) {
                 Spacer(modifier = Modifier.height(5.dp))
                 StreamCardBadgeRow(
@@ -197,6 +210,14 @@ internal fun StreamCard(
                     showFileSizeBadges = showFileSizeBadges,
                 )
             }
+        }
+
+        if (onPreloadClick != null) {
+            Spacer(modifier = Modifier.width(10.dp))
+            StreamCardPreloadAction(
+                preloadItem = preloadItem,
+                onClick = onPreloadClick,
+            )
         }
 
         if (showAddonLogo) {

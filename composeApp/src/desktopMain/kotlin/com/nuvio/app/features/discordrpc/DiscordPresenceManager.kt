@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal class DiscordDisconnected : Exception()
 
@@ -46,21 +48,37 @@ internal object DiscordPresenceManager {
     private val log = Logger.withTag("DiscordPresenceManager")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val client = DiscordIpcClient(DiscordConfig.CLIENT_ID)
+    private var collectorJob: Job? = null
     private var syncJob: Job? = null
     private var lastActivity: DiscordActivity? = null
 
     fun start() {
         if (DiscordConfig.CLIENT_ID.isBlank()) return
         DiscordRichPresenceRepository.ensureLoaded()
-        scope.launch {
+        collectorJob?.cancel()
+        collectorJob = scope.launch {
             DiscordRichPresenceRepository.enabled.collectLatest { enabled ->
                 if (enabled) startSync() else stopSync()
             }
         }
     }
 
-    fun shutdown() {
-        runBlocking { stopSync() }
+    fun shutdown(timeoutMs: Long = 500L) {
+        collectorJob?.cancel()
+        collectorJob = null
+        syncJob?.cancel()
+        syncJob = null
+        runBlocking {
+            withTimeoutOrNull(timeoutMs) {
+                withContext(Dispatchers.IO) {
+                    if (lastActivity != null) {
+                        runCatching { client.setActivity(null) }
+                    }
+                    lastActivity = null
+                    runCatching { client.disconnect() }
+                }
+            }
+        }
     }
 
     private suspend fun startSync() {

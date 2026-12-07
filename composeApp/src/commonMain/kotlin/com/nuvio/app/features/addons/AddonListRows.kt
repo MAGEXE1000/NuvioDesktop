@@ -12,6 +12,7 @@ import kotlin.math.abs
 
 internal const val ADDON_ROW_KEY_PREFIX = "addon-row:"
 internal const val BUILT_IN_USENET_ROW_KEY = "addon-row-built-in-usenet"
+private const val MARKETPLACE_ROW_KEY_PREFIX = "marketplace-row:"
 
 internal sealed interface AddonListRow {
     val reorderKey: String
@@ -24,6 +25,11 @@ internal sealed interface AddonListRow {
     data class BuiltInUsenet(val sources: UsenetSourceConfiguration) : AddonListRow {
         override val reorderKey: String
             get() = BUILT_IN_USENET_ROW_KEY
+    }
+
+    data class Marketplace(val item: MarketplaceAddon) : AddonListRow {
+        override val reorderKey: String
+            get() = MARKETPLACE_ROW_KEY_PREFIX + item.manifestUrl
     }
 }
 
@@ -45,6 +51,12 @@ internal fun rememberAddonListRows(): List<AddonListRow> {
         AddonRepository.initialize()
     }
     val uiState by AddonRepository.uiState.collectAsStateWithLifecycle()
+    val marketplaceState by AddonMarketplaceRepository.uiState.collectAsStateWithLifecycle()
+    LaunchedEffect(marketplaceState.activeTab) {
+        if (marketplaceState.activeTab == AddonsPageTab.Marketplace) {
+            AddonMarketplaceRepository.ensureLoaded()
+        }
+    }
     val usenetSources: UsenetSourceConfiguration? = if (UsenetRepository.isSupported) {
         val usenetState by remember {
             UsenetRepository.ensureLoaded()
@@ -54,7 +66,26 @@ internal fun rememberAddonListRows(): List<AddonListRow> {
     } else {
         null
     }
-    return remember(uiState.addons, usenetSources) { buildAddonListRows(uiState.addons, usenetSources) }
+    return remember(
+        uiState.addons,
+        usenetSources,
+        marketplaceState.activeTab,
+        marketplaceState.allItems,
+        marketplaceState.searchQuery,
+        marketplaceState.selectedCategory,
+        marketplaceState.sort,
+    ) {
+        if (marketplaceState.activeTab == AddonsPageTab.Marketplace) {
+            filterAndSortMarketplaceAddons(
+                items = marketplaceState.allItems,
+                query = marketplaceState.searchQuery,
+                category = marketplaceState.selectedCategory,
+                sort = marketplaceState.sort,
+            ).map { item -> AddonListRow.Marketplace(item) }
+        } else {
+            buildAddonListRows(uiState.addons, usenetSources)
+        }
+    }
 }
 
 internal fun isAddonListRowKey(key: String): Boolean =

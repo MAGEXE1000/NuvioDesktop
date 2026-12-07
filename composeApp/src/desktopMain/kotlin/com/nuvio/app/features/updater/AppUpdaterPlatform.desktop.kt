@@ -1,8 +1,12 @@
 package com.nuvio.app.features.updater
 
+import com.nuvio.app.DesktopSingleInstanceManager
 import com.nuvio.app.core.build.AppVersionConfig
 import com.nuvio.app.core.storage.DesktopStorage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import nuvio.composeapp.generated.resources.Res
@@ -11,12 +15,15 @@ import nuvio.composeapp.generated.resources.updates_download_failed_http
 import nuvio.composeapp.generated.resources.updates_downloaded_file_missing
 import nuvio.composeapp.generated.resources.updates_empty_download_body
 import org.jetbrains.compose.resources.getString
+import java.awt.Desktop
+import java.awt.Window
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -27,9 +34,12 @@ import kotlin.system.exitProcess
 private const val desktopUpdaterPreferencesName = "nuvio_updater"
 private const val ignoredTagKey = "ignored_release_tag"
 private const val updateChannelKey = "update_channel"
+private const val customReleaseRepoKey = "custom_release_repo"
+private const val autoCheckEnabledKey = "auto_check_enabled"
+private const val downloadBufferBytes = 64 * 1024
 
 private val desktopUpdaterHttpClient: HttpClient = HttpClient.newBuilder()
-    .connectTimeout(Duration.ofSeconds(60))
+    .connectTimeout(Duration.ofSeconds(30))
     .followRedirects(HttpClient.Redirect.NORMAL)
     .build()
 
@@ -46,22 +56,104 @@ actual object AppUpdaterPlatform {
         if (currentOs == DesktopUpdaterOs.LINUX) detectLinuxInstallMethod() else LinuxInstallMethod.UNKNOWN
     }
 
+    // Windows ships both an MSI installer and a Portable ZIP archive. Detecting
+    // the running mode once drives both asset selection and the update mechanism.
+    private val windowsInstallMode: WindowsInstallMode by lazy {
+        if (currentOs == DesktopUpdaterOs.WINDOWS) detectWindowsInstallMode() else WindowsInstallMode.MSI
+    }
+
+    private val defaultRepoSlug: GitHubRepoSlug by lazy {
+        val sidecar = if (currentOs == DesktopUpdaterOs.WINDOWS) {
+            readSidecarUpdaterRepo(detectWindowsAppDirectory())
+        } else {
+            null
+        }
+        resolveDesktopDefaultRepoSlug(
+            systemProperty = System.getProperty(UPDATER_REPO_SYS_PROP),
+            envVar = System.getenv(UPDATER_REPO_ENV_VAR),
+            sidecarFileContent = sidecar,
+        )
+    }
+
+    private val desktopExtras = object : DesktopUpdaterExtras {
+        override val defaultRepoSlug: String
+            get() = this@AppUpdaterPlatform.defaultRepoSlug.fullName
+
+        override val installInfo: DesktopUpdaterInstallInfo
+            get() = when (currentOs) {
+                DesktopUpdaterOs.WINDOWS -> windowsInstallMode.toInstallInfo()
+                DesktopUpdaterOs.MACOS -> DesktopUpdaterInstallInfo(
+                    modeLabel = "macOS Package (DMG)",
+                    assetHint = "Downloads macOS installer package.",
+                    isPortable = false,
+                )
+                DesktopUpdaterOs.LINUX -> DesktopUpdaterInstallInfo(
+                    modeLabel = "Linux (${linuxInstallMethod.name})",
+                    assetHint = "Downloads matching Linux package.",
+                    isPortable = linuxInstallMethod == LinuxInstallMethod.APP_IMAGE,
+                )
+                DesktopUpdaterOs.UNKNOWN -> DesktopUpdaterInstallInfo(
+                    modeLabel = "Desktop",
+                    assetHint = "Checks GitHub Releases for updates.",
+                    isPortable = false,
+                )
+            }
+
+        override fun getCustomReleaseRepo(): String? =
+            parseGitHubRepoSlug(store.getString(customReleaseRepoKey))?.fullName
+
+        override fun setCustomReleaseRepo(repoSlug: String?) {
+            val normalized = parseGitHubRepoSlug(repoSlug)?.fullName
+            store.putString(customReleaseRepoKey, normalized)
+        }
+
+        override fun getAutoCheckEnabled(): Boolean =
+            store.getBoolean(autoCheckEnabledKey) ?: true
+
+        override fun setAutoCheckEnabled(enabled: Boolean) {
+            store.putBoolean(autoCheckEnabledKey, enabled)
+        }
+
+        override suspend fun downloadAndVerifyUpdateAsset(
+            assetUrl: String,
+            assetName: String,
+            checksumUrl: String?,
+            checksumAssetName: String?,
+            onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
+            onVerifying: () -> Unit,
+        ): Result<String> = downloadUpdateAssetInternal(
+            assetUrl = assetUrl,
+            assetName = assetName,
+            checksumUrl = checksumUrl,
+            checksumAssetName = checksumAssetName,
+            onProgress = onProgress,
+            onVerifying = onVerifying,
+        )
+
+        override fun openExternalUrl(url: String): Boolean = openDesktopExternalUrl(url, currentOs)
+    }
+
+    init {
+        DesktopUpdaterExtrasRegistry.current = desktopExtras
+    }
+
     // A Flatpak cannot install anything for itself: the sandbox has no write
     // access to /app and the manifest grants no talk-name for the host Flatpak
     // service, so the update belongs to the user's store, not to this dialog.
     actual val isSupported: Boolean
         get() = currentOs != DesktopUpdaterOs.UNKNOWN && linuxInstallMethod != LinuxInstallMethod.FLATPAK
 
-    actual val releaseSource: AppUpdateReleaseSource = AppUpdateReleaseSource(
-        owner = "NuvioMedia",
-        repo = "NuvioDesktop",
-        channelBranch = null,
-        includePrereleases = true,
-        userAgent = "NuvioDesktop",
-    )
+    actual val releaseSource: AppUpdateReleaseSource
+        get() = resolveEffectiveDesktopReleaseSource(
+            customRepoSlug = store.getString(customReleaseRepoKey),
+            defaultRepoSlug = defaultRepoSlug,
+        )
 
     actual val assetSelector: AppUpdateAssetSelector
-        get() = currentOs.assetSelector(linuxInstallMethod)
+        get() = currentOs.assetSelector(
+            linuxInstallMethod = linuxInstallMethod,
+            windowsInstallMode = windowsInstallMode,
+        )
 
     actual val currentVersionName: String = AppVersionConfig.DESKTOP_VERSION_NAME
 
@@ -87,19 +179,42 @@ actual object AppUpdaterPlatform {
         assetUrl: String,
         assetName: String,
         onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
+    ): Result<String> = downloadUpdateAssetInternal(
+        assetUrl = assetUrl,
+        assetName = assetName,
+        checksumUrl = null,
+        checksumAssetName = null,
+        onProgress = onProgress,
+        onVerifying = {},
+    )
+
+    private suspend fun downloadUpdateAssetInternal(
+        assetUrl: String,
+        assetName: String,
+        checksumUrl: String?,
+        checksumAssetName: String?,
+        onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
+        onVerifying: () -> Unit,
     ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            clearDir(updatesDir())
-            val safeName = assetName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            val destination = File(updatesDir(), safeName)
-            val tempFile = File(updatesDir(), "$safeName.part")
+        val dir = updatesDir()
+        val safeName = assetName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val destination = File(dir, safeName)
+        val tempFile = File(dir, "$safeName.part")
+        try {
+            currentCoroutineContext().ensureActive()
+            clearDir(dir)
 
             val request = HttpRequest.newBuilder()
                 .uri(URI(assetUrl))
+                .header("User-Agent", releaseSource.userAgent)
+                .header("Accept", "application/octet-stream")
+                .timeout(Duration.ofMinutes(15))
                 .GET()
                 .build()
             val response = desktopUpdaterHttpClient.send(request, HttpResponse.BodyHandlers.ofInputStream())
+            currentCoroutineContext().ensureActive()
             if (response.statusCode() !in 200..299) {
+                runCatching { response.body()?.close() }
                 error(runBlocking { getString(Res.string.updates_download_failed_http, response.statusCode()) })
             }
 
@@ -107,33 +222,90 @@ actual object AppUpdaterPlatform {
                 ?.toLongOrNull()
                 ?.takeIf { it > 0L }
             var downloadedBytes = 0L
-            try {
-                response.body()?.use { input ->
-                    FileOutputStream(tempFile).use { output ->
-                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            downloadedBytes += read.toLong()
-                            onProgress(downloadedBytes, totalBytes)
-                        }
-                        output.flush()
+
+            response.body()?.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    val buffer = ByteArray(downloadBufferBytes)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                        downloadedBytes += read.toLong()
+                        onProgress(downloadedBytes, totalBytes)
                     }
-                } ?: error(runBlocking { getString(Res.string.updates_empty_download_body) })
-
-                if (totalBytes != null && downloadedBytes != totalBytes) {
-                    error(runBlocking { getString(Res.string.updates_download_failed) })
+                    output.flush()
                 }
+            } ?: error(runBlocking { getString(Res.string.updates_empty_download_body) })
 
-                if (!tempFile.renameTo(destination)) {
-                    tempFile.copyTo(destination, overwrite = true)
-                    tempFile.delete()
+            currentCoroutineContext().ensureActive()
+            if (totalBytes != null && downloadedBytes != totalBytes) {
+                error(runBlocking { getString(Res.string.updates_download_failed) })
+            }
+
+            if (!tempFile.renameTo(destination)) {
+                tempFile.copyTo(destination, overwrite = true)
+                tempFile.delete()
+            }
+
+            if (!checksumUrl.isNullOrBlank()) {
+                currentCoroutineContext().ensureActive()
+                onVerifying()
+                verifyDownloadedChecksum(
+                    file = destination,
+                    assetName = assetName,
+                    checksumUrl = checksumUrl,
+                    checksumAssetName = checksumAssetName,
+                )
+            }
+
+            Result.success(destination.absolutePath)
+        } catch (cancelled: CancellationException) {
+            runCatching { if (tempFile.exists()) tempFile.delete() }
+            runCatching { if (destination.exists()) destination.delete() }
+            throw cancelled
+        } catch (t: Throwable) {
+            runCatching { if (tempFile.exists()) tempFile.delete() }
+            runCatching { if (destination.exists()) destination.delete() }
+            Result.failure(t)
+        }
+    }
+
+    private fun verifyDownloadedChecksum(
+        file: File,
+        assetName: String,
+        checksumUrl: String,
+        checksumAssetName: String?,
+    ) {
+        val request = HttpRequest.newBuilder()
+            .uri(URI(checksumUrl))
+            .header("User-Agent", releaseSource.userAgent)
+            .timeout(Duration.ofSeconds(30))
+            .GET()
+            .build()
+        val response = desktopUpdaterHttpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+        if (response.statusCode() !in 200..299) {
+            error("Failed to download SHA-256 checksums (HTTP ${response.statusCode()}).")
+        }
+
+        val isPerAssetChecksum = checksumAssetName != null &&
+            checksumAssetName.startsWith(assetName, ignoreCase = true)
+        when (
+            val verification = verifyFileSha256(
+                file = file,
+                checksumsContent = response.body().orEmpty(),
+                assetName = assetName,
+                allowBareHash = isPerAssetChecksum,
+            )
+        ) {
+            is Sha256VerificationResult.Verified -> Unit
+            is Sha256VerificationResult.Mismatch -> error(
+                "SHA-256 checksum mismatch for $assetName (expected ${verification.expected.take(12)}…, got ${verification.actual.take(12)}…).",
+            )
+            Sha256VerificationResult.MissingEntry -> {
+                if (isPerAssetChecksum) {
+                    error("SHA-256 checksum file $checksumAssetName did not contain a valid digest for $assetName.")
                 }
-                destination.absolutePath
-            } catch (t: Throwable) {
-                if (tempFile.exists()) tempFile.delete()
-                throw t
             }
         }
     }
@@ -162,26 +334,101 @@ actual object AppUpdaterPlatform {
     }
 
     private fun launchInstaller(updateFile: File) {
-        val command = when (currentOs) {
-            DesktopUpdaterOs.WINDOWS -> windowsInstallerCommand(updateFile)
-            DesktopUpdaterOs.MACOS -> listOf("open", updateFile.absolutePath)
-            DesktopUpdaterOs.LINUX -> linuxInstallerCommand(
-                method = linuxInstallMethod,
-                updateFile = updateFile,
-                appImagePath = System.getenv(appImageEnvName),
-                currentPid = ProcessHandle.current().pid(),
-            )
+        when (currentOs) {
+            DesktopUpdaterOs.WINDOWS -> launchWindowsInstaller(updateFile)
+            DesktopUpdaterOs.MACOS -> ProcessBuilder("open", updateFile.absolutePath).start()
+            DesktopUpdaterOs.LINUX -> {
+                val command = linuxInstallerCommand(
+                    method = linuxInstallMethod,
+                    updateFile = updateFile,
+                    appImagePath = System.getenv(appImageEnvName),
+                    currentPid = ProcessHandle.current().pid(),
+                )
+                ProcessBuilder(command).start()
+            }
             DesktopUpdaterOs.UNKNOWN -> error("Desktop updates are not supported on this operating system.")
         }
-        ProcessBuilder(command).start()
+    }
+
+    private fun launchWindowsInstaller(updateFile: File) {
+        val updatesDirectory = updatesDir()
+        if (updateFile.extension.equals("zip", ignoreCase = true)) {
+            val portableAppDir = detectWindowsAppDirectory()
+                ?: error("Could not locate the running portable Nuvio folder to apply this update.")
+            val prepared = prepareWindowsPortableUpdate(
+                zipFile = updateFile,
+                portableAppDir = portableAppDir,
+                updatesDir = updatesDirectory,
+                waitPids = collectWindowsPidsToWait(portableAppDir),
+            )
+            ProcessBuilder(prepared.command)
+                .directory(prepared.workingDir)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
+            return
+        }
+
+        ProcessBuilder(windowsInstallerCommand(updateFile))
+            .directory(updatesDirectory)
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
     }
 
     private fun scheduleAppExit() {
         thread(name = "nuvio-updater-exit", isDaemon = true) {
-            Thread.sleep(500)
+            runCatching { Thread.sleep(350L) }
+            runCatching {
+                Window.getWindows().forEach { openWindow ->
+                    runCatching {
+                        openWindow.isVisible = false
+                        openWindow.dispose()
+                    }
+                }
+            }
+            runCatching { DesktopSingleInstanceManager.release() }
+            thread(name = "nuvio-updater-halt-watchdog", isDaemon = true) {
+                runCatching { Thread.sleep(2_500L) }
+                Runtime.getRuntime().halt(0)
+            }
             exitProcess(0)
         }
     }
+}
+
+private fun openDesktopExternalUrl(url: String, os: DesktopUpdaterOs): Boolean {
+    val trimmed = url.trim()
+    if (!trimmed.startsWith("https://", ignoreCase = true) &&
+        !trimmed.startsWith("http://", ignoreCase = true)
+    ) {
+        return false
+    }
+    if (runCatching {
+            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
+                Desktop.getDesktop().browse(URI(trimmed))
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+    ) {
+        return true
+    }
+
+    return runCatching {
+        val command = when (os) {
+            DesktopUpdaterOs.WINDOWS -> listOf("rundll32.exe", "url.dll,FileProtocolHandler", trimmed)
+            DesktopUpdaterOs.MACOS -> listOf("open", trimmed)
+            DesktopUpdaterOs.LINUX -> listOf("xdg-open", trimmed)
+            DesktopUpdaterOs.UNKNOWN -> return@runCatching false
+        }
+        ProcessBuilder(command)
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+        true
+    }.getOrDefault(false)
 }
 
 private enum class DesktopUpdaterOs {
@@ -190,23 +437,28 @@ private enum class DesktopUpdaterOs {
     LINUX,
     UNKNOWN;
 
-    fun assetSelector(linuxInstallMethod: LinuxInstallMethod): AppUpdateAssetSelector {
+    fun assetSelector(
+        linuxInstallMethod: LinuxInstallMethod,
+        windowsInstallMode: WindowsInstallMode,
+    ): AppUpdateAssetSelector {
         val archFragments = desktopArchitectureFragments()
         return when (this) {
-            WINDOWS -> AppUpdateAssetSelector(
-                fileExtensions = listOf(".msi", ".exe"),
-                preferredNameFragments = archFragments + listOf("windows", "win"),
-                fallbackNameFragments = listOf("universal", "all"),
+            WINDOWS -> windowsAssetSelector(
+                mode = windowsInstallMode,
+                archFragments = archFragments,
+                excludedArchFragments = windowsExcludedArchitectureFragments(),
             )
             MACOS -> AppUpdateAssetSelector(
                 fileExtensions = listOf(".dmg", ".pkg"),
                 preferredNameFragments = archFragments + listOf("macos", "mac", "darwin"),
                 fallbackNameFragments = listOf("universal", "all"),
+                allowReleasePageFallback = true,
             )
             LINUX -> AppUpdateAssetSelector(
                 fileExtensions = linuxUpdateFileExtensions(linuxInstallMethod),
                 preferredNameFragments = archFragments + listOf("linux"),
                 fallbackNameFragments = listOf("universal", "all"),
+                allowReleasePageFallback = true,
             )
             UNKNOWN -> AppUpdateAssetSelector(fileExtensions = emptyList())
         }
@@ -233,14 +485,6 @@ private fun desktopArchitectureFragments(): List<String> {
         arch.contains("64") -> listOf("x64", "x86_64", "amd64")
         else -> emptyList()
     }
-}
-
-internal fun windowsInstallerCommand(updateFile: File): List<String> {
-    if (!updateFile.extension.equals("msi", ignoreCase = true)) {
-        return listOf(updateFile.absolutePath)
-    }
-
-    return listOf("msiexec", "/i", updateFile.absolutePath)
 }
 
 internal enum class LinuxInstallMethod {

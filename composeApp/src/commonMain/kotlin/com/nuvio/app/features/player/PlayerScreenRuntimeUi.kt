@@ -171,22 +171,19 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
         playbackSnapshot.isLoading &&
         p2pStats != null &&
         !p2pSettingsUiState.hideTorrentStats
-    val p2pRebufferMessage = when {
-        !showP2pRebufferStats -> null
-        else -> {
-            val bufferedSeconds = ((playbackSnapshot.bufferedPositionMs - playbackSnapshot.positionMs) / 1000L)
-                .coerceAtLeast(0L)
-            "${bufferedSeconds}s buffered · ${p2pPeerInfo.orEmpty()} · ${p2pDownloadSpeed.orEmpty()}"
-        }
+    val p2pRebufferIndicator = if (showP2pRebufferStats) {
+        computeP2pRebufferIndicator(
+            positionMs = playbackSnapshot.positionMs,
+            ramBufferedPositionMs = playbackSnapshot.ramBufferedPositionMs,
+            isSeeking = playbackSnapshot.isSeeking,
+            peerInfo = p2pPeerInfo,
+            downloadSpeed = p2pDownloadSpeed,
+        )
+    } else {
+        null
     }
-    val p2pRebufferProgress = when {
-        !showP2pRebufferStats -> null
-        else -> {
-            val bufferedSeconds = ((playbackSnapshot.bufferedPositionMs - playbackSnapshot.positionMs) / 1000f)
-                .coerceAtLeast(0f)
-            (bufferedSeconds / 10f).coerceIn(0f, 1f)
-        }
-    }
+    val p2pRebufferMessage = p2pRebufferIndicator?.first
+    val p2pRebufferProgress = p2pRebufferIndicator?.second
     val playerSurfaceSourceUrl = if (isP2pPlaybackActive) p2pResolvedSourceUrl else activeSourceUrl
     val initialPositionRequestKey = currentInitialPositionRequestKey()
     val currentPlayerSurfaceSource = playerSurfaceSourceUrl?.let { sourceUrl ->
@@ -529,6 +526,8 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
             )
         } else null,
         openingProgress = p2pInitialLoadingProgress,
+        rebufferMessage = p2pRebufferMessage,
+        rebufferProgress = p2pRebufferProgress,
         skipPromptVisible = nativeSkipInterval != null && !playerControlsLocked,
         skipPromptLabel = if (nativeSkipAction?.skipsToPostCredits == true) {
             stringResource(Res.string.player_skip_to_post_credits)

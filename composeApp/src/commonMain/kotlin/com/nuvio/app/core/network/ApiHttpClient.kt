@@ -18,7 +18,7 @@ internal suspend fun readBoundedResponseBody(
     val chunks = mutableListOf<ByteArray>()
     var total = 0
     while (true) {
-        val buffer = ByteArray(minOf(8_192, maxBytes - total + 1))
+        val buffer = ByteArray(minOf(32_768, maxBytes - total + 1))
         val count = channel.readAvailable(buffer, 0, buffer.size)
         if (count == -1) break
         if (count == 0) continue

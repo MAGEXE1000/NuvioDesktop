@@ -18,11 +18,13 @@ import com.nuvio.app.features.streams.StreamAutoPlaySource
 import com.nuvio.app.features.streams.StreamItem
 import com.nuvio.app.features.usenet.UsenetPlayback
 import com.nuvio.app.features.watching.domain.isShortPlaceholderDuration
+import com.nuvio.app.isDesktop
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -31,10 +33,14 @@ internal fun PlayerScreenRuntime.isAtNextEpisodeThreshold(): Boolean {
         !initialSeekApplied || isScrubbingTimeline || errorMessage != null ||
         isShortPlaceholderDuration(playbackSnapshot.durationMs)
     ) return false
-    // Preload: trigger source fetch before the button appears
+    // Preload: trigger source fetch and lightweight stream pre-warming before Next Episode appears
     if (playerSettingsUiState.preloadNextEpisodeSources && !nextEpisodePreloadTriggered && nextEpisodeInfo != null && !isNetworkOffline()) {
-        val preloadLeadMs = maxOf(playerSettingsUiState.streamAutoPlayTimeoutSeconds.toLong() * 1_000L, 10_000L)
-            .coerceAtMost(30_000L)
+        val preloadLeadMs = if (isDesktop) {
+            90_000L
+        } else {
+            maxOf(playerSettingsUiState.streamAutoPlayTimeoutSeconds.toLong() * 1_000L, 10_000L)
+                .coerceAtMost(30_000L)
+        }
         val shouldPreloadByCard = PlayerNextEpisodeRules.shouldShowNextEpisodeCard(
             positionMs = playbackSnapshot.positionMs + preloadLeadMs,
             durationMs = playbackSnapshot.durationMs,
@@ -352,6 +358,48 @@ internal fun PlayerScreenRuntime.preloadNextEpisodeSources() {
             season = nextEp.season,
             episode = nextEp.episode
         )
+        val prewarmer = NextEpisodePrewarmerRegistry.prewarmer ?: return@launch
+        if (isNetworkOffline()) return@launch
+        val settings = playerSettingsUiState
+        val installedAddonNames = AddonRepository.uiState.value.addons
+            .enabledAddons()
+            .map { it.displayTitle }
+            .toSet() + UsenetPlayback.autoPlayAddonNames()
+        val debridSettings = DebridSettingsRepository.snapshot()
+        val effectiveMode = if (settings.streamAutoPlayMode == StreamAutoPlayMode.MANUAL) {
+            StreamAutoPlayMode.FIRST_STREAM
+        } else {
+            settings.streamAutoPlayMode
+        }
+        val preferredBingeGroup = if (settings.streamAutoPlayPreferBingeGroup) currentStreamBingeGroup else null
+        val candidate = withTimeoutOrNull(20_000L) {
+            var picked: StreamItem? = null
+            PlayerStreamsRepository.episodeStreamsState.first { state ->
+                val streams = state.groups.flatMap { it.streams }
+                val isLoading = state.isAnyLoading || state.groups.any { it.isLoading }
+                picked = StreamAutoPlaySelector.selectAutoPlayStream(
+                    streams = streams,
+                    mode = effectiveMode,
+                    regexPattern = if (settings.streamAutoPlayMode == StreamAutoPlayMode.MANUAL) "" else settings.streamAutoPlayRegex,
+                    source = if (settings.streamAutoPlayMode == StreamAutoPlayMode.MANUAL) StreamAutoPlaySource.ALL_SOURCES else settings.streamAutoPlaySource,
+                    installedAddonNames = installedAddonNames,
+                    selectedAddons = settings.streamAutoPlaySelectedAddons,
+                    selectedPlugins = settings.streamAutoPlaySelectedPlugins,
+                    preferredBingeGroup = preferredBingeGroup,
+                    preferBingeGroupInSelection = settings.streamAutoPlayPreferBingeGroup,
+                    bingeGroupOnly = false,
+                    debridEnabled = debridSettings.canResolvePlayableLinks,
+                    activeResolverProviderId = debridSettings.activeResolverProviderId,
+                )
+                val bingeMatched = preferredBingeGroup != null &&
+                    picked?.behaviorHints?.bingeGroup == preferredBingeGroup
+                (picked != null && (preferredBingeGroup == null || bingeMatched || !isLoading)) || !isLoading
+            }
+            picked
+        }
+        if (candidate != null) {
+            prewarmer.prewarm(candidate)
+        }
     }
 }
 

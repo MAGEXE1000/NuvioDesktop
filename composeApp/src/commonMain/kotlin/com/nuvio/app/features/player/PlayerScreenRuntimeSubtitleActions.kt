@@ -7,6 +7,33 @@ import com.nuvio.app.features.autosync.AutoSyncPlayerController
 import com.nuvio.app.features.streams.StreamLinkCacheRepository
 import kotlinx.coroutines.launch
 
+internal fun isLocalLoopbackHttpUrl(url: String?): Boolean {
+    val trimmed = url?.trim()?.lowercase() ?: return false
+    val afterScheme = when {
+        trimmed.startsWith("http://") -> trimmed.removePrefix("http://")
+        trimmed.startsWith("https://") -> trimmed.removePrefix("https://")
+        else -> return false
+    }
+    val authority = afterScheme.substringBefore('/')
+    val host = if (authority.startsWith("[")) {
+        authority.substringAfter('[').substringBefore(']')
+    } else {
+        authority.substringBefore(':')
+    }
+    return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+internal fun shouldDeferLocalLoopbackStartupProbe(
+    sourceUrl: String?,
+    initialLoadCompleted: Boolean,
+    isLoading: Boolean,
+    positionMs: Long,
+): Boolean {
+    if (!isLocalLoopbackHttpUrl(sourceUrl)) return false
+    if (initialLoadCompleted) return false
+    return isLoading || positionMs <= 0L
+}
+
 internal fun PlayerScreenRuntime.fetchAddonSubtitlesForActiveItem() {
     if (activeSourceUrl.startsWith("file:") && externalSubtitles.isNotEmpty()) {
         SubtitleRepository.clear()

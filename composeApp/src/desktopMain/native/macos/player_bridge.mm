@@ -3933,3 +3933,55 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setSubtitleAppeara
                                      shadowBlur:(double)shadowBlur];
     });
 }
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setStreamingFriendlyMode(
+    JNIEnv * /* env */,
+    jobject /* bridge */,
+    jboolean /* enabled */
+) {
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setComposeVideoMode(
+    JNIEnv * /* env */,
+    jobject /* bridge */,
+    jlong /* handle */,
+    jboolean /* enabled */
+) {
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setCaptureTargetSize(
+    JNIEnv * /* env */,
+    jobject /* bridge */,
+    jlong /* handle */,
+    jint /* width */,
+    jint /* height */
+) {
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_copyCaptureFrame(
+    JNIEnv * /* env */,
+    jobject /* bridge */,
+    jlong /* handle */,
+    jlong /* lastSeq */,
+    jlong /* dstAddress */,
+    jint /* dstWidth */,
+    jint /* dstHeight */,
+    jlongArray /* outMeta */
+) {
+    return 0;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_nativeWaitForCaptureFrame(
+    JNIEnv * /* env */,
+    jobject /* bridge */,
+    jlong /* handle */,
+    jlong /* lastSeq */,
+    jint /* timeoutMs */
+) {
+    return 0;
+}

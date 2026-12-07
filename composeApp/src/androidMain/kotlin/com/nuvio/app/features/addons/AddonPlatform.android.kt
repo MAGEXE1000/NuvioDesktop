@@ -2,6 +2,8 @@ package com.nuvio.app.features.addons
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
 import com.nuvio.app.core.build.AppVersionConfig
 import com.nuvio.app.core.diagnostics.SentryNetworkBreadcrumbInterceptor
 import com.nuvio.app.core.network.API_RESPONSE_MAX_BYTES
@@ -345,3 +347,21 @@ actual suspend fun httpRequestRaw(
             cancelHandle?.dispose()
         }
     }
+
+internal actual fun openAddonConfigurator(
+    url: String,
+    title: String,
+    onInstallUrlCaptured: (String) -> Unit,
+): Boolean = false
+
+internal actual fun isEmbeddedAddonConfiguratorSupported(): Boolean = false
+
+@Composable
+internal actual fun EmbeddedAddonWebView(
+    url: String,
+    controller: EmbeddedAddonWebViewController,
+    onInstallUrlCaptured: (String) -> Unit,
+    onNavigationStateChanged: (isLoading: Boolean, canGoBack: Boolean, currentUrl: String) -> Unit,
+    onClosed: () -> Unit,
+    modifier: Modifier,
+) = Unit

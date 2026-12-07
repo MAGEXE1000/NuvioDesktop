@@ -38,3 +38,10 @@ iosApp/Configuration/DeviceSigning.local.json
 
 # Local MPVKit iOS build environment (sparse APFS image, see MPVKit docs)
 .mpvkit-build.sparseimage
+
+# Rust build outputs & local release staging
+native-rust/**/target/
+tizenApp/dist/
+tizenApp/dist-wgt/
+releases/
+!scripts/publish-release.ps1

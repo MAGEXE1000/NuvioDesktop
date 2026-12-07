@@ -77,8 +77,17 @@ internal object VersionUtils {
     }
 
     // Desktop historically compares numeric version components and falls back to
-    // treating a changed, non-empty release label as a new release.
+    // treating a changed, non-empty release label as a new release. When both
+    // versions are valid SemVer (including prerelease tags like 1.1.42-beta.1),
+    // use exact SemVer precedence so promotions (beta -> stable) and prerelease
+    // ordering work accurately instead of misreading prerelease numbers as a 4th segment.
     fun isRemoteNewerLegacy(remote: String?, local: String?): Boolean {
+        val remoteSemver = parse(remote)
+        val localSemver = parse(local)
+        if (remoteSemver != null && localSemver != null) {
+            return remoteSemver > localSemver
+        }
+
         val remoteParts = parseLegacyVersionParts(remote)
         val localParts = parseLegacyVersionParts(local)
 

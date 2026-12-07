@@ -29,21 +29,30 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
+import com.nuvio.app.core.nativeopt.WindowsRustCore
 import com.nuvio.app.core.ui.AppPresenceState
 import com.nuvio.app.core.ui.LocalNuvioPlatformDensity
 import com.nuvio.app.core.ui.PresenceSnapshot
+import com.nuvio.app.features.player.desktop.DesktopComposeVideoSurface
 import com.nuvio.app.features.player.desktop.DesktopHostOs
+import com.nuvio.app.features.player.desktop.DesktopInlinePlayerOverlay
+import com.nuvio.app.features.player.desktop.DesktopNativePlayerOverlay
 import com.nuvio.app.features.player.desktop.DesktopPlayerPictureInPicture
+import com.nuvio.app.features.player.desktop.NativePlayerBridge
 import com.nuvio.app.features.player.desktop.NativePlayerController
 import com.nuvio.app.features.player.desktop.NativePlayerHost
 import com.nuvio.app.features.player.desktop.desktopFullscreenChanges
 import com.nuvio.app.features.audiosync.createDesktopAudioSyncFallback
 import com.nuvio.app.features.autosync.AutoSyncMpvCoordinator
 import com.nuvio.app.features.autosync.DesktopAutoSyncMpvPlatform
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
 actual fun PlatformPlayerSurface(
@@ -133,6 +142,23 @@ private fun NativePlayerSurface(
     onError: (String?) -> Unit,
 ) {
     val platformDensity = LocalNuvioPlatformDensity.current
+    LaunchedEffect(sourceUrl) {
+        runCatching {
+            SingletonImageLoader.get(PlatformContext.INSTANCE).memoryCache?.clear()
+        }
+        delay(4_000L)
+        runCatching { System.gc() }
+        withContext(Dispatchers.IO) {
+            WindowsRustCore.trimWorkingSet()
+        }
+    }
+    DisposableEffect(Unit) {
+        WindowsRustCore.setPlaybackQos(true)
+        onDispose {
+            WindowsRustCore.setPlaybackQos(false)
+            WindowsRustCore.trimWorkingSet()
+        }
+    }
     val host = remember { NativePlayerHost() }
     val controller = remember(host) { NativePlayerController(host) }
     val hostFirstPaintComplete = remember { mutableStateOf(false) }
@@ -140,13 +166,16 @@ private fun NativePlayerSurface(
     val playbackHeaders = remember(sourceHeaders) { sanitizePlaybackHeaders(sourceHeaders) }
     val latestExternalSubtitles = rememberUpdatedState(externalSubtitles)
     val autoSyncScope = rememberCoroutineScope()
-    val autoSyncCoordinator = remember(sourceUrl, playbackHeaders, autoSyncScope) {
+    val localLoopbackStartupReady = remember(sourceUrl) { CompletableDeferred<Unit>() }
+    val latestLocalLoopbackStartupReady = rememberUpdatedState(localLoopbackStartupReady)
+    val autoSyncCoordinator = remember(sourceUrl, playbackHeaders, autoSyncScope, localLoopbackStartupReady) {
         val subtitleHeaders: (String) -> Map<String, String> = { subtitleUrl ->
             latestExternalSubtitles.value
                 .firstOrNull { it.url == subtitleUrl }
                 ?.headers
                 .orEmpty()
         }
+        val deferForLocalLoopback = isLocalLoopbackHttpUrl(sourceUrl)
         AutoSyncMpvCoordinator(
             scope = autoSyncScope,
             sourceUrl = sourceUrl,
@@ -162,6 +191,15 @@ private fun NativePlayerSurface(
                     sourceHeaders = playbackHeaders,
                     getSubtitleHeaders = subtitleHeaders,
                 )
+            },
+            awaitStartupReady = if (deferForLocalLoopback) {
+                {
+                    withTimeoutOrNull(30_000L) {
+                        localLoopbackStartupReady.await()
+                    }
+                }
+            } else {
+                null
             },
         )
     }
@@ -183,6 +221,12 @@ private fun NativePlayerSurface(
     val decoderPriority = playerSettings.decoderPriority
     val nvidiaRtxSuperResolutionEnabled = playerSettings.nvidiaRtxSuperResolutionEnabled
     val nvidiaRtxHdrEnabled = playerSettings.nvidiaRtxHdrEnabled
+    val streamingFriendlyMode = playerSettings.streamingFriendlyMode
+    val hostReadyForAttach = if (DesktopHostOs.current == DesktopHostOs.WINDOWS && streamingFriendlyMode) {
+        hostFirstPaintComplete.value
+    } else {
+        hostFirstFullSizePaintComplete.value
+    }
 
     SideEffect {
         onControllerReady(readyController)
@@ -228,8 +272,8 @@ private fun NativePlayerSurface(
     // window focus can return to the AWT/Compose host instead of the embedded
     // WebView, so explicitly hand keyboard focus back to the native controls
     // whenever the player window becomes active again.
-    DisposableEffect(controller, hostFirstFullSizePaintComplete.value) {
-        val uninstall = if (hostFirstFullSizePaintComplete.value) {
+    DisposableEffect(controller, hostReadyForAttach) {
+        val uninstall = if (hostReadyForAttach) {
             controller.installWindowFocusForwarding()
         } else {
             null
@@ -246,20 +290,29 @@ private fun NativePlayerSurface(
         decoderPriority,
         nvidiaRtxSuperResolutionEnabled,
         nvidiaRtxHdrEnabled,
-        hostFirstFullSizePaintComplete.value,
+        streamingFriendlyMode,
+        hostReadyForAttach,
         initialPositionMs,
         initialPositionRequestKey,
     ) {
-        if (!sourceAvailable || !hostFirstFullSizePaintComplete.value) {
+        if (!sourceAvailable || !hostReadyForAttach) {
             return@LaunchedEffect
         }
         delay(16L)
+        runCatching {
+            NativePlayerBridge.ensureLoaded()
+            NativePlayerBridge.setStreamingFriendlyMode(streamingFriendlyMode)
+        }
+        val effectiveInitialPositionMs = controller.currentPositionMsForReattach(
+            sourceUrl = sourceUrl,
+            fallbackMs = initialPositionMs,
+        )
         controller.attach(
             sourceUrl = sourceUrl,
             sourceHeaders = playbackHeaders,
             lavfOptions = clearKeys?.let(::clearKeyLavfOptions).orEmpty(),
             playWhenReady = playWhenReady,
-            initialPositionMs = initialPositionMs,
+            initialPositionMs = effectiveInitialPositionMs,
             decoderPriority = decoderPriority,
             nvidiaRtxSuperResolutionEnabled = nvidiaRtxSuperResolutionEnabled,
             nvidiaRtxHdrEnabled = nvidiaRtxHdrEnabled,
@@ -333,11 +386,24 @@ private fun NativePlayerSurface(
     LaunchedEffect(controller) {
         while (true) {
             if (!controller.isReleasing) {
-                val (snapshot, paused) = withContext(Dispatchers.IO) {
-                    controller.snapshot() to controller.isPausedForMediaControls()
+                if (mprisPlayer != null) {
+                    val (snapshot, paused) = withContext(Dispatchers.IO) {
+                        controller.snapshot() to controller.isPausedForMediaControls()
+                    }
+                    if (!snapshot.isLoading && (snapshot.positionMs > 0L || snapshot.videoWidth > 0 || snapshot.durationMs > 0L)) {
+                        latestLocalLoopbackStartupReady.value.complete(Unit)
+                    }
+                    onSnapshot(snapshot)
+                    mprisPlayer.setPlaying(!paused)
+                } else {
+                    val snapshot = withContext(Dispatchers.IO) {
+                        controller.snapshot()
+                    }
+                    if (!snapshot.isLoading && (snapshot.positionMs > 0L || snapshot.videoWidth > 0 || snapshot.durationMs > 0L)) {
+                        latestLocalLoopbackStartupReady.value.complete(Unit)
+                    }
+                    onSnapshot(snapshot)
                 }
-                onSnapshot(snapshot)
-                mprisPlayer?.setPlaying(!paused)
             }
             delay(250L)
         }
@@ -345,6 +411,9 @@ private fun NativePlayerSurface(
 
     val pipChanges by DesktopPlayerPictureInPicture.changes.collectAsState()
     val isInPip = pipChanges >= 0 && DesktopPlayerPictureInPicture.isEnabled
+    val useComposeVideoSurface = DesktopHostOs.current == DesktopHostOs.WINDOWS &&
+        streamingFriendlyMode &&
+        !isInPip
 
     Box(
         modifier = modifier
@@ -352,23 +421,28 @@ private fun NativePlayerSurface(
             .background(Color.Black),
         contentAlignment = Alignment.Center,
     ) {
-        // SwingPanel keeps the stable AWT host. PiP moves only the native player
-        // surface to the independent window, so Compose never loses its host peer.
+        // SwingPanel keeps the stable AWT host. In streaming-friendly Compose video mode it
+        // remains a 1x1 peer for PiP fallback while video + controls render in the single
+        // Compose window so screen-sharing (Discord/OBS/Zoom) captures both reliably.
         CompositionLocalProvider(LocalDensity provides platformDensity) {
             SwingPanel(
                 factory = { host },
-                modifier = if (isInPip) {
+                modifier = if (isInPip || useComposeVideoSurface || !hostFirstPaintComplete.value) {
                     Modifier
                         .align(Alignment.BottomEnd)
                         .requiredSize(1.dp)
-                } else if (hostFirstPaintComplete.value) {
-                    Modifier.fillMaxSize()
                 } else {
-                    Modifier
-                        .align(Alignment.BottomEnd)
-                        .requiredSize(1.dp)
+                    Modifier.fillMaxSize()
                 },
                 background = Color.Black,
+            )
+        }
+
+        if (useComposeVideoSurface && !controller.isReleasing) {
+            DesktopComposeVideoSurface(
+                controller = controller,
+                sourceKey = sourceUrl,
+                modifier = Modifier.fillMaxSize(),
             )
         }
 
@@ -398,6 +472,27 @@ private fun NativePlayerSurface(
                     }
                 }
             }
+        }
+
+        if (useComposeVideoSurface && !controller.isReleasing) {
+            DesktopInlinePlayerOverlay(
+                controller = controller,
+                state = playerControlsState,
+                onScrubChange = { latestOnPlayerControlsScrubChange.value(it) },
+                onScrubFinished = { latestOnPlayerControlsScrubFinished.value(it) },
+            )
+        } else if (DesktopHostOs.current == DesktopHostOs.WINDOWS &&
+            (hostFirstPaintComplete.value || isInPip) &&
+            !controller.isReleasing
+        ) {
+            DesktopNativePlayerOverlay(
+                host = host,
+                controller = controller,
+                state = playerControlsState,
+                isInPip = isInPip,
+                onScrubChange = { latestOnPlayerControlsScrubChange.value(it) },
+                onScrubFinished = { latestOnPlayerControlsScrubFinished.value(it) },
+            )
         }
     }
 }

@@ -40,6 +40,7 @@ import com.nuvio.app.features.player.PlayerSettingsRepository
 import com.nuvio.app.isDesktop
 import com.nuvio.app.features.usenet.UsenetRepository
 import com.nuvio.app.isIos
+import com.nuvio.app.isWindows
 import com.nuvio.app.supportsPosterNavigationMotion
 import nuvio.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
@@ -239,6 +240,33 @@ internal fun settingsSearchEntries(
             description = stringResource(section.descriptionRes),
             pageLabel = playbackPage,
             section = pageTitles.getValue(section.page),
+        )
+    }
+    if (DesktopPerformanceControlRegistry.current != null && P2pSettingsRepository.isVisible) {
+        val p2pSection = pageTitles.getValue(SettingsPage.PlaybackP2p)
+        addRow(
+            page = SettingsPage.PlaybackP2p,
+            key = "desktop-p2p-speed-profile",
+            title = "Torrent Speed Profile",
+            description = "Safe, Balanced, Fast, Turbo, or Custom torrent speed presets",
+            pageLabel = playbackPage,
+            section = p2pSection,
+        )
+        addRow(
+            page = SettingsPage.PlaybackP2p,
+            key = "desktop-p2p-advanced-tuning",
+            title = "Advanced P2P Tuning",
+            description = "Customize max peer connections, engine readahead window, request queue, and uTP transport",
+            pageLabel = playbackPage,
+            section = p2pSection,
+        )
+        addRow(
+            page = SettingsPage.PlaybackP2p,
+            key = "desktop-p2p-upload-cap",
+            title = "Upload Speed Cap",
+            description = "Limit P2P upload bandwidth or disable seeding",
+            pageLabel = playbackPage,
+            section = p2pSection,
         )
     }
     addPage(
@@ -698,6 +726,15 @@ internal fun settingsSearchEntries(
                     add(PlaybackSearchRow("auto-switch-engine", stringResource(Res.string.settings_playback_auto_switch_engine_on_error), stringResource(Res.string.settings_playback_auto_switch_engine_on_error_description), page = SettingsPage.PlaybackPlayer))
                 }
                 add(PlaybackSearchRow("decoder-priority", stringResource(Res.string.settings_playback_decoder_priority)))
+                if (isWindows) {
+                    add(
+                        PlaybackSearchRow(
+                            "streaming-friendly-mode",
+                            stringResource(Res.string.settings_playback_streaming_friendly_mode),
+                            stringResource(Res.string.settings_playback_streaming_friendly_mode_desc),
+                        ),
+                    )
+                }
                 if (!isDesktop) {
                     add(PlaybackSearchRow("dv7-hevc", stringResource(Res.string.settings_playback_map_dv7_to_hevc), stringResource(Res.string.settings_playback_map_dv7_to_hevc_description)))
                     add(PlaybackSearchRow("tunneled-playback", stringResource(Res.string.settings_playback_tunneled_playback), stringResource(Res.string.settings_playback_tunneled_playback_description)))

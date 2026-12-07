@@ -1,0 +1,16 @@
+[package]
+name = "nuvio_addon_webview"
+version = "0.1.0"
+edition = "2021"
+description = "Native Edge WebView2 addon customizer host window with install/copy interception for Nuvio Desktop"
+
+[lib]
+name = "nuvio_addon_webview"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
