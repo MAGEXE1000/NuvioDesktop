@@ -35,6 +35,7 @@ import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorInfo
 import org.jetbrains.skia.ColorSpace
 import org.jetbrains.skia.ColorType
+import org.jetbrains.skia.ContentChangeMode
 import org.jetbrains.skia.DirectContext
 import org.jetbrains.skia.ImageInfo
 import org.jetbrains.skia.Rect
@@ -114,6 +115,7 @@ private class ZeroCopySlotEntry(
     val d3d12ResourcePtr: Long,
     val renderTarget: BackendRenderTarget,
     val surface: Surface,
+    var lastObservedSeq: Long = -1L,
 ) {
     fun closeWithoutSync() {
         runCatching {
@@ -155,6 +157,10 @@ private class ZeroCopyD3d12SurfaceCache {
             existing.height == frame.height &&
             existing.ntHandle == frame.ntHandle
         ) {
+            if (existing.lastObservedSeq != frame.seq) {
+                runCatching { existing.surface.notifyContentWillChange(ContentChangeMode.DISCARD) }
+                existing.lastObservedSeq = frame.seq
+            }
             return existing.surface
         }
 
@@ -222,6 +228,7 @@ private class ZeroCopyD3d12SurfaceCache {
             d3d12ResourcePtr = resPtr,
             renderTarget = rt,
             surface = surface,
+            lastObservedSeq = frame.seq,
         )
         return surface
     }

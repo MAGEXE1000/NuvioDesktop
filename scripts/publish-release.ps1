@@ -76,6 +76,8 @@ param(
 
     [switch]$TempStaging,
 
+    [switch]$LocalStaging,
+
     [Parameter(Mandatory = $false)]
     [string]$SignPfxPath = "",
 
@@ -312,8 +314,9 @@ function Invoke-AuthenticodeSign {
 # 1. Resolve repository paths and validate target repository
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir "..")).Path
+$useTempStaging = $TempStaging.IsPresent -or ((-not $LocalStaging.IsPresent) -and (-not $SkipBuild.IsPresent))
 $tempStagingRoot = $null
-if ($TempStaging.IsPresent) {
+if ($useTempStaging) {
     $tempStagingRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("nuvio-release-staging-{0}" -f ([Guid]::NewGuid().ToString("N")))
     New-Item -ItemType Directory -Path $tempStagingRoot -Force | Out-Null
     $releasesDir = $tempStagingRoot
@@ -393,7 +396,7 @@ Write-Host "  SkipBuild       : $($SkipBuild.IsPresent)"
 Write-Host "  Prerelease      : $($Prerelease.IsPresent)"
 Write-Host "  Draft           : $($Draft.IsPresent)"
 Write-Host "  DryRun          : $($DryRun.IsPresent)"
-Write-Host "  TempStaging     : $($TempStaging.IsPresent)"
+Write-Host "  TempStaging     : $useTempStaging"
 Write-Host "  CodeSigning     : $(if ($signingEnabled) { "enabled ($signToolExe)" } else { 'disabled (unsigned)' })"
 Write-Host "  StagingDir      : $releasesDir"
 Write-Host ""

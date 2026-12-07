@@ -19,7 +19,7 @@ const MIN_THUMB_SIDE: i32 = 32;
 const MAX_THUMB_W: i32 = 480;
 const MAX_THUMB_H: i32 = 360;
 const IDLE_TEARDOWN_MS: u64 = 15_000;
-const REQUEST_TIMEOUT_MS: u64 = 1_800;
+const REQUEST_TIMEOUT_MS: u64 = 4_000;
 
 #[derive(Copy, Clone, Debug)]
 struct ThumbRequest {
@@ -381,8 +381,8 @@ impl ThumbPreviewManager {
         set_option_string(mpv, "hwdec", "no");
         set_option_string(mpv, "vd-lavc-fast", "yes");
         set_option_string(mpv, "vd-lavc-skiploopfilter", "all");
-        set_option_string(mpv, "vd-lavc-skipframe", "nonkey");
-        set_option_string(mpv, "vd-lavc-threads", "1");
+                set_option_string(mpv, "vd-lavc-skipframe", "nonkey");
+        set_option_string(mpv, "vd-lavc-threads", "2");
         set_option_string(mpv, "cache", "no");
         set_option_string(mpv, "demuxer-max-bytes", "4194304");
         set_option_string(mpv, "demuxer-max-back-bytes", "1048576");
@@ -483,7 +483,7 @@ impl ThumbPreviewManager {
             return false;
         }
 
-        let deadline = Instant::now() + Duration::from_millis(1_300);
+        let deadline = Instant::now() + Duration::from_millis(2_500);
         let mut ready = false;
         while Instant::now() < deadline {
             if self.is_superseded(req.id) {

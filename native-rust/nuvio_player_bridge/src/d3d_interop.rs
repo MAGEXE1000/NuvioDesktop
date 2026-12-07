@@ -740,7 +740,7 @@ impl D3d11WglInterop {
         d3d11_ctx_end(self.d3d11_context, self.event_query);
         d3d11_ctx_flush(self.d3d11_context);
         let mut done: u32 = 0;
-        for spin in 0..20 {
+        for spin in 0..72 {
             let hr = d3d11_ctx_get_data(
                 self.d3d11_context,
                 self.event_query,

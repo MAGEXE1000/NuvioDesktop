@@ -1148,9 +1148,25 @@ private fun DesktopNativePlayerOverlayContent(
                         detectTapGestures { noteActivity() }
                     },
             ) {
+                var seekHoverOverlapsMetadata by remember { mutableStateOf(false) }
+                val metadataAlpha by animateFloatAsState(
+                    targetValue = if (seekHoverOverlapsMetadata) 0f else 1f,
+                    animationSpec = tween(120, easing = PlayerEaseOut),
+                )
                 if (!isInPip) {
-                    BottomMetadataBlock(state = state, positionMs = displayedPositionMs)
+                    Box(modifier = Modifier.graphicsLayer { alpha = metadataAlpha }) {
+                        BottomMetadataBlock(state = state, positionMs = displayedPositionMs)
+                    }
                     Spacer(Modifier.height(6.dp))
+                }
+
+                val canRequestSeekThumb = !isInPip && DesktopHostOs.current == DesktopHostOs.WINDOWS && effectiveDurationMs > 0L
+                val seekThumbnailRequester: (suspend (Long) -> SeekThumbnailFrame?)? = remember(controller, canRequestSeekThumb) {
+                    if (canRequestSeekThumb) {
+                        { targetMs -> fetchSeekPreviewThumbnailFrame(controller, targetMs) }
+                    } else {
+                        null
+                    }
                 }
 
                 SegmentedChapterSeekBar(
@@ -1163,11 +1179,8 @@ private fun DesktopNativePlayerOverlayContent(
                     trackColor = parsePlayerCssColor(state.themeTimelineTrackColor, Color.White.copy(alpha = 0.24f)),
                     bufferColor = Color(0xFFD8DCE4).copy(alpha = 0.54f),
                     sourceKey = "${controller.seekThumbnailSessionKey}|${state.durationMs}",
-                    requestThumbnail = if (!isInPip && DesktopHostOs.current == DesktopHostOs.WINDOWS && effectiveDurationMs > 0L) {
-                        { targetMs -> fetchSeekPreviewThumbnailFrame(controller, targetMs) }
-                    } else {
-                        null
-                    },
+                    requestThumbnail = seekThumbnailRequester,
+                    onHoverOverlapsMetadataChange = { seekHoverOverlapsMetadata = it },
                     onScrubStartOrMove = { targetMs ->
                         noteActivity()
                         isScrubbing = true
@@ -1731,6 +1744,7 @@ private fun SegmentedChapterSeekBar(
     bufferColor: Color,
     sourceKey: String = "",
     requestThumbnail: (suspend (Long) -> SeekThumbnailFrame?)? = null,
+    onHoverOverlapsMetadataChange: (Boolean) -> Unit = {},
     onScrubStartOrMove: (Long) -> Unit,
     onScrubCommit: (Long) -> Unit,
 ) {
@@ -1755,6 +1769,9 @@ private fun SegmentedChapterSeekBar(
         animationSpec = tween(160, easing = PlayerEaseOut),
     )
 
+    val currentRequestThumbnail by rememberUpdatedState(requestThumbnail)
+    val hasThumbRequester = requestThumbnail != null
+
     val thumbCache = remember(sourceKey) {
         SeekThumbnailCache<SeekThumbnailFrame>(onEvict = { it.close() })
     }
@@ -1765,6 +1782,11 @@ private fun SegmentedChapterSeekBar(
             thumbCache.clear()
         }
     }
+    DisposableEffect(Unit) {
+        onDispose {
+            onHoverOverlapsMetadataChange(false)
+        }
+    }
 
     fun xToMs(x: Float): Long =
         ((x / widthPx.coerceAtLeast(1f)).coerceIn(0f, 1f) * safeDuration).roundToLong()
@@ -1773,8 +1795,8 @@ private fun SegmentedChapterSeekBar(
     val hoverMs = xToMs(lastTooltipHoverX)
     val bucketMs = thumbCache.quantize(hoverMs)
 
-    LaunchedEffect(sourceKey, showTooltip, bucketMs, requestThumbnail) {
-        if (!showTooltip || requestThumbnail == null) {
+    LaunchedEffect(sourceKey, showTooltip, bucketMs, hasThumbRequester) {
+        if (!showTooltip || !hasThumbRequester) {
             if (!showTooltip) hoveredThumb = null
             return@LaunchedEffect
         }
@@ -1784,7 +1806,7 @@ private fun SegmentedChapterSeekBar(
             return@LaunchedEffect
         }
         delay(140L)
-        val fetched = requestThumbnail(bucketMs)
+        val fetched = currentRequestThumbnail?.invoke(bucketMs)
         if (fetched != null && !fetched.bitmap.isClosed) {
             thumbCache.put(bucketMs, fetched)
             hoveredThumb = fetched
@@ -1800,6 +1822,10 @@ private fun SegmentedChapterSeekBar(
         val yOffsetDp = if (activeThumb != null) (-146).dp else (-32).dp
         val centerOffsetPx = (lastTooltipHoverX - with(tooltipDensity) { halfWidthDp.toPx() })
             .coerceIn(0f, (widthPx - with(tooltipDensity) { cardWidthDp.toPx() }).coerceAtLeast(0f))
+        val overlapsMetadata = showTooltip && centerOffsetPx < with(tooltipDensity) { 420.dp.toPx() }
+        LaunchedEffect(overlapsMetadata) {
+            onHoverOverlapsMetadataChange(overlapsMetadata)
+        }
         AnimatedVisibility(
             visible = showTooltip,
             enter = fadeIn(tween(140, easing = PlayerEaseOut)) +
