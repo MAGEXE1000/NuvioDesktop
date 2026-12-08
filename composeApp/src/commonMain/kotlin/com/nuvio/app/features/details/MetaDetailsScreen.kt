@@ -496,7 +496,7 @@ fun MetaDetailsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .then(
-                    if (selectedEpisodeZoomAnchor != null) {
+                    if (!isDesktop && selectedEpisodeZoomAnchor != null) {
                         Modifier.hazeSource(state = episodeOverlayHazeState)
                     } else {
                         Modifier
@@ -2143,7 +2143,7 @@ fun MetaDetailsScreen(
                         )
                     }
                 },
-                hazeState = episodeOverlayHazeState,
+                hazeState = if (isDesktop) null else episodeOverlayHazeState,
                 onDismissed = {
                     selectedEpisodeForActions = null
                     selectedEpisodeZoomAnchor = null

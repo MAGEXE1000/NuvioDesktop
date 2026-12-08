@@ -11,6 +11,7 @@ const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 const GL_LINEAR: c_int = 0x2601;
 const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
+const GL_SCISSOR_TEST: u32 = 0x0C11;
 
 pub const INTEROP_SLOT_COUNT: usize = 3;
 
@@ -139,6 +140,9 @@ pub type GlDeleteFramebuffersFn = unsafe extern "system" fn(c_int, *const u32);
 pub type GlFlushFn = unsafe extern "system" fn();
 pub type GlClearColorFn = unsafe extern "system" fn(f32, f32, f32, f32);
 pub type GlClearFn = unsafe extern "system" fn(u32);
+pub type GlDisableFn = unsafe extern "system" fn(u32);
+pub type GlColorMaskFn = unsafe extern "system" fn(u8, u8, u8, u8);
+pub type GlViewportFn = unsafe extern "system" fn(c_int, c_int, c_int, c_int);
 
 #[inline]
 unsafe fn vtable_fn(obj: *mut c_void, slot: usize) -> *const c_void {
@@ -340,6 +344,9 @@ pub struct InteropGlProcs {
     pub gl_flush: Option<GlFlushFn>,
     pub gl_clear_color: Option<GlClearColorFn>,
     pub gl_clear: Option<GlClearFn>,
+    pub gl_disable: Option<GlDisableFn>,
+    pub gl_color_mask: Option<GlColorMaskFn>,
+    pub gl_viewport: Option<GlViewportFn>,
 }
 
 pub struct D3d11WglInterop {
@@ -405,6 +412,36 @@ impl D3d11WglInterop {
                     Some(std::mem::transmute::<*mut c_void, GlClearFn>(p))
                 }
             });
+        let gl_disable = CString::new("glDisable")
+            .ok()
+            .and_then(|c| {
+                let p = get_gl_proc(get_proc_ctx, c.as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, GlDisableFn>(p))
+                }
+            });
+        let gl_color_mask = CString::new("glColorMask")
+            .ok()
+            .and_then(|c| {
+                let p = get_gl_proc(get_proc_ctx, c.as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, GlColorMaskFn>(p))
+                }
+            });
+        let gl_viewport = CString::new("glViewport")
+            .ok()
+            .and_then(|c| {
+                let p = get_gl_proc(get_proc_ctx, c.as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, GlViewportFn>(p))
+                }
+            });
 
         let procs = InteropGlProcs {
             wgl_dx_open: load_wgl!("wglDXOpenDeviceNV", WglDxOpenDeviceNvFn),
@@ -425,6 +462,9 @@ impl D3d11WglInterop {
             gl_flush,
             gl_clear_color,
             gl_clear,
+            gl_disable,
+            gl_color_mask,
+            gl_viewport,
         };
 
         let d3d11_mod = LoadLibraryA(b"d3d11.dll\0".as_ptr());
@@ -820,6 +860,15 @@ impl D3d11WglInterop {
         }
 
         (self.procs.gl_bind_fb)(GL_FRAMEBUFFER, self.render_gl_fbo);
+        if let Some(disable_fn) = self.procs.gl_disable {
+            disable_fn(GL_SCISSOR_TEST);
+        }
+        if let Some(mask_fn) = self.procs.gl_color_mask {
+            mask_fn(1, 1, 1, 1);
+        }
+        if let Some(vp_fn) = self.procs.gl_viewport {
+            vp_fn(0, 0, w, h);
+        }
         if let (Some(clear_col), Some(clear_fn)) = (self.procs.gl_clear_color, self.procs.gl_clear)
         {
             clear_col(0.0, 0.0, 0.0, 1.0);
@@ -843,8 +892,33 @@ impl D3d11WglInterop {
         let slot = &mut self.slots[slot_idx];
         d3d11_ctx_copy_resource(self.d3d11_context, slot.d3d11_tex, self.render_tex);
         d3d11_ctx_end(self.d3d11_context, slot.event_query);
-        slot.query_pending = true;
         d3d11_ctx_flush(self.d3d11_context);
+
+        // Wait synchronously for CopyResource completion (typically < 0.5 ms on GPU) so
+        // Skia D3D12 never samples the shared texture while Intel D3D11 is still resolving it.
+        if !slot.event_query.is_null() {
+            let mut done: u32 = 0;
+            for spin in 0..64 {
+                let hr = d3d11_ctx_get_data(
+                    self.d3d11_context,
+                    slot.event_query,
+                    (&mut done as *mut u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                    0,
+                );
+                if hr == 0 && done != 0 {
+                    break;
+                }
+                if spin < 16 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
+            }
+            slot.query_pending = false;
+        } else {
+            slot.query_pending = false;
+        }
 
         let nt_handle = slot.nt_handle as usize;
         self.write_idx = (slot_idx + 1) % INTEROP_SLOT_COUNT;

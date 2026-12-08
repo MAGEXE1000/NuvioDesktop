@@ -146,11 +146,6 @@ private fun NativePlayerSurface(
         runCatching {
             SingletonImageLoader.get(PlatformContext.INSTANCE).memoryCache?.clear()
         }
-        delay(4_000L)
-        runCatching { System.gc() }
-        withContext(Dispatchers.IO) {
-            WindowsRustCore.trimWorkingSet()
-        }
     }
     DisposableEffect(Unit) {
         WindowsRustCore.setPlaybackQos(true)

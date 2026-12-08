@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.asComposeImageBitmap
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
@@ -354,6 +355,23 @@ private class GpuVideoSurfaceHolder {
     }
 }
 
+internal fun computeCenteredVideoRect(
+    frameW: Int,
+    frameH: Int,
+    canvasW: Float,
+    canvasH: Float,
+): Rect {
+    if (frameW <= 0 || frameH <= 0 || canvasW <= 0f || canvasH <= 0f) {
+        return Rect.makeWH(canvasW.coerceAtLeast(1f), canvasH.coerceAtLeast(1f))
+    }
+    val scale = minOf(canvasW / frameW.toFloat(), canvasH / frameH.toFloat())
+    val dstW = (frameW.toFloat() * scale).coerceAtLeast(1f)
+    val dstH = (frameH.toFloat() * scale).coerceAtLeast(1f)
+    val left = (canvasW - dstW) * 0.5f
+    val top = (canvasH - dstH) * 0.5f
+    return Rect.makeXYWH(left, top, dstW, dstH)
+}
+
 /**
  * Draws libmpv video frames directly inside Compose's own Skia surface via zero-copy D3D11/D3D12
  * shared GPU textures (with automatic lock-free triple-buffered PBO fallback) so Discord, OBS,
@@ -600,10 +618,16 @@ internal fun DesktopComposeVideoSurface(
                             if (snapshot != null) {
                                 val ok = runCatching {
                                     try {
+                                        val dstRect = computeCenteredVideoRect(
+                                            frameW = zcFrame.width,
+                                            frameH = zcFrame.height,
+                                            canvasW = size.width,
+                                            canvasH = size.height,
+                                        )
                                         nativeCanvas.drawImageRect(
                                             snapshot,
                                             Rect.makeWH(zcFrame.width.toFloat(), zcFrame.height.toFloat()),
-                                            Rect.makeWH(size.width, size.height),
+                                            dstRect,
                                             SamplingMode.LINEAR,
                                             null,
                                             false,
@@ -647,9 +671,16 @@ internal fun DesktopComposeVideoSurface(
                                     gpuSurface.writePixels(slot.bitmap, 0, 0)
                                     gpuHolder.lastUploadedSeq = slotSeq
                                 }
-                                val sx = size.width / slot.width.toFloat()
-                                val sy = size.height / slot.height.toFloat()
+                                val dstRect = computeCenteredVideoRect(
+                                    frameW = slot.width,
+                                    frameH = slot.height,
+                                    canvasW = size.width,
+                                    canvasH = size.height,
+                                )
+                                val sx = dstRect.width / slot.width.toFloat()
+                                val sy = dstRect.height / slot.height.toFloat()
                                 nativeCanvas.save()
+                                nativeCanvas.translate(dstRect.left, dstRect.top)
                                 nativeCanvas.scale(sx, sy)
                                 gpuSurface.draw(nativeCanvas, 0, 0, SamplingMode.LINEAR, null)
                                 nativeCanvas.restore()
@@ -663,10 +694,19 @@ internal fun DesktopComposeVideoSurface(
             if (!drewOnGpuSurface) {
                 val slot = activeHolder.slot ?: return@Canvas
                 if (slot.bitmap.isClosed) return@Canvas
-                val dstW = size.width.roundToInt().coerceAtLeast(1)
-                val dstH = size.height.roundToInt().coerceAtLeast(1)
+                val dstRect = computeCenteredVideoRect(
+                    frameW = slot.width,
+                    frameH = slot.height,
+                    canvasW = size.width,
+                    canvasH = size.height,
+                )
+                val dstX = dstRect.left.roundToInt()
+                val dstY = dstRect.top.roundToInt()
+                val dstW = dstRect.width.roundToInt().coerceAtLeast(1)
+                val dstH = dstRect.height.roundToInt().coerceAtLeast(1)
                 drawImage(
                     image = slot.image,
+                    dstOffset = IntOffset(dstX, dstY),
                     dstSize = IntSize(dstW, dstH),
                     filterQuality = FilterQuality.Low,
                 )

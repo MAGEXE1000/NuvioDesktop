@@ -9,11 +9,12 @@ use std::time::Duration;
 use crate::d3d_interop::D3d11WglInterop;
 
 use crate::mpv::{
-    mpv_api, MpvHandle, MpvOpenGlFbo, MpvOpenGlInitParams, MpvRenderContext,
-    MpvRenderParam, MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
-    MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_OPENGL_FBO,
-    MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_PARAM_SW_FORMAT, MPV_RENDER_PARAM_SW_POINTER,
-    MPV_RENDER_PARAM_SW_SIZE, MPV_RENDER_PARAM_SW_STRIDE, MPV_RENDER_UPDATE_FRAME,
+    get_property_f64, get_property_string, mpv_api, MpvHandle, MpvOpenGlFbo,
+    MpvOpenGlInitParams, MpvRenderContext, MpvRenderParam, MPV_RENDER_PARAM_API_TYPE,
+    MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID,
+    MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_PARAM_SW_FORMAT,
+    MPV_RENDER_PARAM_SW_POINTER, MPV_RENDER_PARAM_SW_SIZE, MPV_RENDER_PARAM_SW_STRIDE,
+    MPV_RENDER_UPDATE_FRAME,
 };
 use crate::win32::{
     choose_pixel_format, module_instance, set_pixel_format, set_stretch_blt_mode, stretch_di_bits,
@@ -245,6 +246,39 @@ pub fn compute_capture_render_size(
     let rw = (((w * scale).round() as i32) & !1).clamp(MIN_CAPTURE_SIDE, max_w.max(MIN_CAPTURE_SIDE));
     let rh = (((h * scale).round() as i32) & !1).clamp(MIN_CAPTURE_SIDE, max_h.max(MIN_CAPTURE_SIDE));
     (rw, rh)
+}
+
+/// Shrinks the capture target rectangle to match the video's display aspect ratio when
+/// letterboxing/pillarboxing is active (`keep_aspect` && `panscan < 0.01`), so OpenGL and
+/// D3D11 textures contain only active movie pixels and never empty sidebars.
+pub fn compute_aspect_fitted_render_size(
+    viewport_w: i32,
+    viewport_h: i32,
+    video_aspect: f64,
+    keep_aspect: bool,
+    panscan: f64,
+) -> (i32, i32) {
+    let vw = viewport_w.max(MIN_CAPTURE_SIDE);
+    let vh = viewport_h.max(MIN_CAPTURE_SIDE);
+    if !keep_aspect
+        || panscan >= 0.01
+        || !video_aspect.is_finite()
+        || video_aspect <= 0.1
+        || video_aspect >= 10.0
+    {
+        return (vw, vh);
+    }
+    let viewport_aspect = vw as f64 / vh as f64;
+    if (video_aspect - viewport_aspect).abs() < 0.01 {
+        return (vw, vh);
+    }
+    if video_aspect < viewport_aspect {
+        let fit_w = (((vh as f64) * video_aspect).round() as i32 & !1).clamp(MIN_CAPTURE_SIDE, vw);
+        (fit_w, vh)
+    } else {
+        let fit_h = (((vw as f64) / video_aspect).round() as i32 & !1).clamp(MIN_CAPTURE_SIDE, vh);
+        (vw, fit_h)
+    }
 }
 
 static CONTAINER_REGISTRY: OnceLock<Mutex<HashMap<usize, Arc<CaptureRenderShared>>>> =
@@ -1235,7 +1269,24 @@ impl CaptureRenderWorker {
             } else {
                 (MAX_CAPTURE_WIDTH, MAX_CAPTURE_HEIGHT)
             };
-            let (render_w, render_h) = compute_capture_render_size(raw_w, raw_h, max_w, max_h);
+            let (vp_w, vp_h) = compute_capture_render_size(raw_w, raw_h, max_w, max_h);
+            let video_aspect = {
+                let out_a = get_property_f64(mpv, "video-out-params/aspect", 0.0);
+                if out_a.is_finite() && out_a > 0.1 {
+                    out_a
+                } else {
+                    get_property_f64(mpv, "video-params/aspect", 0.0)
+                }
+            };
+            let keep_aspect = get_property_string(mpv, "keepaspect", "yes") != "no";
+            let panscan = get_property_f64(mpv, "panscan", 0.0).max(0.0);
+            let (render_w, render_h) = compute_aspect_fitted_render_size(
+                vp_w,
+                vp_h,
+                video_aspect,
+                keep_aspect,
+                panscan,
+            );
             let size_changed = (render_w, render_h) != last_rendered_size;
             let mode_changed = wants_zero_copy != was_zero_copy;
 
@@ -1366,11 +1417,18 @@ impl CaptureRenderWorker {
                         }
 
                         if !rendered_zero_copy && !shared.zero_copy_active.load(Ordering::Acquire) {
-                            let (pbo_w, pbo_h) = compute_capture_render_size(
+                            let (base_pbo_w, base_pbo_h) = compute_capture_render_size(
                                 raw_w,
                                 raw_h,
                                 MAX_CAPTURE_WIDTH,
                                 MAX_CAPTURE_HEIGHT,
+                            );
+                            let (pbo_w, pbo_h) = compute_aspect_fitted_render_size(
+                                base_pbo_w,
+                                base_pbo_h,
+                                video_aspect,
+                                keep_aspect,
+                                panscan,
                             );
                             if let Ok(fbo) = gl.ensure_fbo(pbo_w, pbo_h) {
                                 let mut fbo_desc = MpvOpenGlFbo {
@@ -1417,11 +1475,18 @@ impl CaptureRenderWorker {
                         }
                     }
                     RenderBackend::Software => {
-                        let (sw_w, sw_h) = compute_capture_render_size(
+                        let (base_sw_w, base_sw_h) = compute_capture_render_size(
                             raw_w,
                             raw_h,
                             MAX_CAPTURE_WIDTH,
                             MAX_CAPTURE_HEIGHT,
+                        );
+                        let (sw_w, sw_h) = compute_aspect_fitted_render_size(
+                            base_sw_w,
+                            base_sw_h,
+                            video_aspect,
+                            keep_aspect,
+                            panscan,
                         );
                         let needed = (sw_w * sw_h * 4) as usize;
                         if back_pixels.len() != needed {
@@ -1572,5 +1637,38 @@ mod tests {
         let shared = CaptureRenderShared::new(1280, 720, true);
         shared.frame_seq.store(12, Ordering::Release);
         assert_eq!(shared.wait_for_frame(11, 200), 12);
+    }
+
+    #[test]
+    fn compute_aspect_fitted_render_size_eliminates_pillarboxes_and_letterboxes() {
+        // 3:2 movie (e.g. Primetime) on 1920x1080 -> 1620x1080
+        assert_eq!(
+            compute_aspect_fitted_render_size(1920, 1080, 1.5, true, 0.0),
+            (1620, 1080),
+        );
+        // 4:3 on 1920x1080 -> 1440x1080
+        assert_eq!(
+            compute_aspect_fitted_render_size(1920, 1080, 4.0 / 3.0, true, 0.0),
+            (1440, 1080),
+        );
+        // 2.39:1 widescreen on 1920x1080 -> 1920 / 2.39 = 803.35 -> even aligned 802
+        assert_eq!(
+            compute_aspect_fitted_render_size(1920, 1080, 2.39, true, 0.0),
+            (1920, 802),
+        );
+        // 16:9 stays full viewport
+        assert_eq!(
+            compute_aspect_fitted_render_size(1920, 1080, 16.0 / 9.0, true, 0.0),
+            (1920, 1080),
+        );
+        // panscan/zoom or stretch keeps full viewport
+        assert_eq!(
+            compute_aspect_fitted_render_size(1920, 1080, 1.5, true, 1.0),
+            (1920, 1080),
+        );
+        assert_eq!(
+            compute_aspect_fitted_render_size(1920, 1080, 1.5, false, 0.0),
+            (1920, 1080),
+        );
     }
 }

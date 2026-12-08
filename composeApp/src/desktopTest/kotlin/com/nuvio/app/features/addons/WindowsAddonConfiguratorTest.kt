@@ -3,19 +3,19 @@ package com.nuvio.app.features.addons
 import com.nuvio.app.features.player.desktop.DesktopHostOs
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertTrue
+import kotlin.test.assertFalse
 
 class WindowsAddonConfiguratorTest {
     @Test
-    fun webview2HostLoadsAndSupportsEmbeddedModeOnWindows() {
+    fun windowsAddonConfiguratorUsesSystemBrowserWithoutWebView2() {
         if (DesktopHostOs.current != DesktopHostOs.WINDOWS) return
-        assertTrue(
+        assertFalse(
             WindowsAddonConfigurator.isSupported(),
-            "Expected nuvio_addon_webview.dll + WebView2Loader.dll to load and detect Edge WebView2 runtime on Windows.",
+            "Expected Windows addon configuration to run without loading WebView2.",
         )
-        assertTrue(
+        assertFalse(
             isEmbeddedAddonConfiguratorSupported(),
-            "Expected embedded in-app addon customizer to be supported on Windows.",
+            "Expected embedded WebView configurator to be disabled on Windows.",
         )
     }
 

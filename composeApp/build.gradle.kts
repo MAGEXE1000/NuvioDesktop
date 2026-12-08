@@ -27,6 +27,9 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Properties
+import java.util.jar.JarEntry
+import java.util.jar.JarFile
+import java.util.jar.JarOutputStream
 import javax.inject.Inject
 
 abstract class GenerateRuntimeConfigsTask : DefaultTask() {
@@ -916,6 +919,9 @@ val prepareWindowsPlayerRuntime = tasks.register<Sync>("prepareWindowsPlayerRunt
         windowsLibmpvRuntimeDir?.exists() == true -> {
             from(windowsLibmpvRuntimeDir) {
                 include("*.dll")
+                if (isWindowsHost) {
+                    exclude("nuvio_addon_webview.dll", "WebView2Loader.dll")
+                }
             }
         }
         windowsLibmpvDll?.exists() == true -> {
@@ -1363,6 +1369,90 @@ tasks.matching {
     it.name == "desktopProcessResources" || it.name == "processDesktopMainResources"
 }.configureEach {
     dependsOn(":desktopSentry:generateSentryDebugMetaPropertiesjava")
+    if (isWindowsHost && this is Sync) {
+        exclude("player-ui/**", "icons/*.icns")
+    } else if (isWindowsHost && this is Copy) {
+        exclude("player-ui/**", "icons/*.icns")
+    }
+}
+
+val trimmedDesktopIconsJarFile = layout.buildDirectory.file("trimmed-icons/material-icons-extended-trimmed.jar")
+val trimDesktopMaterialIconsJar = tasks.register("trimDesktopMaterialIconsJar") {
+    notCompatibleWithConfigurationCache("Trims unused icons from material-icons-extended-desktop runtime jar.")
+    val sourceTree = fileTree("src") { include("**/*.kt") }
+    inputs.files(sourceTree)
+    outputs.file(trimmedDesktopIconsJarFile)
+    doLast {
+        val compileCp = configurations.getByName("desktopCompileClasspath")
+        val extJar = compileCp.files.firstOrNull {
+            it.name.startsWith("material-icons-extended-desktop-") && it.name.endsWith(".jar")
+        } ?: compileCp.files.firstOrNull {
+            it.name.startsWith("material-icons-extended-") && it.name.endsWith(".jar")
+        } ?: error("Could not locate material-icons-extended jar in desktopCompileClasspath.")
+
+        val importRegex = Regex("""import\s+androidx\.compose\.material\.icons\.((?:automirrored\.)?(?:filled|outlined|rounded|sharp|twotone))\.([A-Za-z0-9_]+)""")
+        val exprRegex = Regex("""Icons\.(AutoMirrored\.)?(Default|Filled|Rounded|Outlined|Sharp|TwoTone)\.([A-Za-z0-9_]+)""")
+        val prefixes = LinkedHashSet<String>()
+        sourceTree.files.forEach { file ->
+            val text = file.readText(Charsets.UTF_8)
+            importRegex.findAll(text).forEach { match ->
+                val pkg = match.groupValues[1].replace('.', '/')
+                val name = match.groupValues[2]
+                prefixes.add("androidx/compose/material/icons/$pkg/${name}Kt")
+            }
+            exprRegex.findAll(text).forEach { match ->
+                val auto = if (match.groupValues[1].isNotEmpty()) "automirrored/" else ""
+                val styleRaw = match.groupValues[2].lowercase()
+                val style = if (styleRaw == "default") "filled" else styleRaw
+                val name = match.groupValues[3]
+                prefixes.add("androidx/compose/material/icons/$auto$style/${name}Kt")
+            }
+        }
+
+        val outFile = trimmedDesktopIconsJarFile.get().asFile
+        outFile.parentFile.mkdirs()
+        var copiedIcons = 0
+        JarFile(extJar).use { jarIn ->
+            JarOutputStream(outFile.outputStream().buffered()).use { jarOut ->
+                val entries = jarIn.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    val name = entry.name
+                    if (entry.isDirectory) continue
+                    val keep = name.startsWith("META-INF/") ||
+                        name.startsWith("androidx/compose/material/icons/Icons") ||
+                        prefixes.any { prefix -> name == "$prefix.class" || name.startsWith("$prefix$") }
+                    if (keep) {
+                        if (!name.startsWith("META-INF/")) {
+                            copiedIcons++
+                        }
+                        val copyEntry = JarEntry(name)
+                        jarOut.putNextEntry(copyEntry)
+                        jarIn.getInputStream(entry).use { it.copyTo(jarOut) }
+                        jarOut.closeEntry()
+                    }
+                }
+            }
+        }
+        require(copiedIcons >= 80) {
+            "Expected at least 80 trimmed Material icon classes, but copied only $copiedIcons."
+        }
+        logger.lifecycle("Trimmed material-icons-extended-desktop: $copiedIcons icon classes (${outFile.length() / 1024} KB)")
+    }
+}
+
+configurations.matching {
+    it.name == "desktopRuntimeClasspath" || it.name == "desktopTestRuntimeClasspath"
+}.configureEach {
+    exclude(group = "org.jetbrains.compose.material", module = "material-icons-extended")
+    exclude(group = "org.jetbrains.compose.material", module = "material-icons-extended-desktop")
+    exclude(group = "androidx.compose.material", module = "material-icons-extended")
+}
+
+dependencies {
+    val desktopRuntimeOnlyCfg = kotlin.sourceSets.getByName("desktopMain").runtimeOnlyConfigurationName
+    add(desktopRuntimeOnlyCfg, "org.jetbrains.compose.material:material-icons-core-desktop:1.7.3")
+    add(desktopRuntimeOnlyCfg, files(trimmedDesktopIconsJarFile).builtBy(trimDesktopMaterialIconsJar))
 }
 
 compose.desktop {

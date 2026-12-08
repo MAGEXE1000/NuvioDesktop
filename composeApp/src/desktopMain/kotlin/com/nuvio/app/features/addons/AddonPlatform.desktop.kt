@@ -1,24 +1,8 @@
 package com.nuvio.app.features.addons
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.awt.SwingPanel
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalDensity
 import com.nuvio.app.core.build.AppVersionConfig
-import com.nuvio.app.core.ui.LocalNuvioPlatformDensity
-import com.nuvio.app.features.player.desktop.AwtNativeViewResolver
-import java.awt.Canvas
-import java.awt.Graphics
-import java.awt.event.ComponentAdapter
-import java.awt.event.ComponentEvent
-import java.util.concurrent.atomic.AtomicLong
-import javax.swing.SwingUtilities
 import com.nuvio.app.core.storage.DesktopStorage
 import com.nuvio.app.core.network.DesktopIPv4FirstDns
 import kotlinx.coroutines.Dispatchers
@@ -451,11 +435,7 @@ internal actual fun openAddonConfigurator(
     url: String,
     title: String,
     onInstallUrlCaptured: (String) -> Unit,
-): Boolean = WindowsAddonConfigurator.open(
-    url = url,
-    title = title,
-    onInstallUrlCaptured = onInstallUrlCaptured,
-)
+): Boolean = false
 
 private val addonMarketplaceCachePath by lazy {
     DesktopStorage.cacheDir.resolve("addon_marketplace_cache.json")
@@ -474,8 +454,7 @@ internal actual fun saveAddonMarketplaceCache(payload: String) {
     }
 }
 
-internal actual fun isEmbeddedAddonConfiguratorSupported(): Boolean =
-    WindowsAddonConfigurator.isSupported()
+internal actual fun isEmbeddedAddonConfiguratorSupported(): Boolean = false
 
 @Composable
 internal actual fun EmbeddedAddonWebView(
@@ -485,115 +464,4 @@ internal actual fun EmbeddedAddonWebView(
     onNavigationStateChanged: (isLoading: Boolean, canGoBack: Boolean, currentUrl: String) -> Unit,
     onClosed: () -> Unit,
     modifier: Modifier,
-) {
-    val platformDensity = LocalNuvioPlatformDensity.current
-    val latestOnCaptured by rememberUpdatedState(onInstallUrlCaptured)
-    val latestOnStateChanged by rememberUpdatedState(onNavigationStateChanged)
-    val latestOnClosed by rememberUpdatedState(onClosed)
-    val handleRef = remember(url) { AtomicLong(0L) }
-
-    val hostCanvas = remember(url) {
-        object : Canvas() {
-            private var attachedForUrl = false
-
-            init {
-                background = java.awt.Color(0x0D, 0x0D, 0x0D)
-                addComponentListener(object : ComponentAdapter() {
-                    override fun componentResized(e: ComponentEvent?) {
-                        val h = handleRef.get()
-                        if (h > 0L) {
-                            WindowsAddonConfigurator.syncBounds(h)
-                        }
-                    }
-
-                    override fun componentShown(e: ComponentEvent?) {
-                        val h = handleRef.get()
-                        if (h > 0L) {
-                            WindowsAddonConfigurator.syncBounds(h)
-                        }
-                    }
-                })
-            }
-
-            override fun paint(g: Graphics) {
-                g.color = java.awt.Color(0x0D, 0x0D, 0x0D)
-                g.fillRect(0, 0, width, height)
-            }
-
-            override fun addNotify() {
-                super.addNotify()
-                if (!attachedForUrl && isDisplayable) {
-                    attachedForUrl = true
-                    val parentHwnd = runCatching {
-                        AwtNativeViewResolver.resolveNativeViewPointer(this)
-                    }.getOrDefault(0L)
-                    if (parentHwnd != 0L) {
-                        var attachedHandle = 0L
-                        val handle = WindowsAddonConfigurator.attachChild(
-                            parentHwnd = parentHwnd,
-                            url = url,
-                            onInstallUrlCaptured = { captured ->
-                                SwingUtilities.invokeLater { latestOnCaptured(captured) }
-                            },
-                            onNavigationStateChanged = { loading, canBack, curUrl ->
-                                SwingUtilities.invokeLater {
-                                    latestOnStateChanged(loading, canBack, curUrl)
-                                }
-                            },
-                            onClosed = {
-                                val h = attachedHandle
-                                if (h > 0L) {
-                                    handleRef.compareAndSet(h, 0L)
-                                }
-                                SwingUtilities.invokeLater { latestOnClosed() }
-                            },
-                        )
-                        attachedHandle = handle
-                        handleRef.set(handle)
-                        controller.onGoBack = {
-                            val h = handleRef.get()
-                            if (h > 0L) WindowsAddonConfigurator.goBack(h)
-                        }
-                        controller.onReload = {
-                            val h = handleRef.get()
-                            if (h > 0L) WindowsAddonConfigurator.reload(h)
-                        }
-                        if (handle > 0L) {
-                            WindowsAddonConfigurator.syncBounds(handle)
-                        }
-                    }
-                }
-            }
-
-            override fun removeNotify() {
-                attachedForUrl = false
-                controller.onGoBack = null
-                controller.onReload = null
-                val h = handleRef.getAndSet(0L)
-                if (h > 0L) {
-                    WindowsAddonConfigurator.close(h)
-                }
-                super.removeNotify()
-            }
-        }
-    }
-
-    DisposableEffect(url) {
-        onDispose {
-            controller.onGoBack = null
-            controller.onReload = null
-            val h = handleRef.getAndSet(0L)
-            if (h > 0L) {
-                WindowsAddonConfigurator.close(h)
-            }
-        }
-    }
-
-    CompositionLocalProvider(LocalDensity provides platformDensity) {
-        SwingPanel(
-            factory = { hostCanvas },
-            modifier = modifier,
-            background = Color(0xFF0D0D0D),
-        )
-    }
-}
+) = Unit

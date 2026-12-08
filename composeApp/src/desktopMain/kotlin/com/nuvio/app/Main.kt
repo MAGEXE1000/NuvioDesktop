@@ -108,7 +108,6 @@ fun main(args: Array<String>) {
         runCatching { AutoSyncPreferencesDesktop.initialize() }
         runCatching { DesktopPreloadManager.ensureLoaded() }
         runCatching { P2pStreamingEngine.pruneIdleCachesNow() }
-        runCatching { P2pStreamingEngine.warmUpEngineAsync() }
         if (System.getenv("NUVIO_ENABLE_SENTRY") == "1") {
             runCatching { SentryInitializer.start() }
         }

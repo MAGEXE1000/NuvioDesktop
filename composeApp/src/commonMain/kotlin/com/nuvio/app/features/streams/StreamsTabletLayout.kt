@@ -4,6 +4,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -176,7 +177,7 @@ internal fun TabletStreamsLayout(
             modifier = Modifier
                 .fillMaxSize()
                 .background(if (useWideArtworkFrame) wideFadeColor else colorScheme.background)
-                .hazeSource(state = hazeState),
+                .then(if (!isDesktop) Modifier.hazeSource(state = hazeState) else Modifier),
         ) {
             if (tabletBackdrop != null) {
                 AsyncImage(
@@ -257,15 +258,25 @@ internal fun TabletStreamsLayout(
                     bottom = 12.dp,
                 ),
         ) {
+            val panelShape = RoundedCornerShape(24.dp)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clip(RoundedCornerShape(24.dp))
-                    .hazeEffect(state = hazeState) {
-                        inputScale = HazeInputScale.Fixed(0.66f)
-                        blurRadius = 56.dp
-                    }
-                    .background(Color.Black.copy(alpha = 0.36f)),
+                    .clip(panelShape)
+                    .then(
+                        if (!isDesktop) {
+                            Modifier
+                                .hazeEffect(state = hazeState) {
+                                    inputScale = HazeInputScale.Fixed(0.66f)
+                                    blurRadius = 56.dp
+                                }
+                                .background(Color.Black.copy(alpha = 0.36f))
+                        } else {
+                            Modifier
+                                .background(Color(0xFF101116).copy(alpha = 0.88f))
+                                .border(1.dp, Color.White.copy(alpha = 0.10f), panelShape)
+                        },
+                    ),
             ) {
                 Column(
                     modifier = Modifier
@@ -372,7 +383,7 @@ private fun LegacyTabletStreamsLayout(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .hazeSource(state = hazeState),
+                .then(if (!isDesktop) Modifier.hazeSource(state = hazeState) else Modifier),
         ) {
             if (tabletBackdrop != null) {
                 AsyncImage(
@@ -448,15 +459,25 @@ private fun LegacyTabletStreamsLayout(
                         bottom = 12.dp,
                     ),
             ) {
+                val panelShape = RoundedCornerShape(24.dp)
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(24.dp))
-                        .hazeEffect(state = hazeState) {
-                            inputScale = HazeInputScale.Fixed(0.66f)
-                            blurRadius = 56.dp
-                        }
-                        .background(Color.Black.copy(alpha = 0.36f)),
+                        .clip(panelShape)
+                        .then(
+                            if (!isDesktop) {
+                                Modifier
+                                    .hazeEffect(state = hazeState) {
+                                        inputScale = HazeInputScale.Fixed(0.66f)
+                                        blurRadius = 56.dp
+                                    }
+                                    .background(Color.Black.copy(alpha = 0.36f))
+                            } else {
+                                Modifier
+                                    .background(Color(0xFF101116).copy(alpha = 0.88f))
+                                    .border(1.dp, Color.White.copy(alpha = 0.10f), panelShape)
+                            },
+                        ),
                 ) {
                     CompositionLocalProvider(LocalOnBackdrop provides true) {
                         Column(

@@ -924,6 +924,7 @@ impl WindowsMpvPlayer {
                 // Keep OpenGL capture FBOs at 8-bit RGBA (matching our GL_RGBA8 target) to cut
                 // integrated-GPU memory bandwidth in half and guarantee opaque black pillarboxes.
                 set_option_string(mpv, "fbo-format", "rgba8");
+                set_option_string(mpv, "background", "color");
                 set_option_string(mpv, "background-color", "#000000");
             }
 
