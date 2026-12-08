@@ -76,10 +76,13 @@ internal actual object PlayerTrackPreferenceStorage {
 
     actual fun saveSubtitleDelayMs(videoId: String, delayMs: Int) {
         val id = videoId.normalizedStorageId() ?: return
-        store.putInt(
-            scopedKey(subtitleDelayMsKey, id),
-            delayMs.coerceIn(SUBTITLE_DELAY_MIN_MS, SUBTITLE_DELAY_MAX_MS),
-        )
+        val clamped = delayMs.coerceIn(SUBTITLE_DELAY_MIN_MS, SUBTITLE_DELAY_MAX_MS)
+        val key = scopedKey(subtitleDelayMsKey, id)
+        if (clamped == 0) {
+            store.remove(key)
+        } else {
+            store.putInt(key, clamped)
+        }
     }
 
     actual fun loadAudioDelayMs(audioOutputKey: String): Int? {

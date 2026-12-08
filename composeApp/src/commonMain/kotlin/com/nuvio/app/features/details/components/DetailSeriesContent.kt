@@ -77,6 +77,10 @@ import com.nuvio.app.core.ui.nuvioHorizontalScrollBleed
 import com.nuvio.app.core.ui.posterCardClickable
 import com.nuvio.app.core.ui.secondaryClick
 import com.nuvio.app.features.details.MetaDetails
+import com.nuvio.app.core.format.rememberCurrentEpochMs
+import com.nuvio.app.features.details.computeSeasonBingeSummary
+import com.nuvio.app.features.details.formatSeasonBingeText
+import com.nuvio.app.features.details.parseRuntimeMinutes
 import com.nuvio.app.isDesktop
 import com.nuvio.app.features.details.EpisodeRatingsVisibility
 import com.nuvio.app.features.details.MetaEpisodeCardStyle
@@ -222,6 +226,41 @@ fun DetailSeriesContent(
                         )
                     }
                     val seasonEpisodes = groupedEpisodes.getValue(seasonForContent)
+                    val fallbackEpisodeRuntime = remember(meta.runtime) { parseRuntimeMinutes(meta.runtime) }
+                    val seasonBingeText = remember(seasonEpisodes, progressByVideoId, watchedKeys, fallbackEpisodeRuntime, meta.id, meta.type) {
+                        computeSeasonBingeSummary(
+                            episodes = seasonEpisodes,
+                            fallbackRuntimeMinutes = fallbackEpisodeRuntime,
+                        ) { episode ->
+                            val episodeVideoId = buildPlaybackVideoId(
+                                parentMetaId = meta.id,
+                                seasonNumber = episode.season,
+                                episodeNumber = episode.episode,
+                                fallbackVideoId = episode.id,
+                            )
+                            progressByVideoId[episodeVideoId]?.isEffectivelyCompleted == true ||
+                                WatchingState.isEpisodeWatched(
+                                    watchedKeys = watchedKeys,
+                                    metaType = meta.type,
+                                    metaId = meta.id,
+                                    episode = episode,
+                                )
+                        }
+                    }.let { summary ->
+                        val nowEpochMs = rememberCurrentEpochMs()
+                        formatSeasonBingeText(summary, nowEpochMs)
+                    }
+                    if (!seasonBingeText.isNullOrBlank()) {
+                        Text(
+                            text = seasonBingeText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = horizontalScrollPadding),
+                        )
+                    }
                     if (episodeCardStyle == MetaEpisodeCardStyle.Horizontal) {
                         EpisodeHorizontalRow(
                             episodes = seasonEpisodes,

@@ -155,6 +155,9 @@ internal object NativePlayerBridge {
 
     external fun setSubtitleVisible(handle: Long, visible: Boolean)
     external fun setSubtitleDelayMs(handle: Long, delayMs: Int)
+    external fun frameStep(handle: Long, forward: Boolean): Boolean
+    external fun takeScreenshot(handle: Long, outputPath: String, includeSubtitles: Boolean): Boolean
+    external fun captureScreenshotBgra(handle: Long, includeSubtitles: Boolean): ByteArray?
     external fun applySubtitleStyle(
         handle: Long,
         textColor: String,

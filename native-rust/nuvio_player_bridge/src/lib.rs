@@ -16,10 +16,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use jni_abi::{
-    detach_current_thread, get_env_did_attach, jstring_array_to_vec, jstring_to_string,
-    set_long_array_region, string_to_jstring, throw_illegal_state, JBoolean, JFloat, JInt, JLong,
-    JLongArray, JNIEnv, JMethodID, JObject, JObjectArray, JString, JValue, JavaVM, JNI_FALSE,
-    JNI_TRUE,
+    bytes_to_jbytearray, detach_current_thread, get_env_did_attach, jstring_array_to_vec,
+    jstring_to_string, set_long_array_region, string_to_jstring, throw_illegal_state, JBoolean,
+    JByteArray, JFloat, JInt, JLong, JLongArray, JNIEnv, JMethodID, JObject, JObjectArray,
+    JString, JValue, JavaVM, JNI_FALSE, JNI_TRUE,
 };
 use mpv::{
     cleanup_stale_demuxer_cache, demuxer_cache_dir, ensure_c_numeric_locale, get_property_f64,
@@ -1971,6 +1971,49 @@ impl WindowsMpvPlayer {
         }
     }
 
+    fn frame_step(&self, forward: bool) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Ok(st) = self.mpv_state.lock() else {
+            return false;
+        };
+        if st.mpv.is_null() {
+            return false;
+        }
+        let cmd = if forward { "frame-step" } else { "frame-back-step" };
+        mpv::run_command(st.mpv, &[cmd]).is_ok()
+    }
+
+    fn take_screenshot(&self, output_path: &str, include_subtitles: bool) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst) || output_path.is_empty() {
+            return false;
+        }
+        let Ok(st) = self.mpv_state.lock() else {
+            return false;
+        };
+        if st.mpv.is_null() {
+            return false;
+        }
+        set_property_string(st.mpv, "screenshot-format", "png");
+        set_property_string(st.mpv, "screenshot-png-compression", "4");
+        let mode = if include_subtitles { "subtitles" } else { "video" };
+        mpv::run_command(st.mpv, &["screenshot-to-file", output_path, mode]).is_ok()
+    }
+
+    fn capture_screenshot_bgra(&self, include_subtitles: bool) -> Option<(i32, i32, Vec<u8>)> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return None;
+        }
+        let Ok(cr) = self.capture_renderer.lock() else {
+            return None;
+        };
+        let Some(ref worker) = *cr else {
+            return None;
+        };
+        worker.capture_screenshot_bgra(include_subtitles)
+    }
+
     fn apply_subtitle_appearance(
         &self,
         font: &str,
@@ -3218,6 +3261,55 @@ pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativeP
     if let Some(p) = borrow_player(handle) {
         p.remove_external_subtitles_and_select(trackId);
     }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_frameStep(
+    _env: *mut JNIEnv,
+    _obj: JObject,
+    handle: JLong,
+    forward: JBoolean,
+) -> JBoolean {
+    if borrow_player(handle).is_some_and(|p| p.frame_step(forward == JNI_TRUE)) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_takeScreenshot(
+    env: *mut JNIEnv,
+    _obj: JObject,
+    handle: JLong,
+    outputPath: JString,
+    includeSubtitles: JBoolean,
+) -> JBoolean {
+    let path_str = jstring_to_string(env, outputPath);
+    if borrow_player(handle).is_some_and(|p| p.take_screenshot(&path_str, includeSubtitles == JNI_TRUE)) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_captureScreenshotBgra(
+    env: *mut JNIEnv,
+    _obj: JObject,
+    handle: JLong,
+    includeSubtitles: JBoolean,
+) -> JByteArray {
+    let Some((w, h, pixels)) = borrow_player(handle)
+        .and_then(|p| p.capture_screenshot_bgra(includeSubtitles == JNI_TRUE))
+    else {
+        return ptr::null_mut();
+    };
+    let mut packed = Vec::with_capacity(8 + pixels.len());
+    packed.extend_from_slice(&w.to_le_bytes());
+    packed.extend_from_slice(&h.to_le_bytes());
+    packed.extend_from_slice(&pixels);
+    bytes_to_jbytearray(env, &packed)
 }
 
 #[no_mangle]

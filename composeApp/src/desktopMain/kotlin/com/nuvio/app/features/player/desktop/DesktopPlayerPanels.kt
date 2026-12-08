@@ -77,7 +77,12 @@ import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.nuvio.app.DesktopSmoothWheelScroll
 import com.nuvio.app.features.player.AudioTrack
+import com.nuvio.app.features.audiosync.AudioSyncSettings
+import com.nuvio.app.features.audiosync.SubtitleSyncStatus
+import com.nuvio.app.features.autosync.AutoSyncState
+import com.nuvio.app.features.autosync.AutoSyncSyncedSubtitle
 import com.nuvio.app.features.player.BuiltInSubtitleFonts
+import com.nuvio.app.features.player.NightMode
 import com.nuvio.app.features.player.PlayerControlChapter
 import com.nuvio.app.features.player.PlayerControlEpisodeItem
 import com.nuvio.app.features.player.PlayerControlFilterItem
@@ -102,6 +107,7 @@ internal enum class DesktopPlayerModal {
     Shortcuts,
     SubmitIntro,
     Party,
+    SleepTimer,
 }
 
 internal data class DesktopPlayerThemeColors(
@@ -201,6 +207,13 @@ internal fun DesktopPlayerModalHost(
     onToggleStatsHud: () -> Unit,
     onPictureStateChange: (DesktopVideoPictureState) -> Unit,
     onResetPictureState: () -> Unit,
+    getPositionMs: () -> Long = { positionMs },
+    audioEnhancement: DesktopAudioEnhancementState = DesktopAudioEnhancementState(),
+    onNightModeChange: (NightMode) -> Unit = {},
+    onVoiceBoostChange: (Boolean) -> Unit = {},
+    onAudioAmplificationChange: (Int) -> Unit = {},
+    sleepTimer: DesktopSleepTimerState = DesktopSleepTimerState(),
+    onSelectSleepTimer: (DesktopSleepTimerState) -> Unit = {},
 ) {
     var renderedModal by remember { mutableStateOf(DesktopPlayerModal.None) }
     if (modal != DesktopPlayerModal.None) {
@@ -286,12 +299,23 @@ internal fun DesktopPlayerModalHost(
                         DesktopPlayerModal.Audio -> AudioTracksRailPanel(
                             state = state,
                             audioTracks = audioTracks,
+                            audioEnhancement = audioEnhancement,
                             theme = theme,
                             onSelectAudioTrack = onSelectAudioTrack,
+                            onNightModeChange = onNightModeChange,
+                            onVoiceBoostChange = onVoiceBoostChange,
+                            onAudioAmplificationChange = onAudioAmplificationChange,
+                        )
+                        DesktopPlayerModal.SleepTimer -> SleepTimerSidePanel(
+                            sleepTimer = sleepTimer,
+                            theme = theme,
+                            onSelectSleepTimer = onSelectSleepTimer,
+                            onDismiss = onDismiss,
                         )
                         DesktopPlayerModal.Subtitles -> SubtitlesMultiRailPanel(
                             state = state,
                             theme = theme,
+                            getPositionMs = getPositionMs,
                             onDismiss = onDismiss,
                             onSendEvent = onSendEvent,
                         )
@@ -475,18 +499,23 @@ private fun SpeedRailPanel(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AudioTracksRailPanel(
     state: PlayerControlsState,
     audioTracks: List<AudioTrack>,
+    audioEnhancement: DesktopAudioEnhancementState,
     theme: DesktopPlayerThemeColors,
     onSelectAudioTrack: (Int) -> Unit,
+    onNightModeChange: (NightMode) -> Unit,
+    onVoiceBoostChange: (Boolean) -> Unit,
+    onAudioAmplificationChange: (Int) -> Unit,
 ) {
     PanelSurface(
         theme = theme,
         modifier = Modifier
-            .width(380.dp)
-            .heightIn(max = 540.dp),
+            .width(400.dp)
+            .heightIn(max = 580.dp),
     ) {
         Text(
             text = state.audioTracksPanelTitle,
@@ -495,32 +524,203 @@ private fun AudioTracksRailPanel(
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(bottom = 12.dp),
         )
-        if (audioTracks.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 24.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = state.noAudioTracksLabel,
-                    color = theme.textMuted,
-                    fontSize = 14.sp,
-                )
-            }
-        } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(audioTracks, key = { "${it.index}:${it.id}" }) { track ->
-                    val label = track.label.ifBlank {
-                        track.language?.takeIf(String::isNotBlank) ?: "Track ${track.index + 1}"
-                    }
-                    TrackRowItem(
-                        label = label,
-                        selected = track.isSelected,
-                        theme = theme,
-                        onClick = { onSelectAudioTrack(track.index) },
+        Column(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (audioTracks.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 18.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = state.noAudioTracksLabel,
+                        color = theme.textMuted,
+                        fontSize = 14.sp,
                     )
                 }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    audioTracks.forEach { track ->
+                        val label = track.label.ifBlank {
+                            track.language?.takeIf(String::isNotBlank) ?: "Track ${track.index + 1}"
+                        }
+                        TrackRowItem(
+                            label = label,
+                            selected = track.isSelected,
+                            theme = theme,
+                            onClick = { onSelectAudioTrack(track.index) },
+                        )
+                    }
+                }
+            }
+
+            StyleSectionCard(theme) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Audio Enhancement",
+                        color = theme.textSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (audioEnhancement.isModified) {
+                        SmallPillButton("Reset", theme) {
+                            onNightModeChange(NightMode.OFF)
+                            onVoiceBoostChange(false)
+                            onAudioAmplificationChange(0)
+                        }
+                    }
+                }
+                Text(
+                    text = "Night Mode (lifts quiet dialogue, tames explosions)",
+                    color = theme.textMuted,
+                    fontSize = 11.sp,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        NightMode.OFF to "Off",
+                        NightMode.LIGHT to "Light",
+                        NightMode.MEDIUM to "Medium",
+                        NightMode.STRONG to "Strong",
+                    ).forEach { (mode, label) ->
+                        SmallPillButton(
+                            label = label,
+                            theme = theme,
+                            highlighted = audioEnhancement.nightMode == mode,
+                        ) { onNightModeChange(mode) }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Voice Boost (Clarity EQ)", color = theme.textPrimary, fontSize = 12.sp)
+                    SmallPillButton(
+                        label = if (audioEnhancement.voiceBoost) state.onLabel else state.offLabel,
+                        theme = theme,
+                        highlighted = audioEnhancement.voiceBoost,
+                    ) { onVoiceBoostChange(!audioEnhancement.voiceBoost) }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Volume Boost", color = theme.textPrimary, fontSize = 12.sp)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StepCircleButton("-", theme) {
+                            onAudioAmplificationChange((audioEnhancement.amplificationDb - 2).coerceIn(0, 12))
+                        }
+                        Text(
+                            text = if (audioEnhancement.amplificationDb > 0) "+${audioEnhancement.amplificationDb} dB" else "0 dB",
+                            color = theme.textPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        StepCircleButton("+", theme) {
+                            onAudioAmplificationChange((audioEnhancement.amplificationDb + 2).coerceIn(0, 12))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SleepTimerSidePanel(
+    sleepTimer: DesktopSleepTimerState,
+    theme: DesktopPlayerThemeColors,
+    onSelectSleepTimer: (DesktopSleepTimerState) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    androidx.compose.runtime.LaunchedEffect(sleepTimer.mode, sleepTimer.expiresAtEpochMs) {
+        while (sleepTimer.mode == SleepTimerMode.DURATION) {
+            nowMs = System.currentTimeMillis()
+            kotlinx.coroutines.delay(1_000L)
+        }
+    }
+    PanelSurface(
+        theme = theme,
+        modifier = Modifier
+            .width(340.dp)
+            .heightIn(max = 520.dp),
+    ) {
+        PanelHeaderRow(
+            title = "Sleep Timer",
+            theme = theme,
+            onClose = onDismiss,
+        )
+        if (sleepTimer.mode != SleepTimerMode.OFF) {
+            StyleSectionCard(theme) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val statusText = when (sleepTimer.mode) {
+                        SleepTimerMode.DURATION -> "Stopping in ${DesktopSleepTimerState.formatCountdown(sleepTimer.remainingMs(nowMs))}"
+                        SleepTimerMode.END_OF_CONTENT -> "Stopping at end of video"
+                        SleepTimerMode.OFF -> ""
+                    }
+                    Text(statusText, color = theme.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    if (sleepTimer.mode == SleepTimerMode.DURATION) {
+                        SmallPillButton("+15m", theme) {
+                            val now = System.currentTimeMillis()
+                            onSelectSleepTimer(DesktopSleepTimerState.extendDuration(sleepTimer, now, 15))
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            TrackRowItem(
+                label = "Off",
+                selected = sleepTimer.mode == SleepTimerMode.OFF,
+                theme = theme,
+            ) {
+                onSelectSleepTimer(DesktopSleepTimerState())
+                onDismiss()
+            }
+            listOf(15, 30, 45, 60).forEach { minutes ->
+                val activeMinutes = if (sleepTimer.mode == SleepTimerMode.DURATION) {
+                    ((sleepTimer.remainingMs(nowMs) + 59_999L) / 60_000L).toInt()
+                } else {
+                    -1
+                }
+                TrackRowItem(
+                    label = "$minutes minutes",
+                    selected = sleepTimer.mode == SleepTimerMode.DURATION && activeMinutes in (minutes - 1)..minutes,
+                    theme = theme,
+                ) {
+                    onSelectSleepTimer(DesktopSleepTimerState.startDuration(System.currentTimeMillis(), minutes))
+                    onDismiss()
+                }
+            }
+            TrackRowItem(
+                label = "End of Episode / Movie",
+                selected = sleepTimer.mode == SleepTimerMode.END_OF_CONTENT,
+                theme = theme,
+            ) {
+                onSelectSleepTimer(DesktopSleepTimerState.startEndOfContent())
+                onDismiss()
             }
         }
     }
@@ -610,6 +810,7 @@ private fun TrackRowItem(
 private fun SubtitlesMultiRailPanel(
     state: PlayerControlsState,
     theme: DesktopPlayerThemeColors,
+    getPositionMs: () -> Long,
     onDismiss: () -> Unit,
     onSendEvent: (String, Double) -> Unit,
 ) {
@@ -850,7 +1051,14 @@ private fun SubtitlesMultiRailPanel(
                     )
 
                     StyleSectionCard(theme) {
-                        Text(state.subtitleDelayLabel, color = theme.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(state.subtitleDelayLabel, color = theme.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            SmallPillButton(state.resetLabel, theme) { onSendEvent("subtitleDelayReset", 0.0) }
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -858,17 +1066,98 @@ private fun SubtitlesMultiRailPanel(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
+                                SmallPillButton("-1s", theme) { onSendEvent("subtitleDelayDelta", -1000.0) }
                                 StepCircleButton("-", theme) { onSendEvent("subtitleDelayDelta", -100.0) }
-                                Text(formatDelaySec(state.subtitleDelayMs), color = theme.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                                StepCircleButton("+", theme) { onSendEvent("subtitleDelayDelta", 100.0) }
                             }
-                            SmallPillButton(state.resetLabel, theme) { onSendEvent("subtitleDelayReset", 0.0) }
+                            Text(
+                                text = formatSubtitleDelayLabel(state.subtitleDelayMs),
+                                color = theme.textPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                StepCircleButton("+", theme) { onSendEvent("subtitleDelayDelta", 100.0) }
+                                SmallPillButton("+1s", theme) { onSendEvent("subtitleDelayDelta", 1000.0) }
+                            }
+                        }
+
+                        var twoTapState by remember { mutableStateOf(SubtitleTwoTapSyncState()) }
+                        Text(
+                            text = "2-Tap Sync (Z / X in player)",
+                            color = theme.textMuted,
+                            fontSize = 11.sp,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val heardText = twoTapState.heardAtMs?.let { "Heard ${formatShortSyncTimestamp(it)}" } ?: "I Heard It"
+                            val seenText = twoTapState.seenAtMs?.let { "Saw ${formatShortSyncTimestamp(it)}" } ?: "I Saw Sub"
+                            SmallPillButton(
+                                label = heardText,
+                                theme = theme,
+                                highlighted = twoTapState.heardAtMs != null,
+                            ) {
+                                val nowPos = getPositionMs()
+                                val seen = twoTapState.seenAtMs
+                                if (seen != null) {
+                                    val delta = computeTwoTapSubtitleDeltaMs(heardAtMs = nowPos, seenAtMs = seen)
+                                    onSendEvent("subtitleDelayDelta", delta.toDouble())
+                                    twoTapState = SubtitleTwoTapSyncState(lastAppliedDeltaMs = delta)
+                                } else {
+                                    twoTapState = twoTapState.copy(heardAtMs = nowPos, lastAppliedDeltaMs = null)
+                                }
+                            }
+                            SmallPillButton(
+                                label = seenText,
+                                theme = theme,
+                                highlighted = twoTapState.seenAtMs != null,
+                            ) {
+                                val nowPos = getPositionMs()
+                                val heard = twoTapState.heardAtMs
+                                if (heard != null) {
+                                    val delta = computeTwoTapSubtitleDeltaMs(heardAtMs = heard, seenAtMs = nowPos)
+                                    onSendEvent("subtitleDelayDelta", delta.toDouble())
+                                    twoTapState = SubtitleTwoTapSyncState(lastAppliedDeltaMs = delta)
+                                } else {
+                                    twoTapState = twoTapState.copy(seenAtMs = nowPos, lastAppliedDeltaMs = null)
+                                }
+                            }
+                            if (twoTapState.heardAtMs != null || twoTapState.seenAtMs != null) {
+                                SmallPillButton("Clear", theme) {
+                                    twoTapState = SubtitleTwoTapSyncState()
+                                }
+                            }
+                        }
+                        when {
+                            twoTapState.heardAtMs != null && twoTapState.seenAtMs == null ->
+                                Text("Now tap \"I Saw Sub\" when that spoken line appears.", color = theme.accent, fontSize = 11.sp)
+                            twoTapState.seenAtMs != null && twoTapState.heardAtMs == null ->
+                                Text("Now tap \"I Heard It\" when you hear that line spoken.", color = theme.accent, fontSize = 11.sp)
+                            twoTapState.lastAppliedDeltaMs != null ->
+                                Text(
+                                    text = "Applied ${formatSubtitleDelayLabel(twoTapState.lastAppliedDeltaMs ?: 0)} sync",
+                                    color = theme.accent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
                         }
                     }
 
                     if (state.hasSelectedAddonSubtitle) {
+                        val autoSyncStatus by AutoSyncSyncedSubtitle.status.collectAsState()
+                        val speechModel by SubtitleSyncStatus.speechModel.collectAsState()
+                        val audioFallbackOn by AudioSyncSettings.fallbackEnabled.collectAsState()
+                        val activeAddonOption = activeOptions.firstOrNull {
+                            (it.id == pendingOptionId || (pendingOptionId.isBlank() && it.isSelected)) && it.kind != "builtIn"
+                        }
+
                         StyleSectionCard(theme) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -879,6 +1168,50 @@ private fun SubtitlesMultiRailPanel(
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     SmallPillButton(state.reloadSmallLabel, theme) { onSendEvent("subtitleAutoSyncReload", 0.0) }
                                     SmallPillButton(state.captureLineLabel, theme) { onSendEvent("subtitleAutoSyncCapture", 0.0) }
+                                }
+                            }
+                            val statusText = when (autoSyncStatus?.state) {
+                                AutoSyncState.IN_PROGRESS -> "Syncing subtitles to track/audio..."
+                                AutoSyncState.SYNCED -> "Auto-synced to video"
+                                AutoSyncState.NOT_NEEDED -> "Already in sync"
+                                AutoSyncState.NO_REFERENCE -> "No reference sub — try AI Audio Sync"
+                                AutoSyncState.NO_FIT -> "Timeline mismatch — try AI Audio Sync"
+                                AutoSyncState.FAILED -> "Auto-sync unavailable — use 2-Tap or AI Sync"
+                                null -> if (audioFallbackOn) "Audio AI sync active on addon selection" else "Ready to sync"
+                            }
+                            Text(
+                                text = statusText,
+                                color = if (autoSyncStatus?.state == AutoSyncState.SYNCED || autoSyncStatus?.state == AutoSyncState.NOT_NEEDED) theme.accent else theme.textMuted,
+                                fontSize = 11.sp,
+                            )
+                            if (speechModel.supported) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("AI Audio Sync", color = theme.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                    when {
+                                        speechModel.downloading -> {
+                                            Text("Downloading ${(speechModel.progress * 100f).roundToInt()}%", color = theme.accent, fontSize = 11.sp)
+                                        }
+                                        !speechModel.downloaded -> {
+                                            SmallPillButton("Download Model (~${speechModel.sizeMb} MB)", theme) {
+                                                SubtitleSyncStatus.modelActions?.download()
+                                            }
+                                        }
+                                        else -> {
+                                            SmallPillButton("Sync with Audio", theme, highlighted = audioFallbackOn) {
+                                                AudioSyncSettings.setFallbackEnabled(true)
+                                                val idx = activeAddonOption?.index ?: -1
+                                                if (idx >= 0) {
+                                                    onSendEvent("selectAddonSubtitle", idx.toDouble())
+                                                } else {
+                                                    onSendEvent("subtitleAutoSyncReload", 0.0)
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             if (state.subtitleAutoSyncIsLoading) {
@@ -2312,6 +2645,12 @@ private fun ShortcutsSidePanel(
             "M" to "Mute / Unmute",
             "F / F11 / Double-click" to "Toggle Fullscreen",
             "C / A" to "Subtitles / Audio tracks",
+            "Z / X (or [ / ])" to "Subtitle delay -/+ 0.1s (Shift: 0.5s)",
+            "\\" to "Reset subtitle delay",
+            "W" to "What did they say? (-8s + temp subs)",
+            "T" to "Sleep timer",
+            ", / ." to "Frame step backward / forward",
+            "S / Shift+S" to "Save PNG screenshot (+ subs)",
             "V" to "Picture & HDR panel",
             "I / Shift+I" to "Stream Info / Live Stats HUD",
             "H" to "Keyboard shortcuts",

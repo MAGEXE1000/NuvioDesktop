@@ -57,6 +57,9 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.nuvio.app.core.format.extractReleaseYearForDisplay
+import com.nuvio.app.core.format.formatEndsAtFromMinutes
+import com.nuvio.app.core.format.rememberCurrentEpochMs
+import com.nuvio.app.features.details.parseRuntimeMinutes
 import com.nuvio.app.core.ui.ArtworkBackdrop
 import com.nuvio.app.core.ui.NuvioTokens
 import com.nuvio.app.core.ui.featherArtwork
@@ -460,6 +463,22 @@ private fun TabletHeroMetaRow(meta: MetaDetails, showImdbRating: Boolean) {
                 color = colorScheme.onBackground,
                 maxLines = 1,
             )
+        }
+        val runtimeMinutes = remember(meta.runtime) { parseRuntimeMinutes(meta.runtime) }
+        if (runtimeMinutes != null && runtimeMinutes > 0) {
+            val nowEpochMs = rememberCurrentEpochMs()
+            formatEndsAtFromMinutes(nowEpochMs, runtimeMinutes)?.let { endsAtText ->
+                Text(
+                    text = "· $endsAtText",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = NuvioTokens.Type.bodyMd,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = NuvioTokens.LetterSpacing.none,
+                    ),
+                    color = colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
         }
         meta.ageRating?.takeIf { it.isNotBlank() }?.let { rating ->
             DetailHeroMetaBadge(text = rating)

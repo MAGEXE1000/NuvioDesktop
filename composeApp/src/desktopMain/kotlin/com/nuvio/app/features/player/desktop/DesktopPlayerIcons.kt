@@ -319,4 +319,30 @@ internal object DesktopPlayerIcons {
             "M3 17v2h6v-2H3ZM3 5v2h10V5H3Zm10 16v-2h8v-2h-8v-2h-2v6h2ZM7 9v2H3v2h4v2h2V9H7Zm14 4v-2H11v2h10Zm-6-4h2V7h4V5h-4V3h-2v6Z",
         )
     }
+
+    val SleepTimer: ImageVector by lazy {
+        stroked(
+            "PlayerSleepTimer",
+            1.9f,
+            "M20.35 15.65A9 9 0 0 1 8.35 3.65a9 9 0 1 0 12 12Z",
+        )
+    }
+
+    val Replay: ImageVector by lazy {
+        stroked(
+            "PlayerReplay",
+            1.9f,
+            "M3 12a9 9 0 1 0 3-6.7L3 8",
+            "M3 3v5h5",
+        )
+    }
+
+    val Camera: ImageVector by lazy {
+        stroked(
+            "PlayerCamera",
+            1.85f,
+            "M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z",
+            "M12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
+        )
+    }
 }

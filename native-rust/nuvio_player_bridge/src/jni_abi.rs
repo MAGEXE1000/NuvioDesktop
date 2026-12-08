@@ -24,6 +24,7 @@ pub type JClass = *mut c_void;
 pub type JString = *mut c_void;
 pub type JArray = *mut c_void;
 pub type JObjectArray = *mut c_void;
+pub type JByteArray = *mut c_void;
 pub type JLongArray = *mut c_void;
 pub type JThrowable = *mut c_void;
 pub type JMethodID = *mut c_void;
@@ -274,7 +275,7 @@ pub struct JNINativeInterface {
 
     // New*Array: 8 pointers
     pub NewBooleanArray: FnPtr,
-    pub NewByteArray: FnPtr,
+    pub NewByteArray: unsafe extern "system" fn(*mut JNIEnv, JSize) -> JByteArray,
     pub NewCharArray: FnPtr,
     pub NewShortArray: FnPtr,
     pub NewIntArray: FnPtr,
@@ -314,7 +315,8 @@ pub struct JNINativeInterface {
 
     // Set*ArrayRegion: 8 pointers
     pub SetBooleanArrayRegion: FnPtr,
-    pub SetByteArrayRegion: FnPtr,
+    pub SetByteArrayRegion:
+        unsafe extern "system" fn(*mut JNIEnv, JByteArray, JSize, JSize, *const JByte),
     pub SetCharArrayRegion: FnPtr,
     pub SetShortArrayRegion: FnPtr,
     pub SetIntArrayRegion: FnPtr,
@@ -405,6 +407,24 @@ pub unsafe fn set_long_array_region(env: *mut JNIEnv, array: JLongArray, values:
     if count > 0 {
         (vtable.SetLongArrayRegion)(env, array, 0, count, values.as_ptr());
     }
+}
+
+pub unsafe fn bytes_to_jbytearray(env: *mut JNIEnv, values: &[u8]) -> JByteArray {
+    if env.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(count) = JSize::try_from(values.len()) else {
+        return ptr::null_mut();
+    };
+    let vtable = &*(*env).functions;
+    let array = (vtable.NewByteArray)(env, count);
+    if array.is_null() {
+        return ptr::null_mut();
+    }
+    if count > 0 {
+        (vtable.SetByteArrayRegion)(env, array, 0, count, values.as_ptr().cast::<JByte>());
+    }
+    array
 }
 
 pub unsafe fn throw_illegal_state(env: *mut JNIEnv, message: &str) {

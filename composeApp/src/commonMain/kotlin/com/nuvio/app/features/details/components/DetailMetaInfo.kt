@@ -40,6 +40,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nuvio.app.core.build.AppFeaturePolicy
+import com.nuvio.app.core.format.formatEndsAtFromMinutes
+import com.nuvio.app.core.format.rememberCurrentEpochMs
+import com.nuvio.app.features.details.parseRuntimeMinutes
 import com.nuvio.app.core.ui.nuvioDesktopDragScroll
 import com.nuvio.app.core.ui.nuvioHorizontalScrollBleed
 import com.nuvio.app.isDesktop
@@ -126,6 +129,18 @@ fun DetailMetaInfo(
                         color = MaterialTheme.colorScheme.onBackground,
                         fontWeight = FontWeight.Bold,
                     )
+                    val runtimeMinutes = remember(meta.runtime) { parseRuntimeMinutes(meta.runtime) }
+                    if (runtimeMinutes != null && runtimeMinutes > 0) {
+                        val nowEpochMs = rememberCurrentEpochMs()
+                        formatEndsAtFromMinutes(nowEpochMs, runtimeMinutes)?.let { endsAtText ->
+                            Text(
+                                text = "· $endsAtText",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
                 }
                 ageBadge?.let { badge ->
                     DetailHeroMetaBadge(text = badge)

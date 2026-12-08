@@ -2,19 +2,19 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, Weak};
+use std::sync::{mpsc, Arc, Condvar, Mutex, Once, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::d3d_interop::D3d11WglInterop;
 
 use crate::mpv::{
-    get_property_f64, get_property_string, mpv_api, MpvHandle, MpvOpenGlFbo,
-    MpvOpenGlInitParams, MpvRenderContext, MpvRenderParam, MPV_RENDER_PARAM_API_TYPE,
-    MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID,
-    MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_PARAM_SW_FORMAT,
-    MPV_RENDER_PARAM_SW_POINTER, MPV_RENDER_PARAM_SW_SIZE, MPV_RENDER_PARAM_SW_STRIDE,
-    MPV_RENDER_UPDATE_FRAME,
+    get_property_f64, get_property_i64, get_property_string, mpv_api, set_property_string,
+    MpvHandle, MpvOpenGlFbo, MpvOpenGlInitParams, MpvRenderContext, MpvRenderParam,
+    MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_FLIP_Y,
+    MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+    MPV_RENDER_PARAM_SW_FORMAT, MPV_RENDER_PARAM_SW_POINTER, MPV_RENDER_PARAM_SW_SIZE,
+    MPV_RENDER_PARAM_SW_STRIDE, MPV_RENDER_UPDATE_FRAME,
 };
 use crate::win32::{
     choose_pixel_format, module_instance, set_pixel_format, set_stretch_blt_mode, stretch_di_bits,
@@ -111,9 +111,15 @@ pub struct SharedGpuFrameMeta {
     pub nt_handle: usize,
 }
 
+struct ScreenshotRequest {
+    include_subtitles: bool,
+    reply: mpsc::SyncSender<Option<(i32, i32, Vec<u8>)>>,
+}
+
 pub struct CaptureRenderShared {
     front_frame: Mutex<FrameBuffer>,
     gpu_frame: Mutex<SharedGpuFrameMeta>,
+    screenshot_req: Mutex<Option<ScreenshotRequest>>,
     desired_size: AtomicU64,
     next_seq_alloc: AtomicU64,
     frame_seq: AtomicU64,
@@ -135,6 +141,7 @@ impl CaptureRenderShared {
         Arc::new(Self {
             front_frame: Mutex::new(FrameBuffer::default()),
             gpu_frame: Mutex::new(SharedGpuFrameMeta::default()),
+            screenshot_req: Mutex::new(None),
             desired_size: AtomicU64::new(packed),
             next_seq_alloc: AtomicU64::new(0),
             frame_seq: AtomicU64::new(0),
@@ -862,6 +869,97 @@ impl OffscreenGl {
         copied
     }
 
+    unsafe fn render_screenshot_bgra(
+        &self,
+        w: i32,
+        h: i32,
+        render_fn: impl FnOnce(u32) -> bool,
+    ) -> Option<Vec<u8>> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        if let Some(active_tex) = self.gl_active_texture {
+            active_tex(GL_TEXTURE0);
+        }
+        if let Some(bind_buf) = self.gl_bind_buffer {
+            bind_buf(GL_PIXEL_UNPACK_BUFFER, 0);
+        }
+        if let Some(pixel_store) = self.gl_pixel_storei {
+            pixel_store(GL_UNPACK_ALIGNMENT, 4);
+            pixel_store(GL_UNPACK_ROW_LENGTH, 0);
+        }
+        let mut shot_tex: u32 = 0;
+        let mut shot_fbo: u32 = 0;
+        (self.gl_gen_tex)(1, &mut shot_tex);
+        (self.gl_gen_fb)(1, &mut shot_fbo);
+        if shot_tex == 0 || shot_fbo == 0 {
+            if shot_fbo != 0 {
+                (self.gl_del_fb)(1, &shot_fbo);
+            }
+            if shot_tex != 0 {
+                (self.gl_del_tex)(1, &shot_tex);
+            }
+            return None;
+        }
+        (self.gl_bind_tex)(GL_TEXTURE_2D, shot_tex);
+        (self.gl_tex_param)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        (self.gl_tex_param)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        (self.gl_tex_img)(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA8,
+            w,
+            h,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            ptr::null(),
+        );
+        (self.gl_bind_fb)(GL_FRAMEBUFFER, shot_fbo);
+        (self.gl_fb_tex)(
+            GL_FRAMEBUFFER,
+            GL_COLOR_ATTACHMENT0,
+            GL_TEXTURE_2D,
+            shot_tex,
+            0,
+        );
+        let result = if (self.gl_check_fb)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
+            && render_fn(shot_fbo)
+        {
+            (self.gl_bind_fb)(GL_FRAMEBUFFER, shot_fbo);
+            if let Some(read_buf) = self.gl_read_buffer {
+                read_buf(GL_COLOR_ATTACHMENT0);
+            }
+            if let Some(bind_buf) = self.gl_bind_buffer {
+                bind_buf(GL_PIXEL_PACK_BUFFER, 0);
+            }
+            if let Some(pixel_store) = self.gl_pixel_storei {
+                pixel_store(GL_PACK_ALIGNMENT, 4);
+                pixel_store(GL_PACK_ROW_LENGTH, 0);
+                pixel_store(GL_PACK_SKIP_PIXELS, 0);
+                pixel_store(GL_PACK_SKIP_ROWS, 0);
+            }
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            (self.gl_read_pixels)(
+                0,
+                0,
+                w,
+                h,
+                GL_BGRA,
+                GL_UNSIGNED_BYTE,
+                pixels.as_mut_ptr().cast(),
+            );
+            Some(pixels)
+        } else {
+            None
+        };
+        (self.gl_bind_fb)(GL_FRAMEBUFFER, 0);
+        (self.gl_bind_tex)(GL_TEXTURE_2D, 0);
+        (self.gl_del_fb)(1, &shot_fbo);
+        (self.gl_del_tex)(1, &shot_tex);
+        result
+    }
+
     unsafe fn destroy(&mut self) {
         let _ = (self.wgl_make_current)(self.dummy_dc, self.hglrc);
         if let Some(ref mut interop) = self.d3d_interop {
@@ -1017,6 +1115,23 @@ impl CaptureRenderWorker {
     pub fn is_zero_copy_active(&self) -> bool {
         self.shared.zero_copy_active.load(Ordering::Acquire)
             && !self.shared.zero_copy_failed.load(Ordering::Acquire)
+    }
+
+    pub fn capture_screenshot_bgra(&self, include_subtitles: bool) -> Option<(i32, i32, Vec<u8>)> {
+        if self.shared.stopping.load(Ordering::Acquire) {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        if let Ok(mut slot) = self.shared.screenshot_req.lock() {
+            *slot = Some(ScreenshotRequest {
+                include_subtitles,
+                reply: tx,
+            });
+        } else {
+            return None;
+        }
+        self.shared.signal_wake();
+        rx.recv_timeout(Duration::from_secs(3)).ok().flatten()
     }
 
     /// Returns:
@@ -1242,6 +1357,115 @@ impl CaptureRenderWorker {
             }
             if shared.stopping.load(Ordering::SeqCst) {
                 break;
+            }
+
+            if let Some(req) = shared.screenshot_req.lock().ok().and_then(|mut g| g.take()) {
+                let raw_dw = get_property_i64(mpv, "video-out-params/dw", 0) as i32;
+                let raw_dh = get_property_i64(mpv, "video-out-params/dh", 0) as i32;
+                let (fb_w, fb_h) = if raw_dw >= MIN_CAPTURE_SIDE && raw_dh >= MIN_CAPTURE_SIDE {
+                    (raw_dw, raw_dh)
+                } else {
+                    let vw = get_property_i64(mpv, "video-params/w", 0) as i32;
+                    let vh = get_property_i64(mpv, "video-params/h", 0) as i32;
+                    if vw >= MIN_CAPTURE_SIDE && vh >= MIN_CAPTURE_SIDE {
+                        (vw, vh)
+                    } else if last_rendered_size.0 >= MIN_CAPTURE_SIDE && last_rendered_size.1 >= MIN_CAPTURE_SIDE {
+                        last_rendered_size
+                    } else {
+                        (DEFAULT_COMPOSE_CAPTURE_WIDTH, DEFAULT_COMPOSE_CAPTURE_HEIGHT)
+                    }
+                };
+                let (shot_w, shot_h) = compute_capture_render_size(
+                    fb_w,
+                    fb_h,
+                    MAX_ZEROCOPY_CAPTURE_WIDTH,
+                    MAX_ZEROCOPY_CAPTURE_HEIGHT,
+                );
+                let prev_sub_vis = if !req.include_subtitles {
+                    let cur = get_property_string(mpv, "sub-visibility", "yes");
+                    if cur != "no" {
+                        set_property_string(mpv, "sub-visibility", "no");
+                        Some(cur)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let shot_pixels: Option<Vec<u8>> = unsafe {
+                    match &mut backend {
+                        RenderBackend::OpenGl(gl) => {
+                            let _ = (gl.wgl_make_current)(gl.dummy_dc, gl.hglrc);
+                            gl.render_screenshot_bgra(shot_w, shot_h, |fbo| {
+                                let mut fbo_desc = MpvOpenGlFbo {
+                                    fbo: fbo as c_int,
+                                    w: shot_w,
+                                    h: shot_h,
+                                    internal_format: GL_RGBA8,
+                                };
+                                let mut flip_y: c_int = 0;
+                                let mut block_for_target_time: c_int = 0;
+                                let mut params = [
+                                    MpvRenderParam {
+                                        param_type: MPV_RENDER_PARAM_OPENGL_FBO,
+                                        data: (&mut fbo_desc as *mut MpvOpenGlFbo).cast(),
+                                    },
+                                    MpvRenderParam {
+                                        param_type: MPV_RENDER_PARAM_FLIP_Y,
+                                        data: (&mut flip_y as *mut c_int).cast(),
+                                    },
+                                    MpvRenderParam {
+                                        param_type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                                        data: (&mut block_for_target_time as *mut c_int).cast(),
+                                    },
+                                    MpvRenderParam {
+                                        param_type: MPV_RENDER_PARAM_INVALID,
+                                        data: ptr::null_mut(),
+                                    },
+                                ];
+                                rc_render(rctx, params.as_mut_ptr()) >= 0
+                            })
+                        }
+                        RenderBackend::Software => {
+                            let mut buf = vec![0u8; (shot_w * shot_h * 4) as usize];
+                            let mut sz = [shot_w, shot_h];
+                            let mut stride: usize = (shot_w * 4) as usize;
+                            let mut params = [
+                                MpvRenderParam {
+                                    param_type: MPV_RENDER_PARAM_SW_SIZE,
+                                    data: sz.as_mut_ptr().cast(),
+                                },
+                                MpvRenderParam {
+                                    param_type: MPV_RENDER_PARAM_SW_FORMAT,
+                                    data: sw_fmt.as_ptr() as *mut c_void,
+                                },
+                                MpvRenderParam {
+                                    param_type: MPV_RENDER_PARAM_SW_STRIDE,
+                                    data: (&mut stride as *mut usize).cast(),
+                                },
+                                MpvRenderParam {
+                                    param_type: MPV_RENDER_PARAM_SW_POINTER,
+                                    data: buf.as_mut_ptr().cast(),
+                                },
+                                MpvRenderParam {
+                                    param_type: MPV_RENDER_PARAM_INVALID,
+                                    data: ptr::null_mut(),
+                                },
+                            ];
+                            if rc_render(rctx, params.as_mut_ptr()) >= 0 {
+                                Some(buf)
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                };
+
+                if let Some(prev) = prev_sub_vis {
+                    set_property_string(mpv, "sub-visibility", &prev);
+                }
+                let _ = req.reply.send(shot_pixels.map(|pixels| (shot_w, shot_h, pixels)));
             }
 
             let update_flags = unsafe { rc_update(rctx) };

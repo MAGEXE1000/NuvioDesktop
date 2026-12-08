@@ -62,6 +62,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -116,13 +117,17 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nuvio.app.core.format.formatEndsAtLabel
+import com.nuvio.app.core.format.rememberCurrentEpochMs
 import com.nuvio.app.core.nativeopt.WindowsRustCore
 import com.nuvio.app.core.ui.NuvioAsyncImage as AsyncImage
 import com.nuvio.app.core.ui.NuvioDesktopImageScaling
 import com.nuvio.app.features.player.AudioTrack
+import com.nuvio.app.features.player.NightMode
 import com.nuvio.app.features.player.PlayerControlChapter
 import com.nuvio.app.features.player.PlayerControlsAction
 import com.nuvio.app.features.player.PlayerControlsState
+import com.nuvio.app.features.player.PlayerSettingsRepository
 import java.awt.Component
 import java.awt.Cursor
 import java.awt.Dialog
@@ -141,6 +146,7 @@ import javax.swing.WindowConstants
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -534,6 +540,13 @@ private fun DesktopNativePlayerOverlayContent(
     var showStatsHud by remember { mutableStateOf(false) }
     var liveStats by remember { mutableStateOf(DesktopPlayerLiveStats()) }
     val pictureState by DesktopPlayerPictureSettings.uiState.collectAsState()
+    val overlayScope = rememberCoroutineScope()
+    val playerSettings by PlayerSettingsRepository.uiState.collectAsState()
+    var audioEnhancement by remember(controller) { mutableStateOf(controller.audioEnhancementState) }
+    var whatDidTheySay by remember { mutableStateOf(WhatDidTheySaySession()) }
+    var sleepTimer by remember { mutableStateOf(DesktopSleepTimerState()) }
+    var sleepTimerNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var lastNotifiedDelaySessionKey by remember { mutableLongStateOf(-1L) }
 
     LaunchedEffect(controller) {
         desktopFullscreenChanges.collect {
@@ -579,6 +592,45 @@ private fun DesktopNativePlayerOverlayContent(
         toastMessage = text
         toastIcon = icon
         toastToken++
+    }
+
+    LaunchedEffect(controller, playerSettings.nightMode, playerSettings.audioAmplificationDb) {
+        controller.setNightMode(playerSettings.nightMode)
+        controller.setAudioAmplificationDb(playerSettings.audioAmplificationDb)
+        audioEnhancement = controller.audioEnhancementState
+    }
+
+    LaunchedEffect(controller.seekThumbnailSessionKey, state.subtitleDelayMs) {
+        val key = controller.seekThumbnailSessionKey
+        if (state.subtitleDelayMs != 0 && key > 0L && lastNotifiedDelaySessionKey != key) {
+            lastNotifiedDelaySessionKey = key
+            showToast(
+                "Restored subtitle sync: ${formatSubtitleDelayLabel(state.subtitleDelayMs)}",
+                DesktopPlayerIcons.Subtitles,
+            )
+        }
+    }
+
+    LaunchedEffect(sleepTimer.mode, sleepTimer.expiresAtEpochMs) {
+        if (sleepTimer.mode != SleepTimerMode.DURATION) return@LaunchedEffect
+        while (sleepTimer.mode == SleepTimerMode.DURATION) {
+            val now = System.currentTimeMillis()
+            sleepTimerNowMs = now
+            val remaining = sleepTimer.remainingMs(now)
+            if (sleepTimer.isExpired(now)) {
+                if (state.isPlaying) {
+                    controller.dispatchOverlayAction(PlayerControlsAction.TogglePlayback)
+                }
+                sleepTimer = DesktopSleepTimerState()
+                showToast("Sleep timer finished — paused", DesktopPlayerIcons.SleepTimer)
+                break
+            }
+            if (remaining in 1L..30_000L && !sleepTimer.warned30s) {
+                sleepTimer = sleepTimer.copy(warned30s = true)
+                showToast("Sleep timer: pausing in 30s", DesktopPlayerIcons.SleepTimer)
+            }
+            delay(1_000L)
+        }
     }
 
     LaunchedEffect(toastToken) {
@@ -663,6 +715,9 @@ private fun DesktopNativePlayerOverlayContent(
 
     fun openModal(target: DesktopPlayerModal) {
         noteActivity()
+        if (target == DesktopPlayerModal.Subtitles && whatDidTheySay.active) {
+            whatDidTheySay = WhatDidTheySaySession()
+        }
         when (target) {
             DesktopPlayerModal.Audio -> {
                 audioTracks = controller.getAudioTracks()
@@ -685,6 +740,55 @@ private fun DesktopNativePlayerOverlayContent(
                 activeModal = DesktopPlayerModal.SubmitIntro
             }
             else -> activeModal = target
+        }
+    }
+
+    fun triggerWhatDidTheySay(currentPosMs: Long) {
+        val targetMs = computeRewindTargetMs(currentPosMs, 8_000L)
+        val hasSubActive = state.subtitleLanguageItems.any { it.isSelected && it.key != "__off__" } ||
+            state.subtitleOptionItems.any { it.isSelected && it.languageKey != "__off__" }
+        if (!hasSubActive) {
+            val tempOpt = pickBestTemporarySubtitleOption(
+                options = state.subtitleOptionItems,
+                preferredLanguage = playerSettings.preferredSubtitleLanguage,
+            )
+            if (tempOpt != null) {
+                controller.dispatchOverlayEvent("subtitleVisibility", 1.0)
+                if (tempOpt.kind == "builtIn") {
+                    controller.dispatchOverlayEvent("selectBuiltInSubtitleTrack", tempOpt.index.toDouble())
+                } else {
+                    controller.dispatchOverlayEvent("selectAddonSubtitle", tempOpt.index.toDouble())
+                }
+                whatDidTheySay = WhatDidTheySaySession(
+                    active = true,
+                    restoreHideAtMs = currentPosMs + 500L,
+                    hadSubtitlesVisibleBefore = false,
+                    temporaryTrackApplied = true,
+                )
+                showToast("Rewound 8s + temp subtitles", DesktopPlayerIcons.Replay)
+            } else {
+                showToast("Rewound 8s (no subtitles)", DesktopPlayerIcons.Replay)
+            }
+        } else {
+            whatDidTheySay = WhatDidTheySaySession()
+            showToast("Rewound 8s", DesktopPlayerIcons.Replay)
+        }
+        controller.seekTo(targetMs)
+    }
+
+    fun triggerScreenshot(includeSubs: Boolean) {
+        val safeTitle = state.title.ifBlank { "Nuvio" }
+        overlayScope.launch {
+            val savedFile = withContext(Dispatchers.IO) {
+                val file = resolveScreenshotFile(safeTitle)
+                val ok = controller.takeScreenshot(file.absolutePath, includeSubs)
+                if (ok && file.exists() && file.length() > 0L) file else null
+            }
+            if (savedFile != null) {
+                showToast("Screenshot saved to Pictures\\Nuvio", DesktopPlayerIcons.Camera)
+            } else {
+                showToast("Screenshot failed", DesktopPlayerIcons.Camera)
+            }
         }
     }
 
@@ -764,6 +868,57 @@ private fun DesktopNativePlayerOverlayContent(
                 if (activeModal == DesktopPlayerModal.Shortcuts) activeModal = DesktopPlayerModal.None else openModal(DesktopPlayerModal.Shortcuts)
                 return true
             }
+            Key.Z, Key.LeftBracket -> {
+                val step = if (event.isShiftPressed) -500 else -100
+                controller.dispatchOverlayEvent("subtitleDelayDelta", step.toDouble())
+                showToast(
+                    formatSubtitleDelayToast((state.subtitleDelayMs + step).coerceIn(-60_000, 60_000)),
+                    DesktopPlayerIcons.Subtitles,
+                )
+                return true
+            }
+            Key.X, Key.RightBracket -> {
+                val step = if (event.isShiftPressed) 500 else 100
+                controller.dispatchOverlayEvent("subtitleDelayDelta", step.toDouble())
+                showToast(
+                    formatSubtitleDelayToast((state.subtitleDelayMs + step).coerceIn(-60_000, 60_000)),
+                    DesktopPlayerIcons.Subtitles,
+                )
+                return true
+            }
+            Key.Backslash -> {
+                controller.dispatchOverlayEvent("subtitleDelayReset", 0.0)
+                showToast(formatSubtitleDelayToast(0), DesktopPlayerIcons.Subtitles)
+                return true
+            }
+            Key.W -> {
+                triggerWhatDidTheySay(state.positionMs)
+                return true
+            }
+            Key.T -> {
+                if (activeModal == DesktopPlayerModal.SleepTimer) {
+                    activeModal = DesktopPlayerModal.None
+                } else {
+                    openModal(DesktopPlayerModal.SleepTimer)
+                }
+                return true
+            }
+            Key.Period -> {
+                if (controller.frameStep(true)) {
+                    showToast("Frame +1")
+                }
+                return true
+            }
+            Key.Comma -> {
+                if (controller.frameStep(false)) {
+                    showToast("Frame -1")
+                }
+                return true
+            }
+            Key.S -> {
+                triggerScreenshot(includeSubs = event.isShiftPressed)
+                return true
+            }
             Key.MediaPlayPause -> {
                 controller.dispatchMediaPlayback(null)
                 return true
@@ -805,7 +960,37 @@ private fun DesktopNativePlayerOverlayContent(
     }
 
     val displayedPositionMs = if (isScrubbing) scrubPositionMs else state.positionMs
+    val latestDisplayedPositionMs = rememberUpdatedState(displayedPositionMs)
     val effectiveDurationMs = state.durationMs.coerceAtLeast(0L)
+
+    LaunchedEffect(displayedPositionMs, whatDidTheySay.active, whatDidTheySay.restoreHideAtMs) {
+        if (shouldRestoreSubtitlesOff(whatDidTheySay, displayedPositionMs)) {
+            controller.dispatchOverlayEvent("subtitleVisibility", 0.0)
+            controller.dispatchOverlayEvent("selectBuiltInSubtitleTrack", -1.0)
+            whatDidTheySay = WhatDidTheySaySession()
+            showToast("Subtitles restored off", DesktopPlayerIcons.Subtitles)
+        }
+    }
+
+    LaunchedEffect(
+        sleepTimer.mode,
+        state.nextEpisodeVisible,
+        displayedPositionMs,
+        effectiveDurationMs,
+    ) {
+        if (sleepTimer.mode != SleepTimerMode.END_OF_CONTENT) return@LaunchedEffect
+        val nearEnd = effectiveDurationMs > 10_000L && displayedPositionMs >= effectiveDurationMs - 800L
+        if (state.nextEpisodeVisible || nearEnd) {
+            if (state.nextEpisodeVisible) {
+                controller.dispatchOverlayEvent("dismissNextEpisode", 0.0)
+            }
+            if (state.isPlaying) {
+                controller.dispatchOverlayAction(PlayerControlsAction.TogglePlayback)
+            }
+            sleepTimer = DesktopSleepTimerState()
+            showToast("Sleep timer: paused at end", DesktopPlayerIcons.SleepTimer)
+        }
+    }
     val isError = state.playbackErrorMessage.isNotBlank()
     val chromeTarget = chromeVisible &&
         !state.showOpeningOverlay &&
@@ -991,6 +1176,38 @@ private fun DesktopNativePlayerOverlayContent(
                         }
                     }
                 }
+            }
+        }
+
+        // Top-Left Active Sleep Timer Badge
+        val sleepBadgeText = if (!isInPip) sleepTimer.formatBadgeText(sleepTimerNowMs) else null
+        if (sleepBadgeText != null) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 24.dp, top = 20.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color.Black.copy(alpha = 0.62f))
+                    .border(1.dp, theme.accent.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                    .pointerHoverIcon(PointerIcon.Hand)
+                    .clickable { openModal(DesktopPlayerModal.SleepTimer) }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = DesktopPlayerIcons.SleepTimer,
+                    contentDescription = "Sleep Timer",
+                    tint = theme.accent,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = sleepBadgeText,
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                )
             }
         }
 
@@ -1280,6 +1497,14 @@ private fun DesktopNativePlayerOverlayContent(
                             ) {
                                 openModal(DesktopPlayerModal.Speed)
                             }
+                            BottomBarActionIcon(
+                                icon = DesktopPlayerIcons.Replay,
+                                label = "What did they say? (-8s)",
+                                hoverColor = theme.selectedSurface,
+                            ) {
+                                noteActivity()
+                                triggerWhatDidTheySay(latestDisplayedPositionMs.value)
+                            }
                         }
 
                         BottomBarActionIcon(
@@ -1334,6 +1559,22 @@ private fun DesktopNativePlayerOverlayContent(
                                 openModal(DesktopPlayerModal.Picture)
                             }
                             BottomBarActionIcon(
+                                icon = DesktopPlayerIcons.SleepTimer,
+                                label = "Sleep Timer",
+                                hoverColor = theme.selectedSurface,
+                                iconTint = if (sleepTimer.mode != SleepTimerMode.OFF) theme.accent else Color.White,
+                            ) {
+                                openModal(DesktopPlayerModal.SleepTimer)
+                            }
+                            BottomBarActionIcon(
+                                icon = DesktopPlayerIcons.Camera,
+                                label = "Screenshot (S)",
+                                hoverColor = theme.selectedSurface,
+                            ) {
+                                noteActivity()
+                                triggerScreenshot(includeSubs = false)
+                            }
+                            BottomBarActionIcon(
                                 icon = DesktopPlayerIcons.Info,
                                 label = state.streamInfoLabel,
                                 hoverColor = theme.selectedSurface,
@@ -1384,24 +1625,50 @@ private fun DesktopNativePlayerOverlayContent(
                         } else {
                             "${formatClockDuration(displayedPositionMs)} / ${formatClockDuration(effectiveDurationMs)}"
                         }
-                        Text(
-                            text = timeText,
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            style = TextStyle(
-                                fontFeatureSettings = "tnum",
-                                shadow = Shadow(Color.Black.copy(alpha = 0.7f), Offset(0f, 2f), 8f),
-                            ),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .pointerHoverIcon(PointerIcon.Hand)
-                                .clickable {
-                                    noteActivity()
-                                    showRemainingTime = !showRemainingTime
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = timeText,
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                style = TextStyle(
+                                    fontFeatureSettings = "tnum",
+                                    shadow = Shadow(Color.Black.copy(alpha = 0.7f), Offset(0f, 2f), 8f),
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .pointerHoverIcon(PointerIcon.Hand)
+                                    .clickable {
+                                        noteActivity()
+                                        showRemainingTime = !showRemainingTime
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                            )
+                            if (!isInPip && effectiveDurationMs > 0L) {
+                                val nowEpochMs = rememberCurrentEpochMs(refreshIntervalMs = 15_000L)
+                                val remainingMs = (effectiveDurationMs - displayedPositionMs).coerceAtLeast(0L)
+                                formatEndsAtLabel(
+                                    nowEpochMs = nowEpochMs,
+                                    remainingMs = remainingMs,
+                                    playbackSpeed = controller.cachedPlaybackSpeed,
+                                )?.let { endsAtText ->
+                                    Text(
+                                        text = "· $endsAtText",
+                                        color = Color.White.copy(alpha = 0.72f),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        style = TextStyle(
+                                            fontFeatureSettings = "tnum",
+                                            shadow = Shadow(Color.Black.copy(alpha = 0.7f), Offset(0f, 2f), 8f),
+                                        ),
+                                        maxLines = 1,
+                                    )
                                 }
-                                .padding(horizontal = 4.dp, vertical = 2.dp),
-                        )
+                            }
+                        }
                     }
                 }
             }
@@ -1483,6 +1750,41 @@ private fun DesktopNativePlayerOverlayContent(
             showStatsHud = showStatsHud,
             pictureState = pictureState,
             theme = theme,
+            getPositionMs = { latestDisplayedPositionMs.value },
+            audioEnhancement = audioEnhancement,
+            onNightModeChange = { mode ->
+                noteActivity()
+                PlayerSettingsRepository.setNightMode(mode)
+                controller.setNightMode(mode)
+                audioEnhancement = controller.audioEnhancementState
+                val label = mode.name.lowercase().replaceFirstChar { it.uppercase() }
+                showToast("Night Mode: $label", DesktopPlayerIcons.Audio)
+            },
+            onVoiceBoostChange = { enabled ->
+                noteActivity()
+                controller.setVoiceBoost(enabled)
+                audioEnhancement = controller.audioEnhancementState
+                showToast(if (enabled) "Voice Boost: On" else "Voice Boost: Off", DesktopPlayerIcons.Audio)
+            },
+            onAudioAmplificationChange = { db ->
+                noteActivity()
+                val clamped = db.coerceIn(0, 12)
+                PlayerSettingsRepository.setAudioAmplificationDb(clamped.coerceIn(0, 10))
+                controller.setAudioAmplificationDb(clamped)
+                audioEnhancement = controller.audioEnhancementState
+            },
+            sleepTimer = sleepTimer,
+            onSelectSleepTimer = { nextTimer ->
+                noteActivity()
+                sleepTimer = nextTimer
+                sleepTimerNowMs = System.currentTimeMillis()
+                val msg = when (nextTimer.mode) {
+                    SleepTimerMode.OFF -> "Sleep timer cancelled"
+                    SleepTimerMode.END_OF_CONTENT -> "Sleep timer: stop at end"
+                    SleepTimerMode.DURATION -> "Sleep timer set (${DesktopSleepTimerState.formatCountdown(nextTimer.remainingMs(sleepTimerNowMs))})"
+                }
+                showToast(msg, DesktopPlayerIcons.SleepTimer)
+            },
             onDismiss = { activeModal = DesktopPlayerModal.None },
             onSendEvent = { type, value ->
                 noteActivity()
@@ -2186,6 +2488,7 @@ private fun BottomBarActionIcon(
     hoverColor: Color,
     size: Dp = 38.dp,
     iconSize: Dp = 20.dp,
+    iconTint: Color = Color.White,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -2220,7 +2523,7 @@ private fun BottomBarActionIcon(
         Icon(
             imageVector = icon,
             contentDescription = label,
-            tint = Color.White,
+            tint = iconTint,
             modifier = Modifier.size(iconSize),
         )
     }

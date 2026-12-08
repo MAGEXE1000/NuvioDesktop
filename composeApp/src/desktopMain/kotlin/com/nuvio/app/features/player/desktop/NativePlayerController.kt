@@ -13,6 +13,7 @@ import com.nuvio.app.features.player.PlayerControlSubtitleCueItem
 import com.nuvio.app.features.player.PlayerControlSubtitleLanguageItem
 import com.nuvio.app.features.player.PlayerControlSubtitleOptionItem
 import com.nuvio.app.features.player.AudioTrack
+import com.nuvio.app.features.player.NightMode
 import com.nuvio.app.features.player.ParentalWarning
 import com.nuvio.app.features.player.PlayerControlsAction
 import com.nuvio.app.features.player.PlayerControlsState
@@ -48,6 +49,7 @@ import com.nuvio.app.features.p2p.computeEffectiveBufferedPositionMs
 import java.awt.Component
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import javax.swing.SwingUtilities
@@ -248,6 +250,11 @@ internal class NativePlayerController(
     private var pendingSubtitleDelayMs: Int? = null
     private var pendingSubtitleStyle: SubtitleStyleState? = null
     private var pendingUseLibass: Boolean = false
+    @Volatile
+    var audioEnhancementState: DesktopAudioEnhancementState = DesktopAudioEnhancementState(
+        voiceBoost = DesktopAudioEnhancementStore.loadVoiceBoost(),
+    )
+        private set
     private var lastSentControlsStructureKey: NativeControlsStructureKey? = null
     private var lastRawControlsStructureState: PlayerControlsState? = null
     private var lastControlsVisible: Boolean? = null
@@ -579,6 +586,7 @@ internal class NativePlayerController(
                         }
                         applyPendingSubtitleSettings()
                         applyVideoPicture(DesktopPlayerPictureSettings.uiState.value)
+                        applyAudioEnhancement()
                         val capW = requestedCaptureWidth
                         val capH = requestedCaptureHeight
                         if (capW >= 16 && capH >= 16) {
@@ -1542,6 +1550,7 @@ internal class NativePlayerController(
         handle.takeIf { it != 0L }?.let { current ->
             NativePlayerBridge.clearExternalSubtitles(current)
             NativePlayerBridge.addSubtitleUrl(current, url)
+            applyPendingSubtitleSettings()
         }
     }
 
@@ -1608,6 +1617,57 @@ internal class NativePlayerController(
     fun setStringProperty(name: String, value: String) {
         val current = handle.takeIf { it != 0L } ?: return
         runCatching { NativePlayerBridge.setStringProperty(current, name, value) }
+    }
+
+    override val supportsNightMode: Boolean = true
+
+    override val supportsAudioAmplification: Boolean = true
+
+    override fun setNightMode(mode: NightMode) {
+        if (audioEnhancementState.nightMode != mode) {
+            audioEnhancementState = audioEnhancementState.copy(nightMode = mode)
+            applyAudioEnhancement()
+        }
+    }
+
+    override fun setAudioAmplificationDb(db: Int) {
+        val clamped = db.coerceIn(0, 12)
+        if (audioEnhancementState.amplificationDb != clamped) {
+            audioEnhancementState = audioEnhancementState.copy(amplificationDb = clamped)
+            applyAudioEnhancement()
+        }
+    }
+
+    fun setVoiceBoost(enabled: Boolean) {
+        if (audioEnhancementState.voiceBoost != enabled) {
+            audioEnhancementState = audioEnhancementState.copy(voiceBoost = enabled)
+            DesktopAudioEnhancementStore.saveVoiceBoost(enabled)
+            applyAudioEnhancement()
+        }
+    }
+
+    private fun applyAudioEnhancement() {
+        val current = handle.takeIf { it != 0L } ?: return
+        val filterGraph = buildMpvAudioFilterGraph(audioEnhancementState)
+        runCatching { NativePlayerBridge.setStringProperty(current, "af", filterGraph) }
+    }
+
+    fun frameStep(forward: Boolean): Boolean {
+        val current = handle.takeIf { it != 0L } ?: return false
+        return runCatching { NativePlayerBridge.frameStep(current, forward) }.getOrDefault(false)
+    }
+
+    fun takeScreenshot(outputPath: String, includeSubtitles: Boolean = false): Boolean {
+        val current = handle.takeIf { it != 0L } ?: return false
+        val targetFile = File(outputPath)
+        val encodedBgra = runCatching {
+            val packed = NativePlayerBridge.captureScreenshotBgra(current, includeSubtitles)
+            packed != null && writeBgraScreenshotPng(packed, targetFile)
+        }.getOrDefault(false)
+        if (encodedBgra) return true
+        return runCatching {
+            NativePlayerBridge.takeScreenshot(current, outputPath, includeSubtitles)
+        }.getOrDefault(false)
     }
 
     fun applyVideoPicture(state: DesktopVideoPictureState) {

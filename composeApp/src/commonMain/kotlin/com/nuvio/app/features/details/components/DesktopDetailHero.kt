@@ -63,6 +63,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nuvio.app.core.build.AppFeaturePolicy
+import com.nuvio.app.core.format.formatEndsAtFromMinutes
+import com.nuvio.app.core.format.rememberCurrentEpochMs
+import com.nuvio.app.features.details.parseRuntimeMinutes
 import com.nuvio.app.core.ui.NuvioAsyncImage as AsyncImage
 import com.nuvio.app.core.ui.NuvioDesktopImageScaling
 import com.nuvio.app.core.ui.NuvioTokens
@@ -453,6 +456,22 @@ private fun DesktopHeroMetaRow(meta: MetaDetails, showOverallRatings: Boolean) {
                 color = colorScheme.onBackground,
                 maxLines = 1,
             )
+        }
+        val runtimeMinutes = remember(meta.runtime) { parseRuntimeMinutes(meta.runtime) }
+        if (runtimeMinutes != null && runtimeMinutes > 0) {
+            val nowEpochMs = rememberCurrentEpochMs()
+            formatEndsAtFromMinutes(nowEpochMs, runtimeMinutes)?.let { endsAtText ->
+                Text(
+                    text = "· $endsAtText",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = NuvioTokens.Type.bodyMd,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = NuvioTokens.LetterSpacing.none,
+                    ),
+                    color = colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
         }
         meta.ageRating?.takeIf { it.isNotBlank() }?.let { rating ->
             Box(
