@@ -131,4 +131,16 @@ class TransparentImageDecodeTest {
             skiaImage.close()
         }
     }
+
+    @Test
+    fun safeDrawableDecoderPreservesTransparencyOnGraphiteWordmarkAfterHeapPoison() {
+        val wordmarkFile = File("src/commonMain/composeResources/drawable/app_logo_wordmark_graphite.png")
+        val pngBytes = wordmarkFile.readBytes()
+        poisonNativeHeap(1085, 344, 0xFF3C4257.toInt())
+        val composeBitmap = decodeSafeDrawableImageBitmap(pngBytes)
+        val skiaBitmap = composeBitmap.asSkiaBitmap()
+        val corner = skiaBitmap.getColor(0, 0)
+        assertEquals(0, Color.getA(corner), "decodeSafeDrawableImageBitmap leaked color=0x${corner.toUInt().toString(16)}")
+        assertEquals(0, corner, "Transparent corner must be 0x00000000")
+    }
 }

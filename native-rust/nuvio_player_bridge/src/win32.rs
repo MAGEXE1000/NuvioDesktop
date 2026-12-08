@@ -460,7 +460,92 @@ pub unsafe fn dwm_flush() -> bool {
     }
 }
 
+pub unsafe fn begin_high_res_timer() -> bool {
+    type TimePeriodFn = unsafe extern "system" fn(u32) -> u32;
+    static TIME_BEGIN_FN: OnceLock<Option<TimePeriodFn>> = OnceLock::new();
+    let func_opt = *TIME_BEGIN_FN.get_or_init(|| {
+        let winmm = LoadLibraryA(b"winmm.dll\0".as_ptr());
+        if winmm.is_null() {
+            return None;
+        }
+        let addr = GetProcAddress(winmm, b"timeBeginPeriod\0".as_ptr());
+        if addr.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*const c_void, TimePeriodFn>(addr))
+        }
+    });
+    match func_opt {
+        Some(f) => f(1) == 0,
+        None => false,
+    }
+}
+
+pub unsafe fn end_high_res_timer() {
+    type TimePeriodFn = unsafe extern "system" fn(u32) -> u32;
+    static TIME_END_FN: OnceLock<Option<TimePeriodFn>> = OnceLock::new();
+    let func_opt = *TIME_END_FN.get_or_init(|| {
+        let winmm = LoadLibraryA(b"winmm.dll\0".as_ptr());
+        if winmm.is_null() {
+            return None;
+        }
+        let addr = GetProcAddress(winmm, b"timeEndPeriod\0".as_ptr());
+        if addr.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*const c_void, TimePeriodFn>(addr))
+        }
+    });
+    if let Some(f) = func_opt {
+        let _ = f(1);
+    }
+}
+
+#[repr(C, packed(1))]
+struct DwmUnsignedRatio {
+    numerator: u32,
+    denominator: u32,
+}
+
+#[repr(C, packed(1))]
+struct DwmTimingInfo {
+    cb_size: u32,
+    rate_refresh: DwmUnsignedRatio,
+    qpc_refresh_period: u64,
+    rate_compose: DwmUnsignedRatio,
+    _rest: [u64; 33],
+}
+
 pub unsafe fn query_display_refresh_hz() -> f64 {
+    type DwmGetTimingFn = unsafe extern "system" fn(Hwnd, *mut DwmTimingInfo) -> i32;
+    static DWM_TIMING_FN: OnceLock<Option<DwmGetTimingFn>> = OnceLock::new();
+    let timing_opt = *DWM_TIMING_FN.get_or_init(|| {
+        let dwmapi = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
+        if dwmapi.is_null() {
+            return None;
+        }
+        let addr = GetProcAddress(dwmapi, b"DwmGetCompositionTimingInfo\0".as_ptr());
+        if addr.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*const c_void, DwmGetTimingFn>(addr))
+        }
+    });
+    if let Some(get_timing) = timing_opt {
+        let mut info: DwmTimingInfo = std::mem::zeroed();
+        info.cb_size = std::mem::size_of::<DwmTimingInfo>() as u32;
+        if get_timing(ptr::null_mut(), &mut info) == 0 {
+            let num = info.rate_refresh.numerator;
+            let den = info.rate_refresh.denominator;
+            if num > 0 && den > 0 {
+                let exact = (num as f64) / (den as f64);
+                if exact.is_finite() && (24.0..=240.0).contains(&exact) {
+                    return exact.clamp(30.0, 144.0);
+                }
+            }
+        }
+    }
+
     type GetDeviceCapsFn = unsafe extern "system" fn(Hdc, c_int) -> c_int;
     const VREFRESH: c_int = 116;
     static GET_DEV_CAPS_FN: OnceLock<Option<GetDeviceCapsFn>> = OnceLock::new();

@@ -1,9 +1,11 @@
 package com.nuvio.app.core.ui
 
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.res.painterResource
 import com.nuvio.app.R
+import org.jetbrains.compose.resources.decodeToImageBitmap
 
 @Composable
 actual fun appIconPainter(icon: AppIconResource): Painter =
@@ -19,3 +21,6 @@ actual fun appIconPainter(icon: AppIconResource): Painter =
             AppIconResource.LibraryAddPlus -> R.drawable.library_add_plus
         }
     )
+
+internal actual fun decodeSafeDrawableImageBitmap(bytes: ByteArray): ImageBitmap =
+    bytes.decodeToImageBitmap()

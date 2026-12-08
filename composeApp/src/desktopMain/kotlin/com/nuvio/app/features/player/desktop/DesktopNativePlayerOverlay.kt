@@ -1614,7 +1614,7 @@ private fun BottomMetadataBlock(
                 model = titleLogoUrl,
                 contentDescription = state.title,
                 desktopImageScaling = NuvioDesktopImageScaling.Auto,
-                filterQuality = FilterQuality.High,
+                filterQuality = FilterQuality.Low,
                 alignment = Alignment.CenterStart,
                 contentScale = ContentScale.Fit,
                 onError = { logoLoadError = true },
@@ -2267,7 +2267,7 @@ private fun PauseMetadataView(
                         model = state.pauseOverlayLogo,
                         contentDescription = state.title,
                         desktopImageScaling = NuvioDesktopImageScaling.Auto,
-                        filterQuality = FilterQuality.High,
+                        filterQuality = FilterQuality.Low,
                         contentScale = ContentScale.Fit,
                         onError = { pauseLogoError = true },
                         modifier = Modifier
@@ -2513,7 +2513,7 @@ private fun OpeningOverlayView(
                     model = state.openingLogo,
                     contentDescription = state.openingTitle,
                     desktopImageScaling = NuvioDesktopImageScaling.Auto,
-                    filterQuality = FilterQuality.High,
+                    filterQuality = FilterQuality.Low,
                     contentScale = ContentScale.Fit,
                     onError = { openingLogoError = true },
                     modifier = Modifier

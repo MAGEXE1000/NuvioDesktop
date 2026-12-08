@@ -159,7 +159,7 @@ internal fun OpeningOverlay(
                                 model = logoUrl,
                                 contentDescription = null,
                                 desktopImageScaling = NuvioDesktopImageScaling.Auto,
-                                filterQuality = FilterQuality.High,
+                                filterQuality = FilterQuality.Low,
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .graphicsLayer {
@@ -177,7 +177,7 @@ internal fun OpeningOverlay(
                                     model = logoUrl,
                                     contentDescription = null,
                                     desktopImageScaling = NuvioDesktopImageScaling.Auto,
-                                    filterQuality = FilterQuality.High,
+                                    filterQuality = FilterQuality.Low,
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .drawWithContent {

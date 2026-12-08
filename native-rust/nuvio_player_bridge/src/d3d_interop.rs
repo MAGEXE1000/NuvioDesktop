@@ -10,6 +10,9 @@ const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 const GL_LINEAR: c_int = 0x2601;
+const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
+
+pub const INTEROP_SLOT_COUNT: usize = 3;
 
 pub const DXGI_FORMAT_R8G8B8A8_UNORM: i32 = 28;
 const D3D_DRIVER_TYPE_UNKNOWN: u32 = 0;
@@ -134,6 +137,8 @@ pub type GlFramebufferTexture2DFn = unsafe extern "system" fn(u32, u32, u32, u32
 pub type GlCheckFramebufferStatusFn = unsafe extern "system" fn(u32) -> u32;
 pub type GlDeleteFramebuffersFn = unsafe extern "system" fn(c_int, *const u32);
 pub type GlFlushFn = unsafe extern "system" fn();
+pub type GlClearColorFn = unsafe extern "system" fn(f32, f32, f32, f32);
+pub type GlClearFn = unsafe extern "system" fn(u32);
 
 #[inline]
 unsafe fn vtable_fn(obj: *mut c_void, slot: usize) -> *const c_void {
@@ -209,6 +214,13 @@ unsafe fn d3d11_ctx_get_data(
     f(ctx, async_obj, out_data, data_size, get_data_flags)
 }
 
+unsafe fn d3d11_ctx_copy_resource(ctx: *mut c_void, dst: *mut c_void, src: *mut c_void) {
+    // ID3D11DeviceContext::CopyResource = IUnknown(3) + ID3D11DeviceChild(4) + 40 = slot 47
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
+        std::mem::transmute(vtable_fn(ctx, 47));
+    f(ctx, dst, src);
+}
+
 unsafe fn d3d11_ctx_flush(ctx: *mut c_void) {
     // ID3D11DeviceContext::Flush = IUnknown(3) + ID3D11DeviceChild(4) + 104 = slot 111
     let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(vtable_fn(ctx, 111));
@@ -281,29 +293,21 @@ unsafe fn close_win32_handle(handle: Handle) {
 }
 
 #[derive(Default)]
-pub struct InteropSlot {
+pub struct SharedSlot {
     pub d3d11_tex: *mut c_void,
     pub nt_handle: Handle,
     pub is_nt_handle: bool,
-    pub gl_dx_obj: Handle,
-    pub gl_tex: u32,
-    pub gl_fbo: u32,
+    pub event_query: *mut c_void,
+    pub query_pending: bool,
 }
 
-impl InteropSlot {
-    unsafe fn destroy(&mut self, gl_dx_dev: Handle, procs: &InteropGlProcs) {
-        if !gl_dx_dev.is_null() && !self.gl_dx_obj.is_null() {
-            let _ = (procs.wgl_dx_unregister)(gl_dx_dev, self.gl_dx_obj);
-            self.gl_dx_obj = ptr::null_mut();
+impl SharedSlot {
+    unsafe fn destroy(&mut self) {
+        if !self.event_query.is_null() {
+            com_release(self.event_query);
+            self.event_query = ptr::null_mut();
         }
-        if self.gl_fbo != 0 {
-            (procs.gl_del_fb)(1, &self.gl_fbo);
-            self.gl_fbo = 0;
-        }
-        if self.gl_tex != 0 {
-            (procs.gl_del_tex)(1, &self.gl_tex);
-            self.gl_tex = 0;
-        }
+        self.query_pending = false;
         if self.is_nt_handle && !self.nt_handle.is_null() {
             close_win32_handle(self.nt_handle);
         }
@@ -334,15 +338,20 @@ pub struct InteropGlProcs {
     pub gl_check_fb: GlCheckFramebufferStatusFn,
     pub gl_del_fb: GlDeleteFramebuffersFn,
     pub gl_flush: Option<GlFlushFn>,
+    pub gl_clear_color: Option<GlClearColorFn>,
+    pub gl_clear: Option<GlClearFn>,
 }
 
 pub struct D3d11WglInterop {
     d3d11_device: *mut c_void,
     d3d11_context: *mut c_void,
-    event_query: *mut c_void,
     gl_dx_device: Handle,
     procs: InteropGlProcs,
-    slots: [InteropSlot; 2],
+    render_tex: *mut c_void,
+    render_gl_dx_obj: Handle,
+    render_gl_tex: u32,
+    render_gl_fbo: u32,
+    slots: [SharedSlot; INTEROP_SLOT_COUNT],
     width: i32,
     height: i32,
     generation: u64,
@@ -376,6 +385,27 @@ impl D3d11WglInterop {
             }};
         }
 
+        let gl_clear_color = CString::new("glClearColor")
+            .ok()
+            .and_then(|c| {
+                let p = get_gl_proc(get_proc_ctx, c.as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, GlClearColorFn>(p))
+                }
+            });
+        let gl_clear = CString::new("glClear")
+            .ok()
+            .and_then(|c| {
+                let p = get_gl_proc(get_proc_ctx, c.as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, GlClearFn>(p))
+                }
+            });
+
         let procs = InteropGlProcs {
             wgl_dx_open: load_wgl!("wglDXOpenDeviceNV", WglDxOpenDeviceNvFn),
             wgl_dx_close: load_wgl!("wglDXCloseDeviceNV", WglDxCloseDeviceNvFn),
@@ -393,6 +423,8 @@ impl D3d11WglInterop {
             gl_check_fb,
             gl_del_fb,
             gl_flush,
+            gl_clear_color,
+            gl_clear,
         };
 
         let d3d11_mod = LoadLibraryA(b"d3d11.dll\0".as_ptr());
@@ -465,21 +497,8 @@ impl D3d11WglInterop {
             return Err(format!("D3D11CreateDevice failed: 0x{hr:08x}"));
         }
 
-        let mut query: *mut c_void = ptr::null_mut();
-        let qdesc = D3d11QueryDesc {
-            query: D3D11_QUERY_EVENT,
-            misc_flags: 0,
-        };
-        let qhr = d3d11_create_query(device, &qdesc, &mut query);
-        if qhr < 0 || query.is_null() {
-            com_release(context);
-            com_release(device);
-            return Err(format!("ID3D11Device::CreateQuery failed: 0x{qhr:08x}"));
-        }
-
         let gl_dx_device = (procs.wgl_dx_open)(device);
         if gl_dx_device.is_null() {
-            com_release(query);
             com_release(context);
             com_release(device);
             return Err("wglDXOpenDeviceNV returned null".to_string());
@@ -488,10 +507,17 @@ impl D3d11WglInterop {
         Ok(Self {
             d3d11_device: device,
             d3d11_context: context,
-            event_query: query,
             gl_dx_device,
             procs,
-            slots: [InteropSlot::default(), InteropSlot::default()],
+            render_tex: ptr::null_mut(),
+            render_gl_dx_obj: ptr::null_mut(),
+            render_gl_tex: 0,
+            render_gl_fbo: 0,
+            slots: [
+                SharedSlot::default(),
+                SharedSlot::default(),
+                SharedSlot::default(),
+            ],
             width: 0,
             height: 0,
             generation: 0,
@@ -499,21 +525,131 @@ impl D3d11WglInterop {
         })
     }
 
+    unsafe fn destroy_render_target(&mut self) {
+        if !self.gl_dx_device.is_null() && !self.render_gl_dx_obj.is_null() {
+            let _ = (self.procs.wgl_dx_unregister)(self.gl_dx_device, self.render_gl_dx_obj);
+            self.render_gl_dx_obj = ptr::null_mut();
+        }
+        if self.render_gl_fbo != 0 {
+            (self.procs.gl_del_fb)(1, &self.render_gl_fbo);
+            self.render_gl_fbo = 0;
+        }
+        if self.render_gl_tex != 0 {
+            (self.procs.gl_del_tex)(1, &self.render_gl_tex);
+            self.render_gl_tex = 0;
+        }
+        if !self.render_tex.is_null() {
+            com_release(self.render_tex);
+            self.render_tex = ptr::null_mut();
+        }
+    }
+
     pub unsafe fn ensure_slots(&mut self, w: i32, h: i32) -> Result<u64, String> {
         if self.width == w
             && self.height == h
-            && !self.slots[0].gl_dx_obj.is_null()
-            && !self.slots[1].gl_dx_obj.is_null()
+            && !self.render_gl_dx_obj.is_null()
+            && !self.slots[0].d3d11_tex.is_null()
+            && !self.slots[1].d3d11_tex.is_null()
+            && !self.slots[2].d3d11_tex.is_null()
         {
             return Ok(self.generation);
         }
 
+        self.destroy_render_target();
         for slot in &mut self.slots {
-            slot.destroy(self.gl_dx_device, &self.procs);
+            slot.destroy();
         }
         self.width = 0;
         self.height = 0;
 
+        // 1. Create one private non-shared D3D11 render target registered with WGL_NV_DX_interop2.
+        // Rendering into this private target and GPU-copying via ID3D11DeviceContext::CopyResource
+        // into the 3-slot shared presentation ring forces Intel Gen12/Iris Xe D3D11 to resolve
+        // CCS fast-clear compression before Skia D3D12 samples the shared texture.
+        let private_desc = D3d11Texture2dDesc {
+            width: w as u32,
+            height: h as u32,
+            mip_levels: 1,
+            array_size: 1,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            usage: D3D11_USAGE_DEFAULT,
+            bind_flags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+        };
+        let mut r_tex: *mut c_void = ptr::null_mut();
+        let r_hr = d3d11_create_texture2d(self.d3d11_device, &private_desc, &mut r_tex);
+        if r_hr < 0 || r_tex.is_null() {
+            return Err(format!("Private render CreateTexture2D failed: 0x{r_hr:08x}"));
+        }
+        let mut r_gl_tex: u32 = 0;
+        (self.procs.gl_gen_tex)(1, &mut r_gl_tex);
+        (self.procs.gl_bind_tex)(GL_TEXTURE_2D, r_gl_tex);
+        (self.procs.gl_tex_param)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        (self.procs.gl_tex_param)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        (self.procs.gl_bind_tex)(GL_TEXTURE_2D, 0);
+
+        let mut r_dx_obj = (self.procs.wgl_dx_register)(
+            self.gl_dx_device,
+            r_tex,
+            r_gl_tex,
+            GL_TEXTURE_2D,
+            WGL_ACCESS_READ_WRITE_NV,
+        );
+        if r_dx_obj.is_null() {
+            r_dx_obj = (self.procs.wgl_dx_register)(
+                self.gl_dx_device,
+                r_tex,
+                r_gl_tex,
+                GL_TEXTURE_2D,
+                WGL_ACCESS_WRITE_DISCARD_NV,
+            );
+        }
+        if r_dx_obj.is_null() {
+            (self.procs.gl_del_tex)(1, &r_gl_tex);
+            com_release(r_tex);
+            return Err("wglDXRegisterObjectNV returned null for private render target".to_string());
+        }
+
+        let mut r_gl_fbo: u32 = 0;
+        (self.procs.gl_gen_fb)(1, &mut r_gl_fbo);
+        if (self.procs.wgl_dx_lock)(self.gl_dx_device, 1, &r_dx_obj) == 0 {
+            (self.procs.gl_del_fb)(1, &r_gl_fbo);
+            let _ = (self.procs.wgl_dx_unregister)(self.gl_dx_device, r_dx_obj);
+            (self.procs.gl_del_tex)(1, &r_gl_tex);
+            com_release(r_tex);
+            return Err("wglDXLockObjectsNV failed during private FBO setup".to_string());
+        }
+        (self.procs.gl_bind_fb)(GL_FRAMEBUFFER, r_gl_fbo);
+        (self.procs.gl_fb_tex)(
+            GL_FRAMEBUFFER,
+            GL_COLOR_ATTACHMENT0,
+            GL_TEXTURE_2D,
+            r_gl_tex,
+            0,
+        );
+        let complete = (self.procs.gl_check_fb)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        (self.procs.gl_bind_fb)(GL_FRAMEBUFFER, 0);
+        let _ = (self.procs.wgl_dx_unlock)(self.gl_dx_device, 1, &r_dx_obj);
+        if !complete {
+            (self.procs.gl_del_fb)(1, &r_gl_fbo);
+            let _ = (self.procs.wgl_dx_unregister)(self.gl_dx_device, r_dx_obj);
+            (self.procs.gl_del_tex)(1, &r_gl_tex);
+            com_release(r_tex);
+            return Err("Private interop FBO incomplete".to_string());
+        }
+
+        self.render_tex = r_tex;
+        self.render_gl_tex = r_gl_tex;
+        self.render_gl_dx_obj = r_dx_obj;
+        self.render_gl_fbo = r_gl_fbo;
+
+        // 2. Create 3 shared D3D11 textures (triple-buffered ring matching Skia D3D12's swapchain
+        // flight depth) with individual completion queries so we never stall the current frame.
         let tex_desc = D3d11Texture2dDesc {
             width: w as u32,
             height: h as u32,
@@ -527,16 +663,17 @@ impl D3d11WglInterop {
             usage: D3D11_USAGE_DEFAULT,
             bind_flags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
             cpu_access_flags: 0,
-            misc_flags: D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+            misc_flags: D3D11_RESOURCE_MISC_SHARED,
+        };
+        let qdesc = D3d11QueryDesc {
+            query: D3D11_QUERY_EVENT,
+            misc_flags: 0,
         };
 
-        for idx in 0..2 {
-            // Prefer legacy KMT shared resource first (Intel WGL_NV_DX_interop2 rejects SHARED_NTHANDLE).
+        for idx in 0..INTEROP_SLOT_COUNT {
             let mut tex: *mut c_void = ptr::null_mut();
             let mut nt_handle: Handle = ptr::null_mut();
             let mut is_nt_handle = false;
-            let mut gl_tex: u32 = 0;
-            let mut gl_dx_obj: Handle = ptr::null_mut();
 
             let attempts = [
                 (D3D11_RESOURCE_MISC_SHARED, false),
@@ -594,102 +731,40 @@ impl D3d11WglInterop {
                     }
                 }
 
-                let mut cur_gl_tex: u32 = 0;
-                (self.procs.gl_gen_tex)(1, &mut cur_gl_tex);
-                (self.procs.gl_bind_tex)(GL_TEXTURE_2D, cur_gl_tex);
-                (self.procs.gl_tex_param)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                (self.procs.gl_tex_param)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                (self.procs.gl_bind_tex)(GL_TEXTURE_2D, 0);
-
-                let mut cur_dx_obj = (self.procs.wgl_dx_register)(
-                    self.gl_dx_device,
-                    cur_tex,
-                    cur_gl_tex,
-                    GL_TEXTURE_2D,
-                    WGL_ACCESS_READ_WRITE_NV,
-                );
-                if cur_dx_obj.is_null() {
-                    cur_dx_obj = (self.procs.wgl_dx_register)(
-                        self.gl_dx_device,
-                        cur_tex,
-                        cur_gl_tex,
-                        GL_TEXTURE_2D,
-                        WGL_ACCESS_WRITE_DISCARD_NV,
-                    );
-                }
-                if cur_dx_obj.is_null() {
-                    (self.procs.gl_del_tex)(1, &cur_gl_tex);
-                    if use_nt {
-                        close_win32_handle(cur_handle);
-                    }
-                    com_release(cur_tex);
-                    last_err = "wglDXRegisterObjectNV returned null".to_string();
-                    continue;
-                }
-
                 tex = cur_tex;
                 nt_handle = cur_handle;
                 is_nt_handle = use_nt;
-                gl_tex = cur_gl_tex;
-                gl_dx_obj = cur_dx_obj;
                 break;
             }
 
-            if tex.is_null() || gl_dx_obj.is_null() {
+            if tex.is_null() {
+                self.destroy_render_target();
                 for s in &mut self.slots {
-                    s.destroy(self.gl_dx_device, &self.procs);
+                    s.destroy();
                 }
                 return Err(last_err);
             }
 
-            let mut gl_fbo: u32 = 0;
-            (self.procs.gl_gen_fb)(1, &mut gl_fbo);
-            if (self.procs.wgl_dx_lock)(self.gl_dx_device, 1, &gl_dx_obj) == 0 {
-                (self.procs.gl_del_fb)(1, &gl_fbo);
-                let _ = (self.procs.wgl_dx_unregister)(self.gl_dx_device, gl_dx_obj);
-                (self.procs.gl_del_tex)(1, &gl_tex);
-                if is_nt_handle {
+            let mut slot_query: *mut c_void = ptr::null_mut();
+            let qhr = d3d11_create_query(self.d3d11_device, &qdesc, &mut slot_query);
+            if qhr < 0 || slot_query.is_null() {
+                if is_nt_handle && !nt_handle.is_null() {
                     close_win32_handle(nt_handle);
                 }
                 com_release(tex);
+                self.destroy_render_target();
                 for s in &mut self.slots {
-                    s.destroy(self.gl_dx_device, &self.procs);
+                    s.destroy();
                 }
-                return Err("wglDXLockObjectsNV failed during FBO setup".to_string());
-            }
-            (self.procs.gl_bind_fb)(GL_FRAMEBUFFER, gl_fbo);
-            (self.procs.gl_fb_tex)(
-                GL_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_TEXTURE_2D,
-                gl_tex,
-                0,
-            );
-            let complete = (self.procs.gl_check_fb)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-            (self.procs.gl_bind_fb)(GL_FRAMEBUFFER, 0);
-            let _ = (self.procs.wgl_dx_unlock)(self.gl_dx_device, 1, &gl_dx_obj);
-
-            if !complete {
-                (self.procs.gl_del_fb)(1, &gl_fbo);
-                let _ = (self.procs.wgl_dx_unregister)(self.gl_dx_device, gl_dx_obj);
-                (self.procs.gl_del_tex)(1, &gl_tex);
-                if is_nt_handle {
-                    close_win32_handle(nt_handle);
-                }
-                com_release(tex);
-                for s in &mut self.slots {
-                    s.destroy(self.gl_dx_device, &self.procs);
-                }
-                return Err("Interop FBO incomplete".to_string());
+                return Err(format!("ID3D11Device::CreateQuery failed: 0x{qhr:08x}"));
             }
 
-            self.slots[idx] = InteropSlot {
+            self.slots[idx] = SharedSlot {
                 d3d11_tex: tex,
                 nt_handle,
                 is_nt_handle,
-                gl_dx_obj,
-                gl_tex,
-                gl_fbo,
+                event_query: slot_query,
+                query_pending: false,
             };
         }
 
@@ -700,8 +775,10 @@ impl D3d11WglInterop {
         Ok(self.generation)
     }
 
-    /// Locks the next ping-pong shared D3D11 texture into OpenGL, invokes `render_into_fbo(gl_fbo)`,
-    /// unlocks, flushes D3D11 GPU work, and returns `(slot_idx, nt_handle, generation)`.
+    /// Renders via OpenGL into the private WGL/D3D11 target (clearing opaque black first),
+    /// resolves/copies into the next triple-buffered shared D3D11 slot via `CopyResource`,
+    /// flushes asynchronously without stalling on the current frame, and returns
+    /// `(slot_idx, nt_handle, generation)`.
     pub unsafe fn render_into_next_slot<F>(
         &mut self,
         w: i32,
@@ -713,16 +790,42 @@ impl D3d11WglInterop {
     {
         let generation = self.ensure_slots(w, h)?;
         let slot_idx = self.write_idx;
-        let gl_dx_obj = self.slots[slot_idx].gl_dx_obj;
-        let gl_fbo = self.slots[slot_idx].gl_fbo;
-        let nt_handle = self.slots[slot_idx].nt_handle as usize;
 
-        if (self.procs.wgl_dx_lock)(self.gl_dx_device, 1, &gl_dx_obj) == 0 {
+        // Only synchronize against the query submitted 3 frames ago for this recycled slot
+        // (virtually always already complete -> 0.0 ms stall while preventing GPU write races).
+        if self.slots[slot_idx].query_pending && !self.slots[slot_idx].event_query.is_null() {
+            let mut done: u32 = 0;
+            for spin in 0..48 {
+                let hr = d3d11_ctx_get_data(
+                    self.d3d11_context,
+                    self.slots[slot_idx].event_query,
+                    (&mut done as *mut u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                    0,
+                );
+                if hr == 0 && done != 0 {
+                    break;
+                }
+                if spin < 8 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(250));
+                }
+            }
+            self.slots[slot_idx].query_pending = false;
+        }
+
+        if (self.procs.wgl_dx_lock)(self.gl_dx_device, 1, &self.render_gl_dx_obj) == 0 {
             return Err("wglDXLockObjectsNV failed".to_string());
         }
 
-        (self.procs.gl_bind_fb)(GL_FRAMEBUFFER, gl_fbo);
-        let ok = render_into_fbo(gl_fbo);
+        (self.procs.gl_bind_fb)(GL_FRAMEBUFFER, self.render_gl_fbo);
+        if let (Some(clear_col), Some(clear_fn)) = (self.procs.gl_clear_color, self.procs.gl_clear)
+        {
+            clear_col(0.0, 0.0, 0.0, 1.0);
+            clear_fn(GL_COLOR_BUFFER_BIT);
+        }
+        let ok = render_into_fbo(self.render_gl_fbo);
         if ok {
             if let Some(flush_fn) = self.procs.gl_flush {
                 flush_fn();
@@ -730,49 +833,32 @@ impl D3d11WglInterop {
         }
         (self.procs.gl_bind_fb)(GL_FRAMEBUFFER, 0);
 
-        if (self.procs.wgl_dx_unlock)(self.gl_dx_device, 1, &gl_dx_obj) == 0 {
+        if (self.procs.wgl_dx_unlock)(self.gl_dx_device, 1, &self.render_gl_dx_obj) == 0 {
             return Err("wglDXUnlockObjectsNV failed".to_string());
         }
         if !ok {
-            return Err("mpv OpenGL render into shared FBO failed".to_string());
+            return Err("mpv OpenGL render into private FBO failed".to_string());
         }
 
-        d3d11_ctx_end(self.d3d11_context, self.event_query);
+        let slot = &mut self.slots[slot_idx];
+        d3d11_ctx_copy_resource(self.d3d11_context, slot.d3d11_tex, self.render_tex);
+        d3d11_ctx_end(self.d3d11_context, slot.event_query);
+        slot.query_pending = true;
         d3d11_ctx_flush(self.d3d11_context);
-        let mut done: u32 = 0;
-        for spin in 0..72 {
-            let hr = d3d11_ctx_get_data(
-                self.d3d11_context,
-                self.event_query,
-                (&mut done as *mut u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-                0,
-            );
-            if hr == 0 && done != 0 {
-                break;
-            }
-            if spin < 8 {
-                std::thread::yield_now();
-            } else {
-                std::thread::sleep(std::time::Duration::from_micros(250));
-            }
-        }
 
-        self.write_idx = 1 - slot_idx;
+        let nt_handle = slot.nt_handle as usize;
+        self.write_idx = (slot_idx + 1) % INTEROP_SLOT_COUNT;
         Ok((slot_idx as i32, nt_handle, generation))
     }
 
     pub unsafe fn destroy(&mut self) {
+        self.destroy_render_target();
         for slot in &mut self.slots {
-            slot.destroy(self.gl_dx_device, &self.procs);
+            slot.destroy();
         }
         if !self.gl_dx_device.is_null() {
             let _ = (self.procs.wgl_dx_close)(self.gl_dx_device);
             self.gl_dx_device = ptr::null_mut();
-        }
-        if !self.event_query.is_null() {
-            com_release(self.event_query);
-            self.event_query = ptr::null_mut();
         }
         if !self.d3d11_context.is_null() {
             com_release(self.d3d11_context);
@@ -871,6 +957,16 @@ mod tests {
             let mut tex: *mut c_void = ptr::null_mut();
             let thr = d3d11_create_texture2d(d11_dev, &desc, &mut tex);
             assert!(thr >= 0 && !tex.is_null(), "CreateTexture2D hr=0x{thr:08x}");
+
+            // Verify ID3D11DeviceContext::CopyResource vtable slot (47) on a real D3D11 pair.
+            let mut priv_desc = desc;
+            priv_desc.misc_flags = 0;
+            let mut src_tex: *mut c_void = ptr::null_mut();
+            let shr = d3d11_create_texture2d(d11_dev, &priv_desc, &mut src_tex);
+            assert!(shr >= 0 && !src_tex.is_null(), "Private CreateTexture2D hr=0x{shr:08x}");
+            d3d11_ctx_copy_resource(d11_ctx, tex, src_tex);
+            d3d11_ctx_flush(d11_ctx);
+            com_release(src_tex);
 
             let mut res1: *mut c_void = ptr::null_mut();
             let qhr = com_query_interface(tex, &IID_IDXGI_RESOURCE1, &mut res1);

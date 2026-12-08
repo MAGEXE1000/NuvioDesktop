@@ -49,8 +49,9 @@ import kotlin.math.roundToInt
 
 private const val MinComposeVideoSide = 16
 private const val MaxComposeVideoSide = 4096
-private const val BoundedSkiaResourceCacheBytes = 32L * 1024L * 1024L
+private const val BoundedSkiaResourceCacheBytes = 96L * 1024L * 1024L
 private const val MaxRecycledVideoSlots = 2
+private const val ZeroCopySlotCount = 3
 private const val DxgiFormatR8G8B8A8Unorm = 28
 private const val DeferredD3d12ReleaseDelayMs = 250L
 
@@ -157,7 +158,7 @@ private class ZeroCopySlotEntry(
 }
 
 private class ZeroCopyD3d12SurfaceCache {
-    private val slots = arrayOfNulls<ZeroCopySlotEntry>(2)
+    private val slots = arrayOfNulls<ZeroCopySlotEntry>(ZeroCopySlotCount)
     private var lastContext: DirectContext? = null
 
     fun acquireSurface(
@@ -167,7 +168,7 @@ private class ZeroCopyD3d12SurfaceCache {
     ): Surface? {
         if (d3d12DevicePtr == 0L || frame.ntHandle == 0L) return null
         val idx = frame.slotIdx
-        if (idx !in 0..1) return null
+        if (idx !in 0 until ZeroCopySlotCount) return null
 
         val sameContext = lastContext == directContext
         if (!sameContext) {
@@ -194,11 +195,13 @@ private class ZeroCopyD3d12SurfaceCache {
             slots[idx] = null
             existing.closeDeferred()
         }
-        val otherIdx = 1 - idx
-        val other = slots[otherIdx]
-        if (other != null && other.generation != frame.generation) {
-            slots[otherIdx] = null
-            other.closeDeferred()
+        for (otherIdx in slots.indices) {
+            if (otherIdx == idx) continue
+            val other = slots[otherIdx]
+            if (other != null && other.generation != frame.generation) {
+                slots[otherIdx] = null
+                other.closeDeferred()
+            }
         }
 
         val resPtr = runCatching {
@@ -254,7 +257,14 @@ private class ZeroCopyD3d12SurfaceCache {
 
     fun closeAll() {
         val toClose = synchronized(this) {
-            if (slots[0] == null && slots[1] == null) {
+            var any = false
+            for (i in slots.indices) {
+                if (slots[i] != null) {
+                    any = true
+                    break
+                }
+            }
+            if (!any) {
                 emptyList()
             } else {
                 buildList {

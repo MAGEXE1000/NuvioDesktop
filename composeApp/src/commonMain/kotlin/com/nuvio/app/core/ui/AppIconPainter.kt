@@ -1,6 +1,7 @@
 package com.nuvio.app.core.ui
 
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.painter.Painter
 
 enum class AppIconResource {
@@ -16,3 +17,5 @@ enum class AppIconResource {
 
 @Composable
 expect fun appIconPainter(icon: AppIconResource): Painter
+
+internal expect fun decodeSafeDrawableImageBitmap(bytes: ByteArray): ImageBitmap

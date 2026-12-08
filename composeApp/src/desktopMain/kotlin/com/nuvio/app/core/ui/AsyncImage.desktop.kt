@@ -130,7 +130,10 @@ internal actual fun NuvioAsyncImage(
         contentScale = contentScale,
         alpha = alpha,
         colorFilter = colorFilter,
-        filterQuality = filterQuality ?: FilterQuality.Medium,
+        // Use bilinear GPU sampling by default; HighQualitySkiaImageDecoder already downscales
+        // cleanly with CPU trilinear mipmaps, and avoiding GPU mipmap render-target regeneration
+        // prevents Intel Gen12/Iris Xe D3D12 CCS fast-clear tile artifacts on transparent PNGs.
+        filterQuality = filterQuality ?: FilterQuality.Low,
         clipToBounds = clipToBounds,
     )
 }

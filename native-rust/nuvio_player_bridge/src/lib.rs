@@ -922,6 +922,13 @@ impl WindowsMpvPlayer {
             set_option_string(mpv, "vd-lavc-threads", profile.vd_lavc_threads);
             set_option_string(mpv, "dither-depth", profile.dither_depth);
             set_option_string(mpv, "icc-cache", "no");
+            if cfg.streaming_friendly {
+                // Keep OpenGL capture FBOs at 8-bit RGBA (matching our GL_RGBA8 target) to cut
+                // integrated-GPU memory bandwidth in half during 60 fps Smooth Motion interpolation
+                // and guarantee opaque black pillarboxes.
+                set_option_string(mpv, "fbo-format", "rgba8");
+                set_option_string(mpv, "background-color", "#000000");
+            }
 
             set_option_string(mpv, "ao", profile.ao);
             set_option_string(mpv, "audio-exclusive", profile.audio_exclusive);
@@ -1754,7 +1761,7 @@ impl WindowsMpvPlayer {
         if enabled {
             if let Some(worker) = worker_ref {
                 if !worker.is_opengl_backend() {
-                    worker.set_vsync_pacing(false);
+                    worker.set_vsync_pacing(false, 60.0);
                     set_property_string(mpv_ptr, "interpolation", "no");
                     set_property_string(mpv_ptr, "video-sync", "audio");
                     set_property_string(mpv_ptr, "display-fps-override", "0");
@@ -1763,8 +1770,11 @@ impl WindowsMpvPlayer {
                 }
                 let hz = unsafe { win32::query_display_refresh_hz() };
                 let hz_str = format!("{hz:.3}");
-                worker.set_vsync_pacing(true);
+                worker.set_vsync_pacing(true, hz);
                 set_property_string(mpv_ptr, "display-fps-override", &hz_str);
+            }
+            if self.streaming_friendly {
+                set_property_string(mpv_ptr, "fbo-format", "rgba8");
             }
             set_property_string(mpv_ptr, "video-timing-offset", "0");
             set_property_string(mpv_ptr, "video-sync", "display-resample");
@@ -1775,7 +1785,7 @@ impl WindowsMpvPlayer {
             set_property_string(mpv_ptr, "interpolation", "no");
             set_property_string(mpv_ptr, "video-timing-offset", "0.05");
             if let Some(worker) = worker_ref {
-                worker.set_vsync_pacing(false);
+                worker.set_vsync_pacing(false, 60.0);
                 set_property_string(mpv_ptr, "video-sync", "audio");
                 set_property_string(mpv_ptr, "display-fps-override", "0");
             }
