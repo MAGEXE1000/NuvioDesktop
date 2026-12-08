@@ -498,7 +498,6 @@ struct WindowsMpvPlayer {
 
     streaming_friendly: bool,
     compose_video_mode: AtomicBool,
-    smooth_motion_enabled: AtomicBool,
     rtx_super_resolution: AtomicBool,
     rtx_hdr: AtomicBool,
     initial_start_seconds: f64,
@@ -694,7 +693,6 @@ impl WindowsMpvPlayer {
             startup_trim_scheduled: AtomicBool::new(false),
             streaming_friendly: cfg.streaming_friendly,
             compose_video_mode: AtomicBool::new(cfg.streaming_friendly),
-            smooth_motion_enabled: AtomicBool::new(false),
             rtx_super_resolution: AtomicBool::new(cfg.rtx_super_resolution && !cfg.streaming_friendly),
             rtx_hdr: AtomicBool::new(cfg.rtx_hdr && !cfg.streaming_friendly),
             initial_start_seconds: initial_sec,
@@ -924,8 +922,7 @@ impl WindowsMpvPlayer {
             set_option_string(mpv, "icc-cache", "no");
             if cfg.streaming_friendly {
                 // Keep OpenGL capture FBOs at 8-bit RGBA (matching our GL_RGBA8 target) to cut
-                // integrated-GPU memory bandwidth in half during 60 fps Smooth Motion interpolation
-                // and guarantee opaque black pillarboxes.
+                // integrated-GPU memory bandwidth in half and guarantee opaque black pillarboxes.
                 set_option_string(mpv, "fbo-format", "rgba8");
                 set_option_string(mpv, "background-color", "#000000");
             }
@@ -1725,69 +1722,9 @@ impl WindowsMpvPlayer {
         if self.shutting_down.load(Ordering::SeqCst) || name.is_empty() {
             return;
         }
-        if name == "nuvio-smooth-motion" {
-            let enabled = value.eq_ignore_ascii_case("yes")
-                || value == "1"
-                || value.eq_ignore_ascii_case("true");
-            self.apply_smooth_motion(enabled);
-            return;
-        }
         if let Ok(st) = self.mpv_state.lock() {
             if !st.mpv.is_null() {
                 set_property_string(st.mpv, name, value);
-            }
-        }
-    }
-
-    fn apply_smooth_motion(&self, enabled: bool) {
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return;
-        }
-        self.smooth_motion_enabled.store(enabled, Ordering::Release);
-
-        let cr_guard = self.capture_renderer.lock().ok();
-        let worker_ref = cr_guard.as_ref().and_then(|g| g.as_ref());
-
-        let mpv_ptr = self
-            .mpv_state
-            .lock()
-            .ok()
-            .map(|st| st.mpv)
-            .unwrap_or(ptr::null_mut());
-        if mpv_ptr.is_null() {
-            return;
-        }
-
-        if enabled {
-            if let Some(worker) = worker_ref {
-                if !worker.is_opengl_backend() {
-                    worker.set_vsync_pacing(false, 60.0);
-                    set_property_string(mpv_ptr, "interpolation", "no");
-                    set_property_string(mpv_ptr, "video-sync", "audio");
-                    set_property_string(mpv_ptr, "display-fps-override", "0");
-                    set_property_string(mpv_ptr, "video-timing-offset", "0.05");
-                    return;
-                }
-                let hz = unsafe { win32::query_display_refresh_hz() };
-                let hz_str = format!("{hz:.3}");
-                worker.set_vsync_pacing(true, hz);
-                set_property_string(mpv_ptr, "display-fps-override", &hz_str);
-            }
-            if self.streaming_friendly {
-                set_property_string(mpv_ptr, "fbo-format", "rgba8");
-            }
-            set_property_string(mpv_ptr, "video-timing-offset", "0");
-            set_property_string(mpv_ptr, "video-sync", "display-resample");
-            set_property_string(mpv_ptr, "tscale", "oversample");
-            set_property_string(mpv_ptr, "interpolation-threshold", "0.01");
-            set_property_string(mpv_ptr, "interpolation", "yes");
-        } else {
-            set_property_string(mpv_ptr, "interpolation", "no");
-            set_property_string(mpv_ptr, "video-timing-offset", "0.05");
-            if let Some(worker) = worker_ref {
-                worker.set_vsync_pacing(false, 60.0);
-                set_property_string(mpv_ptr, "video-sync", "audio");
-                set_property_string(mpv_ptr, "display-fps-override", "0");
             }
         }
     }
@@ -3764,14 +3701,5 @@ mod tests {
         assert_eq!((rw, rh), (1280, 720));
         let (mw, mh) = capture_render::compute_capture_render_size(1536, 864, 1920, 1080);
         assert_eq!((mw, mh), (1536, 864));
-    }
-
-    #[test]
-    fn query_display_refresh_hz_and_dwm_flush_are_valid() {
-        let hz = unsafe { win32::query_display_refresh_hz() };
-        assert!((30.0..=144.0).contains(&hz), "unexpected display Hz: {hz}");
-        unsafe {
-            let _ = win32::dwm_flush();
-        }
     }
 }

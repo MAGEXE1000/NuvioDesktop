@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::d3d_interop::D3d11WglInterop;
 
 use crate::mpv::{
-    mpv_api, set_property_string, MpvHandle, MpvOpenGlFbo, MpvOpenGlInitParams, MpvRenderContext,
+    mpv_api, MpvHandle, MpvOpenGlFbo, MpvOpenGlInitParams, MpvRenderContext,
     MpvRenderParam, MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
     MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_OPENGL_FBO,
     MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_PARAM_SW_FORMAT, MPV_RENDER_PARAM_SW_POINTER,
@@ -122,8 +122,6 @@ pub struct CaptureRenderShared {
     zero_copy_requested: AtomicBool,
     zero_copy_active: AtomicBool,
     zero_copy_failed: AtomicBool,
-    vsync_pacing: AtomicBool,
-    display_hz_milli: AtomicU64,
     opengl_active: AtomicBool,
     wake_signal: Arc<(Mutex<bool>, Condvar)>,
     frame_ready: (Mutex<u64>, Condvar),
@@ -145,8 +143,6 @@ impl CaptureRenderShared {
             zero_copy_requested: AtomicBool::new(false),
             zero_copy_active: AtomicBool::new(false),
             zero_copy_failed: AtomicBool::new(false),
-            vsync_pacing: AtomicBool::new(false),
-            display_hz_milli: AtomicU64::new(60_000),
             opengl_active: AtomicBool::new(false),
             wake_signal: Arc::new((Mutex::new(true), Condvar::new())),
             frame_ready: (Mutex::new(0), Condvar::new()),
@@ -989,17 +985,6 @@ impl CaptureRenderWorker {
             && !self.shared.zero_copy_failed.load(Ordering::Acquire)
     }
 
-    pub fn set_vsync_pacing(&self, enabled: bool, display_hz: f64) {
-        let hz_milli = (display_hz.clamp(30.0, 144.0) * 1000.0).round() as u64;
-        self.shared.display_hz_milli.store(hz_milli, Ordering::Release);
-        let effective = enabled && self.shared.opengl_active.load(Ordering::Acquire);
-        self.shared.vsync_pacing.store(effective, Ordering::Release);
-    }
-
-    pub fn is_opengl_backend(&self) -> bool {
-        self.shared.opengl_active.load(Ordering::Acquire)
-    }
-
     /// Returns:
     /// - `-1`: zero-copy mode is not active (caller should use PBO `copy_front_frame`)
     /// - `0`: no new frame since `last_seq`
@@ -1085,7 +1070,6 @@ impl CaptureRenderWorker {
         unsafe {
             let _ = crate::win32::raise_current_thread_priority();
         }
-        let high_res_timer_active = unsafe { crate::win32::begin_high_res_timer() };
         let notify_init = |result: Result<(), String>| {
             let (m, cv) = &*init_signal;
             if let Ok(mut g) = m.lock() {
@@ -1190,49 +1174,7 @@ impl CaptureRenderWorker {
         let mut last_rendered_size: (i32, i32) = (0, 0);
         let mut gl_consecutive_failures: u32 = 0;
         let mut was_zero_copy = false;
-        let mut next_pace_deadline: Option<std::time::Instant> = None;
-        let mut ema_render_ms: f64 = 0.0;
-        let mut overload_frames: u32 = 0;
         let sw_fmt = CString::new("bgr0").expect("static");
-
-        let pace_frame = |next_deadline: &mut Option<std::time::Instant>,
-                          ema_ms: &mut f64,
-                          overloads: &mut u32,
-                          render_elapsed: Duration,
-                          hz_milli: u64,
-                          stopping: &AtomicBool| -> bool {
-            let period_ns = 1_000_000_000_000u64 / hz_milli.clamp(30_000, 144_000);
-            let period = Duration::from_nanos(period_ns);
-            let render_ms = render_elapsed.as_secs_f64() * 1000.0;
-            *ema_ms = if *ema_ms <= 0.01 {
-                render_ms
-            } else {
-                (*ema_ms * 0.90) + (render_ms * 0.10)
-            };
-            let budget_ms = (period_ns as f64 / 1_000_000.0) * 0.92;
-            if *ema_ms > budget_ms {
-                *overloads = overloads.saturating_add(1);
-            } else {
-                *overloads = overloads.saturating_sub(2);
-            }
-
-            let now = std::time::Instant::now();
-            let target = match *next_deadline {
-                Some(prev) if now < prev + period * 2 => prev + period,
-                _ => now + period,
-            };
-            if target > now && !stopping.load(Ordering::Acquire) {
-                let remaining = target - now;
-                if remaining > Duration::from_millis(2) {
-                    thread::sleep(remaining - Duration::from_millis(1));
-                }
-                while !stopping.load(Ordering::Acquire) && std::time::Instant::now() < target {
-                    std::thread::yield_now();
-                }
-            }
-            *next_deadline = Some(target);
-            *overloads >= 90
-        };
 
         while !shared.stopping.load(Ordering::SeqCst) {
             let has_pending_pbo = match &backend {
@@ -1333,13 +1275,6 @@ impl CaptureRenderWorker {
                 match &mut backend {
                     RenderBackend::OpenGl(gl) => {
                         let _ = (gl.wgl_make_current)(gl.dummy_dc, gl.hglrc);
-                        let vsync_pacing = shared.vsync_pacing.load(Ordering::Acquire);
-                        if !vsync_pacing {
-                            next_pace_deadline = None;
-                            ema_render_ms = 0.0;
-                            overload_frames = 0;
-                        }
-                        let hz_milli = shared.display_hz_milli.load(Ordering::Acquire);
                         if wants_zero_copy {
                             if gl.d3d_interop.is_none() {
                                 let proc_ctx_ptr: *mut c_void = (&mut *gl._proc_ctx as *mut GlProcCtx).cast();
@@ -1370,7 +1305,6 @@ impl CaptureRenderWorker {
                                 }
                             }
                             if let Some(ref mut interop) = gl.d3d_interop {
-                                let render_started = std::time::Instant::now();
                                 match interop.render_into_next_slot(render_w, render_h, |gl_fbo| {
                                     let mut fbo_desc = MpvOpenGlFbo {
                                         fbo: gl_fbo as c_int,
@@ -1379,7 +1313,7 @@ impl CaptureRenderWorker {
                                         internal_format: GL_RGBA8,
                                     };
                                     let mut flip_y: c_int = 0;
-                                    let mut block_for_target_time: c_int = if vsync_pacing { 0 } else { 1 };
+                                    let mut block_for_target_time: c_int = 1;
                                     let mut params = [
                                         MpvRenderParam {
                                             param_type: MPV_RENDER_PARAM_OPENGL_FBO,
@@ -1401,7 +1335,6 @@ impl CaptureRenderWorker {
                                     rc_render(rctx, params.as_mut_ptr()) >= 0
                                 }) {
                                     Ok((slot_idx, nt_handle, generation)) => {
-                                        let render_elapsed = render_started.elapsed();
                                         let next_seq = shared.alloc_seq();
                                         if let Ok(mut gpu) = shared.gpu_frame.lock() {
                                             gpu.seq = next_seq;
@@ -1414,30 +1347,8 @@ impl CaptureRenderWorker {
                                             shared.gpu_frame_seq.store(next_seq, Ordering::Release);
                                             shared.signal_frame_ready(next_seq);
                                         }
-                                        let overloaded = if vsync_pacing && !shared.stopping.load(Ordering::Acquire) {
-                                            pace_frame(
-                                                &mut next_pace_deadline,
-                                                &mut ema_render_ms,
-                                                &mut overload_frames,
-                                                render_elapsed,
-                                                hz_milli,
-                                                &shared.stopping,
-                                            )
-                                        } else {
-                                            false
-                                        };
                                         if let Some(swap_fn) = rc_swap {
                                             swap_fn(rctx);
-                                        }
-                                        if overloaded {
-                                            shared.vsync_pacing.store(false, Ordering::Release);
-                                            next_pace_deadline = None;
-                                            ema_render_ms = 0.0;
-                                            overload_frames = 0;
-                                            set_property_string(mpv, "interpolation", "no");
-                                            set_property_string(mpv, "video-sync", "audio");
-                                            set_property_string(mpv, "display-fps-override", "0");
-                                            set_property_string(mpv, "video-timing-offset", "0.05");
                                         }
                                         gl_consecutive_failures = 0;
                                         rendered_ok = true;
@@ -1462,7 +1373,6 @@ impl CaptureRenderWorker {
                                 MAX_CAPTURE_HEIGHT,
                             );
                             if let Ok(fbo) = gl.ensure_fbo(pbo_w, pbo_h) {
-                                let render_started = std::time::Instant::now();
                                 let mut fbo_desc = MpvOpenGlFbo {
                                     fbo: fbo as c_int,
                                     w: pbo_w,
@@ -1470,7 +1380,7 @@ impl CaptureRenderWorker {
                                     internal_format: GL_RGBA8,
                                 };
                                 let mut flip_y: c_int = 0;
-                                let mut block_for_target_time: c_int = if vsync_pacing { 0 } else { 1 };
+                                let mut block_for_target_time: c_int = 1;
                                 let mut params = [
                                     MpvRenderParam {
                                         param_type: MPV_RENDER_PARAM_OPENGL_FBO,
@@ -1492,31 +1402,8 @@ impl CaptureRenderWorker {
                                 if rc_render(rctx, params.as_mut_ptr()) >= 0
                                     && gl.read_bgra(fbo, pbo_w, pbo_h, &mut back_pixels)
                                 {
-                                    let render_elapsed = render_started.elapsed();
-                                    let overloaded = if vsync_pacing && !shared.stopping.load(Ordering::Acquire) {
-                                        pace_frame(
-                                            &mut next_pace_deadline,
-                                            &mut ema_render_ms,
-                                            &mut overload_frames,
-                                            render_elapsed,
-                                            hz_milli,
-                                            &shared.stopping,
-                                        )
-                                    } else {
-                                        false
-                                    };
                                     if let Some(swap_fn) = rc_swap {
                                         swap_fn(rctx);
-                                    }
-                                    if overloaded {
-                                        shared.vsync_pacing.store(false, Ordering::Release);
-                                        next_pace_deadline = None;
-                                        ema_render_ms = 0.0;
-                                        overload_frames = 0;
-                                        set_property_string(mpv, "interpolation", "no");
-                                        set_property_string(mpv, "video-sync", "audio");
-                                        set_property_string(mpv, "display-fps-override", "0");
-                                        set_property_string(mpv, "video-timing-offset", "0.05");
                                     }
                                     gl_consecutive_failures = 0;
                                     last_rendered_size = (pbo_w, pbo_h);
@@ -1588,7 +1475,6 @@ impl CaptureRenderWorker {
                     }
                     backend = RenderBackend::Software;
                     shared.opengl_active.store(false, Ordering::Release);
-                    shared.vsync_pacing.store(false, Ordering::Release);
                     shared.zero_copy_active.store(false, Ordering::Release);
                     gl_consecutive_failures = 0;
 
@@ -1652,9 +1538,6 @@ impl CaptureRenderWorker {
             drop(Box::from_raw(weak_box_ptr));
             if let RenderBackend::OpenGl(ref mut gl) = backend {
                 gl.destroy();
-            }
-            if high_res_timer_active {
-                crate::win32::end_high_res_timer();
             }
         }
     }

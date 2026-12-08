@@ -5,6 +5,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -72,8 +73,13 @@ internal fun DesktopNavigationBar(
         label = "desktop_nav_labels",
     )
     val surfaceColorState = animateColorAsState(
-        targetValue = if (isFrosted) Color(0xFF1C1C1E).copy(alpha = 0.30f) else Color(0xFF0F0F11).copy(alpha = 0.20f),
-        animationSpec = tween(320, easing = FastOutSlowInEasing),
+        targetValue = when {
+            hazeState != null && isFrosted -> Color(0xFF1C1C1E).copy(alpha = 0.30f)
+            hazeState != null -> Color(0xFF0F0F11).copy(alpha = 0.20f)
+            isFrosted -> Color(0xFF16161A).copy(alpha = 0.88f)
+            else -> Color(0xFF0F0F11).copy(alpha = 0.62f)
+        },
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
         label = "desktop_nav_surface",
     )
     val sheenAlphaState = animateFloatAsState(
@@ -122,7 +128,11 @@ internal fun DesktopNavigationBar(
                         if (isFrosted && hazeState != null) {
                             Modifier.hazeEffect(state = hazeState) { blurRadius = 14.dp }
                         } else {
-                            Modifier
+                            Modifier.border(
+                                width = 1.dp,
+                                color = Color.White.copy(alpha = if (isFrosted) 0.14f else 0.08f),
+                                shape = DesktopNavPillShape,
+                            )
                         },
                     )
                     .drawBehind {

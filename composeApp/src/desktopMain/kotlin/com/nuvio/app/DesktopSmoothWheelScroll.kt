@@ -21,7 +21,7 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.sqrt
 
-internal const val DEFAULT_SMOOTH_SCROLL_LAMBDA = 11.5
+internal const val DEFAULT_SMOOTH_SCROLL_LAMBDA = 13.5
 internal const val DEFAULT_PRECISE_SMOOTH_LAMBDA = 26.0
 internal const val DEFAULT_SMOOTH_SNAP_THRESHOLD = 0.35
 private const val FIRST_FRAME_DT_SECONDS = 1.0 / 60.0
@@ -553,7 +553,11 @@ internal fun Modifier.desktopSmoothWheelScroll(
                             if (comp != null && event.type != PointerEventType.Exit) {
                                 lastComponent = comp
                                 lastLocalPoint = Point(nativeMouse.x, nativeMouse.y)
-                                lastScreenPoint = runCatching { nativeMouse.locationOnScreen }.getOrNull()
+                                lastScreenPoint = if (event.type == PointerEventType.Scroll) {
+                                    runCatching { nativeMouse.locationOnScreen }.getOrNull()
+                                } else {
+                                    null
+                                }
                             }
                         }
 

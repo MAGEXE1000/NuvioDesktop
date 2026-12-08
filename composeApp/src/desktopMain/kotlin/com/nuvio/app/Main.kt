@@ -270,20 +270,6 @@ fun main(args: Array<String>) {
                         }
                     }
             }
-            LaunchedEffect(Unit) {
-                delay(12_000L)
-                if (!WindowsRustCore.isPlaybackActive) {
-                    withContext(Dispatchers.IO) {
-                        WindowsRustCore.trimWorkingSet()
-                    }
-                }
-                delay(23_000L)
-                if (!WindowsRustCore.isPlaybackActive) {
-                    withContext(Dispatchers.IO) {
-                        WindowsRustCore.trimWorkingSet()
-                    }
-                }
-            }
 
             LaunchedEffect(window) {
                 applyNativeDesktopWindowChrome(window)

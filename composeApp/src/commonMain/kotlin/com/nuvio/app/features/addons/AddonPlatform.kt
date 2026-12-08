@@ -55,6 +55,10 @@ internal expect fun openAddonConfigurator(
     onInstallUrlCaptured: (String) -> Unit,
 ): Boolean
 
+internal expect fun loadAddonMarketplaceCache(): String?
+
+internal expect fun saveAddonMarketplaceCache(payload: String)
+
 internal class EmbeddedAddonWebViewController {
     internal var onGoBack: (() -> Unit)? = null
     internal var onReload: (() -> Unit)? = null

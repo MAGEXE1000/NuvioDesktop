@@ -32,7 +32,7 @@ import org.jetbrains.skia.SamplingMode
 // Cap concurrent CPU raster decodes + mipmap builds so image decoding never starves the UI/Skiko render thread.
 @OptIn(ExperimentalCoroutinesApi::class)
 private val DesktopSkiaDecodeDispatcher = Dispatchers.IO.limitedParallelism(
-    (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4),
+    (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 6),
 )
 
 /**

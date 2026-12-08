@@ -124,6 +124,13 @@ internal fun MainTabsDestination(
             0.dp
         }
         val navBarGlowEnabled by ThemeSettingsRepository.navBarGlowEnabled.collectAsStateWithLifecycle()
+        val requiresNavBarHaze = if (useDesktopTopBar) {
+            false
+        } else if (isTabletLayout) {
+            useFloatingTopBar
+        } else {
+            !useNativeBottomTabs && navBarStyleSetting != NavBarStyle.CLASSIC
+        }
         var isTopProfileSwitcherOpen by remember { mutableStateOf(false) }
         val needsFloatingNavigationItems = useDesktopTopBar ||
             (isTabletLayout && !useNativeBottomTabs && !isDesktop) ||
@@ -158,7 +165,7 @@ internal fun MainTabsDestination(
                             onClick = onClick,
                             onProfileSelected = onProfileSelected,
                             onAddProfileRequested = onAddProfileRequested,
-                            hazeState = navBarHazeState,
+                            hazeState = if (requiresNavBarHaze) navBarHazeState else null,
                             onPopupStateChanged = { isTopProfileSwitcherOpen = it },
                             avatarSize = if (isDesktop && screenWidth < 800.dp) 26 else if (isDesktop && screenWidth > 1600.dp) 30 else 28,
                             popupBelowAnchor = isDesktop || isTabletLayout,
@@ -213,13 +220,6 @@ internal fun MainTabsDestination(
             },
         ) { innerPadding ->
             Box(modifier = Modifier.fillMaxSize()) {
-                val requiresNavBarHaze = if (useDesktopTopBar) {
-                    true
-                } else if (isTabletLayout) {
-                    useFloatingTopBar
-                } else {
-                    !useNativeBottomTabs && navBarStyleSetting != NavBarStyle.CLASSIC
-                }
                 val navBarUsesScrollState = !useDesktopSidebar && (
                     useDesktopTopBar ||
                         useFloatingTopBar ||
@@ -301,7 +301,7 @@ internal fun MainTabsDestination(
                             bottom = 8.dp,
                         ),
                         scrollState = navBarScrollState,
-                        hazeState = navBarHazeState,
+                        hazeState = null,
                         navBarStyle = navBarStyleSetting,
                         isHeroEnabled = homeCatalogSettingsUiState.heroEnabled,
                         profileSwitcherOpen = isTopProfileSwitcherOpen,

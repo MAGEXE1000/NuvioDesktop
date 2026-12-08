@@ -2,6 +2,7 @@ package com.nuvio.app
 
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -49,6 +50,8 @@ import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.LocalNavAnimatedContentScope
 import androidx.navigation3.ui.NavDisplay
+import androidx.navigation3.ui.defaultPopTransitionSpec
+import androidx.navigation3.ui.defaultTransitionSpec
 import androidx.navigationevent.DirectNavigationEventInput
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import com.nuvio.app.core.ui.LocalPosterClickAnchor
@@ -1484,6 +1487,22 @@ internal fun MainAppContent(
                         rememberSaveableStateHolderNavEntryDecorator<NavKey>(),
                         routeDisposalDecorator,
                     ),
+                    transitionSpec = if (isDesktop) {
+                        {
+                            fadeIn(animationSpec = tween(130, easing = FastOutSlowInEasing)) togetherWith
+                                fadeOut(animationSpec = tween(100, easing = FastOutSlowInEasing))
+                        }
+                    } else {
+                        defaultTransitionSpec()
+                    },
+                    popTransitionSpec = if (isDesktop) {
+                        {
+                            fadeIn(animationSpec = tween(120, easing = FastOutSlowInEasing)) togetherWith
+                                fadeOut(animationSpec = tween(100, easing = FastOutSlowInEasing))
+                        }
+                    } else {
+                        defaultPopTransitionSpec()
+                    },
                     sharedTransitionScope = this@SharedTransitionLayout,
                     entryProvider = entryProvider<NavKey> {
                 entry<TabsRoute> {

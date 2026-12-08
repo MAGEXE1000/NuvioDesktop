@@ -242,4 +242,40 @@ class AddonMarketplaceTest {
             plainUrls,
         )
     }
+
+    @Test
+    fun rejectsHtmlChallengesAndRoundTripsMarketplaceCachePayload() {
+        val htmlChallenge = "<!DOCTYPE html><html><title>Just a moment...</title></html>"
+        assertTrue(parseStremioAddonsNetPage(htmlChallenge).items.isEmpty())
+        assertTrue(parseOfficialStremioCollection(htmlChallenge).isEmpty())
+        assertEquals(null, decodeMarketplaceCachePayload(htmlChallenge))
+
+        val communityJson = """
+            {
+              "pagination": { "totalPages": 1 },
+              "addons": [
+                {
+                  "manifestUrl": "https://cached.example.com/manifest.json",
+                  "stars": 42,
+                  "manifest": {
+                    "id": "cached.addon",
+                    "name": "Cached Test Addon",
+                    "version": "1.0.0",
+                    "description": "Loaded offline from cache",
+                    "types": ["movie"],
+                    "resources": ["stream"]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val encoded = encodeMarketplaceCachePayload(
+            CachedMarketplacePayload(
+                communityPages = listOf(communityJson),
+                officialPayload = null,
+            ),
+        )
+        val decoded = decodeMarketplaceCachePayload(encoded)
+        assertTrue(decoded != null && decoded.any { it.id == "cached.addon" && it.stars == 42 })
+    }
 }

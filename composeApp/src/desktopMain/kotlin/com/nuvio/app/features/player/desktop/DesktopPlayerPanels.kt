@@ -2233,30 +2233,6 @@ private fun PictureSidePanel(
                 }
             }
             StyleSectionCard(theme) {
-                Text(
-                    "Smooth Motion (60 fps)",
-                    color = theme.textPrimary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    "Eliminates 24 fps judder with display-synced frame interpolation while keeping original video sharpness.",
-                    color = theme.textMuted,
-                    fontSize = 11.sp,
-                )
-                SmallPillButton(
-                    label = if (pictureState.smoothMotion) {
-                        "Smooth Motion: On (Display-Synced)"
-                    } else {
-                        "Smooth Motion: Off (Native FPS)"
-                    },
-                    theme = theme,
-                    highlighted = pictureState.smoothMotion,
-                ) {
-                    onPictureStateChange(pictureState.copy(smoothMotion = !pictureState.smoothMotion))
-                }
-            }
-            StyleSectionCard(theme) {
                 Text("HDR Tone Mapping", color = theme.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 Text(
                     "Prevents washed-out HDR on SDR monitors while keeping colors natural.",

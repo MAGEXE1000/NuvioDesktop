@@ -24,7 +24,6 @@ internal data class DesktopVideoPictureState(
     val saturation: Int = 0,
     val gamma: Int = 0,
     val sharpen: Float = 0f,
-    val smoothMotion: Boolean = true,
 )
 
 internal data class DesktopPlayerLiveStats(
@@ -73,10 +72,6 @@ internal object DesktopPlayerPictureSettings {
         updateState(_uiState.value.copy(sharpen = rounded))
     }
 
-    fun setSmoothMotion(enabled: Boolean) {
-        updateState(_uiState.value.copy(smoothMotion = enabled))
-    }
-
     fun reset() {
         updateState(DesktopVideoPictureState())
     }
@@ -97,7 +92,6 @@ internal object DesktopPlayerPictureSettings {
             saturation = (store.getString("saturation")?.toIntOrNull() ?: 0).coerceIn(-50, 50),
             gamma = (store.getString("gamma")?.toIntOrNull() ?: 0).coerceIn(-50, 50),
             sharpen = (store.getString("sharpen")?.toFloatOrNull() ?: 0f).coerceIn(0f, 1.5f),
-            smoothMotion = store.getString("smooth_motion")?.toBooleanStrictOrNull() ?: true,
         )
     }.getOrDefault(DesktopVideoPictureState())
 
@@ -109,7 +103,6 @@ internal object DesktopPlayerPictureSettings {
             store.putString("saturation", state.saturation.toString())
             store.putString("gamma", state.gamma.toString())
             store.putString("sharpen", String.format(Locale.US, "%.2f", state.sharpen))
-            store.putString("smooth_motion", state.smoothMotion.toString())
         }
     }
 }
@@ -126,5 +119,4 @@ internal fun applyVideoPictureToHandle(
     setter(handle, "saturation", state.saturation.coerceIn(-50, 50).toString())
     setter(handle, "gamma", state.gamma.coerceIn(-50, 50).toString())
     setter(handle, "sharpen", String.format(Locale.US, "%.2f", state.sharpen.coerceIn(0f, 1.5f)))
-    setter(handle, "nuvio-smooth-motion", if (state.smoothMotion) "yes" else "no")
 }

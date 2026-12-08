@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -33,7 +35,10 @@ import kotlinx.serialization.json.put
 import kotlin.time.TimeSource
 
 private const val STREMIO_ADDONS_NET_URL = "https://stremio-addons.net/api/v0/addons"
+private const val STREMIO_ADDONS_NET_MIRROR_URL = "https://beta.stremio-addons.net/api/v0/addons"
 private const val OFFICIAL_STREMIO_COLLECTION_URL = "https://api.strem.io/addonscollection.json"
+private const val MARKETPLACE_BROWSER_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 private const val STREMIO_ADDONS_NET_PAGE_LIMIT = 100
 private const val STREMIO_ADDONS_NET_MAX_PAGES = 8
 
@@ -97,7 +102,31 @@ internal data class ParsedStremioAddonsNetPage(
     val totalPages: Int,
 )
 
+@Serializable
+internal data class CachedMarketplacePayload(
+    val communityPages: List<String> = emptyList(),
+    val officialPayload: String? = null,
+)
+
 private val marketplaceJson = Json { ignoreUnknownKeys = true }
+
+internal fun encodeMarketplaceCachePayload(cache: CachedMarketplacePayload): String =
+    marketplaceJson.encodeToString(CachedMarketplacePayload.serializer(), cache)
+
+internal fun decodeMarketplaceCachePayload(raw: String?): List<MarketplaceAddon>? {
+    if (raw.isNullOrBlank()) return null
+    val cached = runCatching {
+        marketplaceJson.decodeFromString(CachedMarketplacePayload.serializer(), raw)
+    }.getOrNull() ?: return null
+    val community = cached.communityPages.flatMap { parseStremioAddonsNetPage(it).items }
+    val official = cached.officialPayload?.let(::parseOfficialStremioCollection).orEmpty()
+    if (community.isEmpty() && official.isEmpty()) return null
+    return mergeMarketplaceAddons(
+        community = community,
+        official = official,
+        curated = CuratedMarketplaceFallbackAddons,
+    )
+}
 
 internal fun parseStremioAddonsNetPage(payload: String): ParsedStremioAddonsNetPage {
     val root = runCatching { marketplaceJson.parseToJsonElement(payload).jsonObject }.getOrNull()
@@ -595,8 +624,25 @@ internal object AddonMarketplaceRepository {
     val uiState: StateFlow<AddonMarketplaceUiState> = _uiState.asStateFlow()
 
     private var refreshJob: Job? = null
+    private var diskCacheChecked = false
+
+    private fun seedFromDiskCacheIfNeeded() {
+        if (diskCacheChecked) return
+        diskCacheChecked = true
+        val cachedItems = decodeMarketplaceCachePayload(loadAddonMarketplaceCache()) ?: return
+        if (cachedItems.size > CuratedMarketplaceFallbackAddons.size) {
+            _uiState.update { state ->
+                if (state.hasLoadedRemote) {
+                    state
+                } else {
+                    state.copy(allItems = cachedItems)
+                }
+            }
+        }
+    }
 
     fun ensureLoaded() {
+        seedFromDiskCacheIfNeeded()
         val current = _uiState.value
         if (current.hasLoadedRemote || current.isLoading) return
         refresh(force = false)
@@ -621,47 +667,92 @@ internal object AddonMarketplaceRepository {
         _uiState.update { it.copy(sort = sort) }
     }
 
+    private suspend fun fetchMarketplaceRegistryJson(
+        url: String,
+        forceRefresh: Boolean,
+    ): String {
+        val headers = buildMap {
+            put("User-Agent", MARKETPLACE_BROWSER_USER_AGENT)
+            put("Accept", "application/json, text/plain, */*")
+            if (forceRefresh) {
+                put("Cache-Control", "no-cache")
+            }
+        }
+        return httpGetTextWithHeaders(url = url, headers = headers)
+    }
+
+    private suspend fun fetchCommunityPageWithFallback(
+        page: Int,
+        forceRefresh: Boolean,
+        preferredBaseUrl: String? = null,
+    ): Triple<ParsedStremioAddonsNetPage, String, String>? {
+        val candidates = if (preferredBaseUrl != null) {
+            listOf(preferredBaseUrl, STREMIO_ADDONS_NET_URL, STREMIO_ADDONS_NET_MIRROR_URL).distinct()
+        } else {
+            listOf(STREMIO_ADDONS_NET_URL, STREMIO_ADDONS_NET_MIRROR_URL)
+        }
+        for (baseUrl in candidates) {
+            val url = "$baseUrl?page=$page&limit=$STREMIO_ADDONS_NET_PAGE_LIMIT"
+            val result = runCatching {
+                val payload = fetchMarketplaceRegistryJson(url = url, forceRefresh = forceRefresh)
+                payload to parseStremioAddonsNetPage(payload)
+            }
+            val pair = result.getOrNull()
+            if (pair != null && pair.second.items.isNotEmpty()) {
+                return Triple(pair.second, baseUrl, pair.first)
+            }
+            result.exceptionOrNull()?.let { error ->
+                log.w(error) { "Community addon registry request failed for $url" }
+            }
+        }
+        return null
+    }
+
     fun refresh(force: Boolean = true) {
+        seedFromDiskCacheIfNeeded()
         if (!force && (_uiState.value.isLoading || _uiState.value.hasLoadedRemote)) return
         refreshJob?.cancel()
         refreshJob = scope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             try {
                 var communityItems: List<MarketplaceAddon> = emptyList()
+                val communityRawPages = mutableListOf<String>()
                 var totalCommunityPages = 1
+                var workingCommunityBaseUrl: String? = null
                 var officialItems: List<MarketplaceAddon> = emptyList()
+                var officialRawPayload: String? = null
                 var anyRemoteSucceeded = false
 
                 coroutineScope {
                     val page1Deferred = async {
-                        runCatching {
-                            val payload = fetchAddonResponseText(
-                                url = "$STREMIO_ADDONS_NET_URL?page=1&limit=$STREMIO_ADDONS_NET_PAGE_LIMIT",
-                                forceRefresh = force,
-                            )
-                            parseStremioAddonsNetPage(payload)
-                        }.getOrNull()
+                        fetchCommunityPageWithFallback(page = 1, forceRefresh = force)
                     }
                     val officialDeferred = async {
                         runCatching {
-                            val payload = fetchAddonResponseText(
+                            val payload = fetchMarketplaceRegistryJson(
                                 url = OFFICIAL_STREMIO_COLLECTION_URL,
                                 forceRefresh = force,
                             )
-                            parseOfficialStremioCollection(payload)
+                            val parsed = parseOfficialStremioCollection(payload)
+                            if (parsed.isEmpty()) null else payload to parsed
+                        }.onFailure { error ->
+                            log.w(error) { "Official Stremio collection registry request failed" }
                         }.getOrNull()
                     }
 
                     val page1 = page1Deferred.await()
                     if (page1 != null) {
                         anyRemoteSucceeded = true
-                        communityItems = page1.items
-                        totalCommunityPages = page1.totalPages.coerceIn(1, STREMIO_ADDONS_NET_MAX_PAGES)
+                        communityItems = page1.first.items
+                        totalCommunityPages = page1.first.totalPages.coerceIn(1, STREMIO_ADDONS_NET_MAX_PAGES)
+                        workingCommunityBaseUrl = page1.second
+                        communityRawPages += page1.third
                     }
                     val official = officialDeferred.await()
                     if (official != null) {
                         anyRemoteSucceeded = true
-                        officialItems = official
+                        officialRawPayload = official.first
+                        officialItems = official.second
                     }
                 }
 
@@ -680,23 +771,27 @@ internal object AddonMarketplaceRepository {
                     }
                 }
 
-                if (totalCommunityPages > 1) {
+                if (totalCommunityPages > 1 && workingCommunityBaseUrl != null) {
                     val extraPages = coroutineScope {
                         (2..totalCommunityPages).map { page ->
                             async {
                                 runCatching {
-                                    val payload = fetchAddonResponseText(
-                                        url = "$STREMIO_ADDONS_NET_URL?page=$page&limit=$STREMIO_ADDONS_NET_PAGE_LIMIT",
+                                    val payload = fetchMarketplaceRegistryJson(
+                                        url = "$workingCommunityBaseUrl?page=$page&limit=$STREMIO_ADDONS_NET_PAGE_LIMIT",
                                         forceRefresh = force,
                                     )
-                                    parseStremioAddonsNetPage(payload).items
-                                }.getOrElse { emptyList() }
+                                    val parsed = parseStremioAddonsNetPage(payload).items
+                                    if (parsed.isEmpty()) null else payload to parsed
+                                }.getOrNull()
                             }
                         }.awaitAll()
                     }
-                    val allCommunity = communityItems + extraPages.flatten()
+                    extraPages.filterNotNull().forEach { (rawPage, parsedItems) ->
+                        communityRawPages += rawPage
+                        communityItems = communityItems + parsedItems
+                    }
                     val fullMerged = mergeMarketplaceAddons(
-                        community = allCommunity,
+                        community = communityItems,
                         official = officialItems,
                         curated = CuratedMarketplaceFallbackAddons,
                     )
@@ -708,11 +803,27 @@ internal object AddonMarketplaceRepository {
                         )
                     }
                 } else if (!anyRemoteSucceeded) {
+                    val hasCachedItems = _uiState.value.allItems.size > CuratedMarketplaceFallbackAddons.size
                     _uiState.update {
                         it.copy(
-                            errorMessage = "Couldn't reach online addon registries — showing built-in essentials.",
+                            errorMessage = if (hasCachedItems) {
+                                "Couldn't reach online addon registries — showing cached catalog."
+                            } else {
+                                "Couldn't reach online addon registries — showing built-in essentials."
+                            },
                         )
                     }
+                }
+
+                if (anyRemoteSucceeded) {
+                    saveAddonMarketplaceCache(
+                        encodeMarketplaceCachePayload(
+                            CachedMarketplacePayload(
+                                communityPages = communityRawPages,
+                                officialPayload = officialRawPayload,
+                            ),
+                        ),
+                    )
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled

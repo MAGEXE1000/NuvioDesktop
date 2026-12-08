@@ -1511,7 +1511,6 @@ private fun DesktopNativePlayerOverlayContent(
                 DesktopPlayerPictureSettings.setSaturation(nextState.saturation)
                 DesktopPlayerPictureSettings.setGamma(nextState.gamma)
                 DesktopPlayerPictureSettings.setSharpen(nextState.sharpen)
-                DesktopPlayerPictureSettings.setSmoothMotion(nextState.smoothMotion)
                 controller.applyVideoPicture(nextState)
             },
             onResetPictureState = {

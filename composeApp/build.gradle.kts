@@ -1387,19 +1387,19 @@ compose.desktop {
             // Without these the JVM sizes the heap from the machine's RAM (about
             // 1 GB initial and a quarter of RAM as maximum) and G1 keeps hundreds
             // of MB committed for a live set of roughly 100 MB.
-            "-Xms32m",
-            "-Xmx320m",
-            "-XX:MaxDirectMemorySize=64m",
-            "-XX:InitiatingHeapOccupancyPercent=30",
-            "-XX:MaxGCPauseMillis=12",
+            "-Xms64m",
+            "-Xmx512m",
+            "-XX:MaxDirectMemorySize=128m",
+            "-XX:InitiatingHeapOccupancyPercent=45",
+            "-XX:MaxGCPauseMillis=8",
             "-XX:G1ReservePercent=10",
-            "-XX:MinHeapFreeRatio=10",
-            "-XX:MaxHeapFreeRatio=15",
+            "-XX:MinHeapFreeRatio=20",
+            "-XX:MaxHeapFreeRatio=40",
             // Lets an idle app hand unused heap back to the system even under light OS load.
-            "-XX:G1PeriodicGCInterval=10000",
+            "-XX:G1PeriodicGCInterval=60000",
             "-XX:G1PeriodicGCSystemLoadThreshold=0",
             "-XX:+UseStringDeduplication",
-            "-XX:SoftRefLRUPolicyMSPerMB=15",
+            "-XX:SoftRefLRUPolicyMSPerMB=50",
             "-XX:ReservedCodeCacheSize=64m",
             // Skiko's FrameWatcher calls System.gc() every 30 s while frames are
             // being rendered; as a full collection that is a 40-50 ms pause.

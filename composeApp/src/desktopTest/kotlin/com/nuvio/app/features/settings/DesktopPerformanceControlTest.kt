@@ -41,7 +41,6 @@ class DesktopPerformanceControlTest {
         assertEquals("0", applied["saturation"])
         assertEquals("0", applied["gamma"])
         assertEquals("0.00", applied["sharpen"])
-        assertEquals("yes", applied["nuvio-smooth-motion"])
 
         applied.clear()
         applyVideoPictureToHandle(
@@ -53,7 +52,6 @@ class DesktopPerformanceControlTest {
                 saturation = 12,
                 gamma = -5,
                 sharpen = 3.0f,
-                smoothMotion = false,
             ),
             setter = { _, key, value -> applied[key] = value },
         )
@@ -63,7 +61,6 @@ class DesktopPerformanceControlTest {
         assertEquals("12", applied["saturation"])
         assertEquals("-5", applied["gamma"])
         assertEquals("1.50", applied["sharpen"])
-        assertEquals("no", applied["nuvio-smooth-motion"])
     }
 
     @Test

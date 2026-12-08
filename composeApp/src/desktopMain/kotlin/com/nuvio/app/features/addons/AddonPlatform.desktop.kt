@@ -42,7 +42,12 @@ import org.jetbrains.compose.resources.getString
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.net.SocketTimeoutException
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.nio.file.Files
+import java.time.Duration
 import java.util.concurrent.TimeUnit
 
 internal actual object AddonStorage {
@@ -192,20 +197,67 @@ private const val MAX_GET_RETRIES = 2
 private const val BROWSER_FALLBACK_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 
+private val javaFallbackHttpClient: HttpClient by lazy {
+    HttpClient.newBuilder()
+        .followRedirects(HttpClient.Redirect.NORMAL)
+        .connectTimeout(Duration.ofSeconds(15))
+        .build()
+}
+
 internal fun isRetryableAddonHttpStatus(code: Int): Boolean =
-    code == 408 || code == 429 || code == 502 || code == 503 || code == 504
+    code == 408 || code == 429 || code == 502 || code == 503 || code == 504 || code in 520..525
 
 internal fun shouldUseBrowserFallbackOnRetry(code: Int): Boolean =
-    code == 403 || code == 502 || code == 503 || code == 504
+    code == 403 || code == 502 || code == 503 || code == 504 || code in 520..525
 
 internal fun addonHttpRetryDelayMs(retryIndex: Int): Long =
     if (retryIndex <= 0) 750L else 1_500L
 
+private fun expectsJsonPayload(headers: Map<String, String>): Boolean =
+    headers.getHeaderIgnoreCase("Accept")?.contains("application/json", ignoreCase = true) == true
+
+private fun isUnexpectedHtmlChallenge(payload: String, expectsJson: Boolean): Boolean =
+    expectsJson && payload.trimStart().startsWith("<")
+
 private fun formatAddonHttpFailureMessage(code: Int): String = when (code) {
-    502, 503, 504 ->
+    502, 503, 504, in 520..525 ->
         "HTTP $code: Addon server timed out or is temporarily busy. Please try again in a moment."
     else -> runBlocking { getString(Res.string.network_request_failed_http, code) }
 }
+
+private fun executeJavaHttpGetFallback(
+    url: String,
+    headers: Map<String, String>,
+    expectsJson: Boolean,
+): String? = runCatching {
+    val encodedUrl = url.encodeUnsafeHttpUrlCharacters()
+    val requestBuilder = HttpRequest.newBuilder()
+        .uri(URI.create(encodedUrl))
+        .timeout(Duration.ofSeconds(25))
+        .GET()
+    val sanitized = headers.withoutAcceptEncoding()
+    sanitized.forEach { (key, value) ->
+        if (key.isNotBlank() && value.isNotBlank()) {
+            runCatching { requestBuilder.header(key, value) }
+        }
+    }
+    if (sanitized.getHeaderIgnoreCase("User-Agent") == null) {
+        requestBuilder.header("User-Agent", BROWSER_FALLBACK_USER_AGENT)
+    }
+    if (sanitized.getHeaderIgnoreCase("Accept") == null) {
+        requestBuilder.header("Accept", "application/json, text/plain, */*")
+    }
+    val response = javaFallbackHttpClient.send(
+        requestBuilder.build(),
+        HttpResponse.BodyHandlers.ofString(Charsets.UTF_8),
+    )
+    val body = response.body().orEmpty()
+    if (response.statusCode() in 200..299 && body.isNotBlank() && !isUnexpectedHtmlChallenge(body, expectsJson)) {
+        body
+    } else {
+        null
+    }
+}.getOrNull()
 
 private suspend fun executeTextRequest(
     method: String,
@@ -219,6 +271,7 @@ private suspend fun executeTextRequest(
     val bypassCache = headers.entries.any { (k, v) ->
         k.equals("Cache-Control", ignoreCase = true) && v.contains("no-cache", ignoreCase = true)
     }
+    val expectsJson = expectsJsonPayload(headers)
 
     var useBrowserFallback = false
     var forceNetwork = bypassCache
@@ -247,6 +300,16 @@ private suspend fun executeTextRequest(
                     if (payload.isBlank()) {
                         throw IllegalStateException(runBlocking { getString(Res.string.network_empty_response_body) })
                     }
+                    if (isUnexpectedHtmlChallenge(payload, expectsJson)) {
+                        lastError = IllegalStateException("Unexpected HTML response from addon endpoint")
+                        if (isIdempotentGet && attempt + 1 < maxAttempts) {
+                            forceNetwork = true
+                            useBrowserFallback = true
+                            delay(addonHttpRetryDelayMs(attempt))
+                            continue
+                        }
+                        break
+                    }
                     return@withContext payload
                 }
                 val code = response.code
@@ -261,19 +324,28 @@ private suspend fun executeTextRequest(
                     delay(addonHttpRetryDelayMs(attempt))
                     continue
                 }
-                error(formatAddonHttpFailureMessage(code))
+                lastError = IllegalStateException(formatAddonHttpFailureMessage(code))
+                if (isIdempotentGet && (code == 403 || isRetryableAddonHttpStatus(code))) {
+                    break
+                }
+                throw lastError!!
             }
         } catch (error: IOException) {
             lastError = error
-            val canRetry = isIdempotentGet &&
-                attempt + 1 < maxAttempts &&
-                (error is SocketTimeoutException || error.message?.contains("timeout", ignoreCase = true) == true)
+            val canRetry = isIdempotentGet && attempt + 1 < maxAttempts
             if (canRetry) {
                 forceNetwork = true
+                useBrowserFallback = true
                 delay(addonHttpRetryDelayMs(attempt))
                 continue
             }
-            throw error
+            break
+        }
+    }
+
+    if (isIdempotentGet) {
+        executeJavaHttpGetFallback(url = url, headers = headers, expectsJson = expectsJson)?.let {
+            return@withContext it
         }
     }
     throw (lastError ?: IllegalStateException("Request failed"))
@@ -384,6 +456,23 @@ internal actual fun openAddonConfigurator(
     title = title,
     onInstallUrlCaptured = onInstallUrlCaptured,
 )
+
+private val addonMarketplaceCachePath by lazy {
+    DesktopStorage.cacheDir.resolve("addon_marketplace_cache.json")
+}
+
+internal actual fun loadAddonMarketplaceCache(): String? = runCatching {
+    val path = addonMarketplaceCachePath
+    if (Files.isRegularFile(path)) Files.readString(path, Charsets.UTF_8) else null
+}.getOrNull()
+
+internal actual fun saveAddonMarketplaceCache(payload: String) {
+    runCatching {
+        val path = addonMarketplaceCachePath
+        path.parent?.let { Files.createDirectories(it) }
+        Files.writeString(path, payload, Charsets.UTF_8)
+    }
+}
 
 internal actual fun isEmbeddedAddonConfiguratorSupported(): Boolean =
     WindowsAddonConfigurator.isSupported()

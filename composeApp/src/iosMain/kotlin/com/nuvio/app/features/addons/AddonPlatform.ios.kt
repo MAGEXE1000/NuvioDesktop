@@ -206,6 +206,10 @@ internal actual fun openAddonConfigurator(
     onInstallUrlCaptured: (String) -> Unit,
 ): Boolean = false
 
+internal actual fun loadAddonMarketplaceCache(): String? = null
+
+internal actual fun saveAddonMarketplaceCache(payload: String) = Unit
+
 internal actual fun isEmbeddedAddonConfiguratorSupported(): Boolean = false
 
 @Composable
