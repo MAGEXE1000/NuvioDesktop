@@ -22,6 +22,8 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.SwingUtilities
@@ -50,6 +52,18 @@ private const val MaxComposeVideoSide = 4096
 private const val BoundedSkiaResourceCacheBytes = 32L * 1024L * 1024L
 private const val MaxRecycledVideoSlots = 2
 private const val DxgiFormatR8G8B8A8Unorm = 28
+private const val DeferredD3d12ReleaseDelayMs = 250L
+
+private val ZeroCopyDeferredReleaseExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
+    Thread(runnable, "nuvio-d3d12-deferred-release").apply {
+        isDaemon = true
+    }
+}
+
+internal object DesktopComposeVideoSurfaceDiagnostics {
+    @Volatile
+    var onFrameDrawn: ((seq: Long, zeroCopy: Boolean) -> Unit)? = null
+}
 
 private class ComposeVideoFrameSlot private constructor(
     val bitmap: Bitmap,
@@ -117,15 +131,27 @@ private class ZeroCopySlotEntry(
     val surface: Surface,
     var lastObservedSeq: Long = -1L,
 ) {
-    fun closeWithoutSync() {
+    fun closeSkiaObjects() {
         runCatching {
             if (!surface.isClosed) surface.close()
         }
         runCatching {
             if (!renderTarget.isClosed) renderTarget.close()
         }
+    }
+
+    fun closeDeferred() {
+        if (SwingUtilities.isEventDispatchThread()) {
+            closeSkiaObjects()
+        } else {
+            SwingUtilities.invokeLater { closeSkiaObjects() }
+        }
         if (d3d12ResourcePtr != 0L) {
-            runCatching { NativePlayerBridge.releaseNativeComObject(d3d12ResourcePtr) }
+            ZeroCopyDeferredReleaseExecutor.schedule(
+                { runCatching { NativePlayerBridge.releaseNativeComObject(d3d12ResourcePtr) } },
+                DeferredD3d12ReleaseDelayMs,
+                TimeUnit.MILLISECONDS,
+            )
         }
     }
 }
@@ -145,7 +171,7 @@ private class ZeroCopyD3d12SurfaceCache {
 
         val sameContext = lastContext == directContext
         if (!sameContext) {
-            closeAll(lastContext)
+            closeAll()
             lastContext = directContext
         }
 
@@ -164,22 +190,15 @@ private class ZeroCopyD3d12SurfaceCache {
             return existing.surface
         }
 
-        // Wait for any in-flight GPU work on old shared slots before releasing COM objects.
-        runCatching {
-            if (!directContext.isClosed) {
-                directContext.flush()
-                directContext.submit(true)
-            }
-        }
         if (existing != null) {
             slots[idx] = null
-            existing.closeWithoutSync()
+            existing.closeDeferred()
         }
         val otherIdx = 1 - idx
         val other = slots[otherIdx]
         if (other != null && other.generation != frame.generation) {
             slots[otherIdx] = null
-            other.closeWithoutSync()
+            other.closeDeferred()
         }
 
         val resPtr = runCatching {
@@ -233,24 +252,26 @@ private class ZeroCopyD3d12SurfaceCache {
         return surface
     }
 
-    fun closeAll(ctxOverride: DirectContext? = lastContext) {
-        if (slots[0] == null && slots[1] == null) return
-        val ctx = ctxOverride
-        if (ctx != null && !ctx.isClosed) {
-            runCatching {
-                ctx.flush()
-                ctx.submit(true)
+    fun closeAll() {
+        val toClose = synchronized(this) {
+            if (slots[0] == null && slots[1] == null) {
+                emptyList()
+            } else {
+                buildList {
+                    for (i in slots.indices) {
+                        slots[i]?.let { add(it) }
+                        slots[i] = null
+                    }
+                }
             }
         }
-        for (i in slots.indices) {
-            val entry = slots[i]
-            slots[i] = null
-            entry?.closeWithoutSync()
+        for (entry in toClose) {
+            entry.closeDeferred()
         }
     }
 
     fun dispose() {
-        closeAll(lastContext)
+        closeAll()
         lastContext = null
     }
 }
@@ -487,7 +508,11 @@ internal fun DesktopComposeVideoSurface(
             workSlot?.close()
             clearSlots()
             zeroCopyCache.dispose()
-            gpuHolder.closeSurfaceOnly()
+            if (SwingUtilities.isEventDispatchThread()) {
+                gpuHolder.closeSurfaceOnly()
+            } else {
+                SwingUtilities.invokeLater { gpuHolder.closeSurfaceOnly() }
+            }
         }
     }
 
@@ -582,17 +607,17 @@ internal fun DesktopComposeVideoSurface(
                                     drewOnGpuSurface = true
                                 } else {
                                     activeZeroCopyRef.set(null)
-                                    zeroCopyCache.closeAll(handles.directContext)
+                                    zeroCopyCache.closeAll()
                                     controller.disableZeroCopyCapture()
                                 }
                             } else {
                                 activeZeroCopyRef.set(null)
-                                zeroCopyCache.closeAll(handles.directContext)
+                                zeroCopyCache.closeAll()
                                 controller.disableZeroCopyCapture()
                             }
                         } else {
                             activeZeroCopyRef.set(null)
-                            zeroCopyCache.closeAll(handles.directContext)
+                            zeroCopyCache.closeAll()
                             controller.disableZeroCopyCapture()
                         }
                     }
@@ -635,6 +660,14 @@ internal fun DesktopComposeVideoSurface(
                     dstSize = IntSize(dstW, dstH),
                     filterQuality = FilterQuality.Low,
                 )
+            }
+            DesktopComposeVideoSurfaceDiagnostics.onFrameDrawn?.let { hook ->
+                val zcSeq = activeZeroCopyRef.get()?.seq ?: 0L
+                if (zcSeq > 0L) {
+                    hook(zcSeq, true)
+                } else if (activeHolder.seq > 0L) {
+                    hook(activeHolder.seq, false)
+                }
             }
         }
     }

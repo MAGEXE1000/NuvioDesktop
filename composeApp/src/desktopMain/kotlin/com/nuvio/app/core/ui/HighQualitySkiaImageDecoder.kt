@@ -16,14 +16,18 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Bitmap
+import org.jetbrains.skia.BlendMode
 import org.jetbrains.skia.Canvas
 import org.jetbrains.skia.Color as SkiaColor
+import org.jetbrains.skia.ColorSpace
 import org.jetbrains.skia.FilterMipmap
 import org.jetbrains.skia.FilterMode
 import org.jetbrains.skia.Image as SkiaImage
 import org.jetbrains.skia.ImageInfo
 import org.jetbrains.skia.MipmapMode
+import org.jetbrains.skia.Paint
 import org.jetbrains.skia.Rect as SkiaRect
+import org.jetbrains.skia.SamplingMode
 
 // Cap concurrent CPU raster decodes + mipmap builds so image decoding never starves the UI/Skiko render thread.
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -77,28 +81,32 @@ internal class HighQualitySkiaImageDecoder(
             val isDownscaled = dstWidth < srcWidth || dstHeight < srcHeight
             coroutineContext.ensureActive()
 
+            val targetColorSpace = skiaImage.imageInfo.colorSpace ?: ColorSpace.sRGB
             val bitmap = Bitmap()
             try {
-                // Zero-initialize pixels before SRC_OVER compositing so recycled native heap
+                // Zero-initialize pixels before SRC compositing so recycled native heap
                 // buffers never bleed opaque blocks behind transparent PNG/WebP logos.
                 bitmap.allocPixelsFlags(
-                    ImageInfo.makeN32Premul(dstWidth, dstHeight),
+                    ImageInfo.makeN32Premul(dstWidth, dstHeight, targetColorSpace),
                     zeroPixels = true,
                 )
                 Canvas(bitmap).use { canvas ->
                     canvas.clear(SkiaColor.TRANSPARENT)
-                    canvas.drawImageRect(
-                        image = skiaImage,
-                        src = SkiaRect.makeWH(srcWidth.toFloat(), srcHeight.toFloat()),
-                        dst = SkiaRect.makeWH(dstWidth.toFloat(), dstHeight.toFloat()),
-                        samplingMode = if (isDownscaled) {
-                            FilterMipmap(FilterMode.LINEAR, MipmapMode.LINEAR)
-                        } else {
-                            FilterMipmap(FilterMode.LINEAR, MipmapMode.NONE)
-                        },
-                        paint = null,
-                        strict = true,
-                    )
+                    Paint().use { paint ->
+                        paint.blendMode = BlendMode.SRC
+                        canvas.drawImageRect(
+                            image = skiaImage,
+                            src = SkiaRect.makeWH(srcWidth.toFloat(), srcHeight.toFloat()),
+                            dst = SkiaRect.makeWH(dstWidth.toFloat(), dstHeight.toFloat()),
+                            samplingMode = if (isDownscaled) {
+                                FilterMipmap(FilterMode.LINEAR, MipmapMode.LINEAR)
+                            } else {
+                                SamplingMode.DEFAULT
+                            },
+                            paint = paint,
+                            strict = true,
+                        )
+                    }
                 }
                 bitmap.setImmutable()
             } catch (t: Throwable) {

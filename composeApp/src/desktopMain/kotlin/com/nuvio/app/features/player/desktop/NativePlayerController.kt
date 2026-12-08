@@ -1627,7 +1627,16 @@ internal class NativePlayerController(
         val height = prop("video-params/h")
         val resolution = if (width.isNotBlank() && height.isNotBlank()) "${width}x${height}" else ""
         val fpsRaw = prop("container-fps").toDoubleOrNull()
-        val fps = fpsRaw?.let { String.format(Locale.US, "%.2f fps", it) } ?: ""
+        val interpEnabled = prop("interpolation").equals("yes", ignoreCase = true)
+        val displayFpsRaw = prop("display-fps").toDoubleOrNull()
+            ?: prop("display-fps-override").toDoubleOrNull()?.takeIf { it > 0.0 }
+        val fps = fpsRaw?.let { src ->
+            if (interpEnabled && displayFpsRaw != null && displayFpsRaw > src + 1.0) {
+                String.format(Locale.US, "%.2f → %.0f fps", src, displayFpsRaw)
+            } else {
+                String.format(Locale.US, "%.2f fps", src)
+            }
+        } ?: ""
         val bitrateRaw = prop("video-bitrate").toDoubleOrNull()
         val bitrateMbps = bitrateRaw?.takeIf { it > 0.0 }
             ?.let { String.format(Locale.US, "%.1f Mbps", it / 1_000_000.0) }

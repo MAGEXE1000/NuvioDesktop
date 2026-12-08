@@ -38,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -47,8 +48,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
+import com.nuvio.app.core.ui.NuvioAsyncImage as AsyncImage
 import com.nuvio.app.core.ui.NuvioBackButton
+import com.nuvio.app.core.ui.NuvioDesktopImageScaling
 import com.nuvio.app.core.ui.nuvioTypeScale
 import com.nuvio.app.core.ui.LocalVerticalBarPadding
 import com.nuvio.app.core.ui.centeredVerticalBarPadding
@@ -156,6 +158,8 @@ internal fun OpeningOverlay(
                             AsyncImage(
                                 model = logoUrl,
                                 contentDescription = null,
+                                desktopImageScaling = NuvioDesktopImageScaling.Auto,
+                                filterQuality = FilterQuality.High,
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .graphicsLayer {
@@ -172,6 +176,8 @@ internal fun OpeningOverlay(
                                 AsyncImage(
                                     model = logoUrl,
                                     contentDescription = null,
+                                    desktopImageScaling = NuvioDesktopImageScaling.Auto,
+                                    filterQuality = FilterQuality.High,
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .drawWithContent {

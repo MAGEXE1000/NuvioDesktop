@@ -10,10 +10,10 @@ use crate::d3d_interop::D3d11WglInterop;
 
 use crate::mpv::{
     mpv_api, MpvHandle, MpvOpenGlFbo, MpvOpenGlInitParams, MpvRenderContext, MpvRenderParam,
-    MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID,
-    MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_PARAM_SW_FORMAT,
-    MPV_RENDER_PARAM_SW_POINTER, MPV_RENDER_PARAM_SW_SIZE, MPV_RENDER_PARAM_SW_STRIDE,
-    MPV_RENDER_UPDATE_FRAME,
+    MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_FLIP_Y,
+    MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+    MPV_RENDER_PARAM_SW_FORMAT, MPV_RENDER_PARAM_SW_POINTER, MPV_RENDER_PARAM_SW_SIZE,
+    MPV_RENDER_PARAM_SW_STRIDE, MPV_RENDER_UPDATE_FRAME,
 };
 use crate::win32::{
     choose_pixel_format, module_instance, set_pixel_format, set_stretch_blt_mode, stretch_di_bits,
@@ -122,6 +122,8 @@ pub struct CaptureRenderShared {
     zero_copy_requested: AtomicBool,
     zero_copy_active: AtomicBool,
     zero_copy_failed: AtomicBool,
+    vsync_pacing: AtomicBool,
+    opengl_active: AtomicBool,
     wake_signal: Arc<(Mutex<bool>, Condvar)>,
     frame_ready: (Mutex<u64>, Condvar),
     stopping: AtomicBool,
@@ -142,6 +144,8 @@ impl CaptureRenderShared {
             zero_copy_requested: AtomicBool::new(false),
             zero_copy_active: AtomicBool::new(false),
             zero_copy_failed: AtomicBool::new(false),
+            vsync_pacing: AtomicBool::new(false),
+            opengl_active: AtomicBool::new(false),
             wake_signal: Arc::new((Mutex::new(true), Condvar::new())),
             frame_ready: (Mutex::new(0), Condvar::new()),
             stopping: AtomicBool::new(false),
@@ -983,6 +987,15 @@ impl CaptureRenderWorker {
             && !self.shared.zero_copy_failed.load(Ordering::Acquire)
     }
 
+    pub fn set_vsync_pacing(&self, enabled: bool) {
+        let effective = enabled && self.shared.opengl_active.load(Ordering::Acquire);
+        self.shared.vsync_pacing.store(effective, Ordering::Release);
+    }
+
+    pub fn is_opengl_backend(&self) -> bool {
+        self.shared.opengl_active.load(Ordering::Acquire)
+    }
+
     /// Returns:
     /// - `-1`: zero-copy mode is not active (caller should use PBO `copy_front_frame`)
     /// - `0`: no new frame since `last_seq`
@@ -1126,6 +1139,7 @@ impl CaptureRenderWorker {
                 ];
                 let mut rctx: MpvRenderContext = ptr::null_mut();
                 if rc_create(&mut rctx, mpv, params.as_mut_ptr()) >= 0 && !rctx.is_null() {
+                    shared.opengl_active.store(true, Ordering::Release);
                     backend_opt = Some((rctx, RenderBackend::OpenGl(gl)));
                 } else {
                     gl.destroy();
@@ -1272,6 +1286,7 @@ impl CaptureRenderWorker {
                 match &mut backend {
                     RenderBackend::OpenGl(gl) => {
                         let _ = (gl.wgl_make_current)(gl.dummy_dc, gl.hglrc);
+                        let vsync_pacing = shared.vsync_pacing.load(Ordering::Acquire);
                         if wants_zero_copy {
                             if gl.d3d_interop.is_none() {
                                 let proc_ctx_ptr: *mut c_void = (&mut *gl._proc_ctx as *mut GlProcCtx).cast();
@@ -1310,6 +1325,7 @@ impl CaptureRenderWorker {
                                         internal_format: GL_RGBA8,
                                     };
                                     let mut flip_y: c_int = 0;
+                                    let mut block_for_target_time: c_int = if vsync_pacing { 0 } else { 1 };
                                     let mut params = [
                                         MpvRenderParam {
                                             param_type: MPV_RENDER_PARAM_OPENGL_FBO,
@@ -1320,6 +1336,10 @@ impl CaptureRenderWorker {
                                             data: (&mut flip_y as *mut c_int).cast(),
                                         },
                                         MpvRenderParam {
+                                            param_type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                                            data: (&mut block_for_target_time as *mut c_int).cast(),
+                                        },
+                                        MpvRenderParam {
                                             param_type: MPV_RENDER_PARAM_INVALID,
                                             data: ptr::null_mut(),
                                         },
@@ -1327,9 +1347,6 @@ impl CaptureRenderWorker {
                                     rc_render(rctx, params.as_mut_ptr()) >= 0
                                 }) {
                                     Ok((slot_idx, nt_handle, generation)) => {
-                                        if let Some(swap_fn) = rc_swap {
-                                            swap_fn(rctx);
-                                        }
                                         let next_seq = shared.alloc_seq();
                                         if let Ok(mut gpu) = shared.gpu_frame.lock() {
                                             gpu.seq = next_seq;
@@ -1341,6 +1358,14 @@ impl CaptureRenderWorker {
                                             shared.zero_copy_active.store(true, Ordering::Release);
                                             shared.gpu_frame_seq.store(next_seq, Ordering::Release);
                                             shared.signal_frame_ready(next_seq);
+                                        }
+                                        if vsync_pacing && !shared.stopping.load(Ordering::Acquire) {
+                                            if !crate::win32::dwm_flush() {
+                                                thread::sleep(Duration::from_millis(16));
+                                            }
+                                        }
+                                        if let Some(swap_fn) = rc_swap {
+                                            swap_fn(rctx);
                                         }
                                         gl_consecutive_failures = 0;
                                         rendered_ok = true;
@@ -1372,6 +1397,7 @@ impl CaptureRenderWorker {
                                     internal_format: GL_RGBA8,
                                 };
                                 let mut flip_y: c_int = 0;
+                                let mut block_for_target_time: c_int = if vsync_pacing { 0 } else { 1 };
                                 let mut params = [
                                     MpvRenderParam {
                                         param_type: MPV_RENDER_PARAM_OPENGL_FBO,
@@ -1382,6 +1408,10 @@ impl CaptureRenderWorker {
                                         data: (&mut flip_y as *mut c_int).cast(),
                                     },
                                     MpvRenderParam {
+                                        param_type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                                        data: (&mut block_for_target_time as *mut c_int).cast(),
+                                    },
+                                    MpvRenderParam {
                                         param_type: MPV_RENDER_PARAM_INVALID,
                                         data: ptr::null_mut(),
                                     },
@@ -1389,6 +1419,11 @@ impl CaptureRenderWorker {
                                 if rc_render(rctx, params.as_mut_ptr()) >= 0
                                     && gl.read_bgra(fbo, pbo_w, pbo_h, &mut back_pixels)
                                 {
+                                    if vsync_pacing && !shared.stopping.load(Ordering::Acquire) {
+                                        if !crate::win32::dwm_flush() {
+                                            thread::sleep(Duration::from_millis(16));
+                                        }
+                                    }
                                     if let Some(swap_fn) = rc_swap {
                                         swap_fn(rctx);
                                     }
@@ -1461,6 +1496,8 @@ impl CaptureRenderWorker {
                         gl.destroy();
                     }
                     backend = RenderBackend::Software;
+                    shared.opengl_active.store(false, Ordering::Release);
+                    shared.vsync_pacing.store(false, Ordering::Release);
                     shared.zero_copy_active.store(false, Ordering::Release);
                     gl_consecutive_failures = 0;
 

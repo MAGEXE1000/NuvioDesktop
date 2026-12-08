@@ -439,6 +439,59 @@ pub unsafe fn lower_current_thread_priority() -> bool {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0
 }
 
+pub unsafe fn dwm_flush() -> bool {
+    type DwmFlushFn = unsafe extern "system" fn() -> i32;
+    static DWM_FLUSH_FN: OnceLock<Option<DwmFlushFn>> = OnceLock::new();
+    let func_opt = *DWM_FLUSH_FN.get_or_init(|| {
+        let dwmapi = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
+        if dwmapi.is_null() {
+            return None;
+        }
+        let addr = GetProcAddress(dwmapi, b"DwmFlush\0".as_ptr());
+        if addr.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*const c_void, DwmFlushFn>(addr))
+        }
+    });
+    match func_opt {
+        Some(f) => f() == 0,
+        None => false,
+    }
+}
+
+pub unsafe fn query_display_refresh_hz() -> f64 {
+    type GetDeviceCapsFn = unsafe extern "system" fn(Hdc, c_int) -> c_int;
+    const VREFRESH: c_int = 116;
+    static GET_DEV_CAPS_FN: OnceLock<Option<GetDeviceCapsFn>> = OnceLock::new();
+    let func_opt = *GET_DEV_CAPS_FN.get_or_init(|| {
+        let gdi32 = LoadLibraryA(b"gdi32.dll\0".as_ptr());
+        if gdi32.is_null() {
+            return None;
+        }
+        let addr = GetProcAddress(gdi32, b"GetDeviceCaps\0".as_ptr());
+        if addr.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*const c_void, GetDeviceCapsFn>(addr))
+        }
+    });
+    let Some(get_caps) = func_opt else {
+        return 60.0;
+    };
+    let hdc = GetDC(ptr::null_mut());
+    if hdc.is_null() {
+        return 60.0;
+    }
+    let raw_hz = get_caps(hdc, VREFRESH);
+    ReleaseDC(ptr::null_mut(), hdc);
+    if raw_hz <= 1 {
+        60.0
+    } else {
+        (raw_hz as f64).clamp(30.0, 144.0)
+    }
+}
+
 type GetStockObjectFn = unsafe extern "system" fn(c_int) -> *mut c_void;
 type StretchDIBitsFn = unsafe extern "system" fn(
     Hdc,

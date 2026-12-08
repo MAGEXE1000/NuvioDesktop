@@ -78,6 +78,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asComposeImageBitmap
@@ -115,8 +116,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
 import com.nuvio.app.core.nativeopt.WindowsRustCore
+import com.nuvio.app.core.ui.NuvioAsyncImage as AsyncImage
+import com.nuvio.app.core.ui.NuvioDesktopImageScaling
 import com.nuvio.app.features.player.AudioTrack
 import com.nuvio.app.features.player.PlayerControlChapter
 import com.nuvio.app.features.player.PlayerControlsAction
@@ -1509,6 +1511,7 @@ private fun DesktopNativePlayerOverlayContent(
                 DesktopPlayerPictureSettings.setSaturation(nextState.saturation)
                 DesktopPlayerPictureSettings.setGamma(nextState.gamma)
                 DesktopPlayerPictureSettings.setSharpen(nextState.sharpen)
+                DesktopPlayerPictureSettings.setSmoothMotion(nextState.smoothMotion)
                 controller.applyVideoPicture(nextState)
             },
             onResetPictureState = {
@@ -1610,6 +1613,8 @@ private fun BottomMetadataBlock(
             AsyncImage(
                 model = titleLogoUrl,
                 contentDescription = state.title,
+                desktopImageScaling = NuvioDesktopImageScaling.Auto,
+                filterQuality = FilterQuality.High,
                 alignment = Alignment.CenterStart,
                 contentScale = ContentScale.Fit,
                 onError = { logoLoadError = true },
@@ -2256,14 +2261,29 @@ private fun PauseMetadataView(
                 fontWeight = FontWeight.SemiBold,
             )
             if (!state.pauseOverlayLogo.isNullOrBlank() && !isInPip) {
-                AsyncImage(
-                    model = state.pauseOverlayLogo,
-                    contentDescription = state.title,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .widthIn(max = 360.dp)
-                        .height(110.dp),
-                )
+                var pauseLogoError by remember(state.pauseOverlayLogo) { mutableStateOf(false) }
+                if (!pauseLogoError) {
+                    AsyncImage(
+                        model = state.pauseOverlayLogo,
+                        contentDescription = state.title,
+                        desktopImageScaling = NuvioDesktopImageScaling.Auto,
+                        filterQuality = FilterQuality.High,
+                        contentScale = ContentScale.Fit,
+                        onError = { pauseLogoError = true },
+                        modifier = Modifier
+                            .widthIn(max = 360.dp)
+                            .heightIn(max = 110.dp),
+                    )
+                } else if (state.title.isNotBlank()) {
+                    Text(
+                        text = state.title,
+                        color = Color.White,
+                        fontSize = 34.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             } else if (state.title.isNotBlank()) {
                 Text(
                     text = state.title,
@@ -2487,14 +2507,18 @@ private fun OpeningOverlayView(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            if (!state.openingLogo.isNullOrBlank()) {
+            var openingLogoError by remember(state.openingLogo) { mutableStateOf(false) }
+            if (!state.openingLogo.isNullOrBlank() && !openingLogoError) {
                 AsyncImage(
                     model = state.openingLogo,
                     contentDescription = state.openingTitle,
+                    desktopImageScaling = NuvioDesktopImageScaling.Auto,
+                    filterQuality = FilterQuality.High,
                     contentScale = ContentScale.Fit,
+                    onError = { openingLogoError = true },
                     modifier = Modifier
-                        .width(280.dp)
-                        .height(140.dp),
+                        .widthIn(max = 360.dp)
+                        .heightIn(max = 150.dp),
                 )
             } else if (state.openingTitle.isNotBlank()) {
                 Text(
