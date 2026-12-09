@@ -1,15 +1,9 @@
 package com.nuvio.app.features.player.desktop
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -58,6 +52,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -66,19 +61,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
-import com.nuvio.app.DesktopSmoothWheelScroll
+import com.nuvio.app.desktopSmoothWheelScroll
 import com.nuvio.app.features.player.AudioTrack
-import com.nuvio.app.features.audiosync.AudioSyncSettings
-import com.nuvio.app.features.audiosync.SubtitleSyncStatus
 import com.nuvio.app.features.autosync.AutoSyncState
 import com.nuvio.app.features.autosync.AutoSyncSyncedSubtitle
 import com.nuvio.app.features.player.BuiltInSubtitleFonts
@@ -96,6 +90,7 @@ import kotlin.math.roundToInt
 
 internal enum class DesktopPlayerModal {
     None,
+    More,
     Speed,
     Audio,
     Subtitles,
@@ -214,6 +209,12 @@ internal fun DesktopPlayerModalHost(
     onAudioAmplificationChange: (Int) -> Unit = {},
     sleepTimer: DesktopSleepTimerState = DesktopSleepTimerState(),
     onSelectSleepTimer: (DesktopSleepTimerState) -> Unit = {},
+    useLocalSmoothWheel: Boolean = false,
+    onOpenModal: (DesktopPlayerModal) -> Unit = {},
+    onBack: (() -> Unit)? = null,
+    onCycleResizeMode: () -> Unit = {},
+    onWhatDidTheySay: () -> Unit = {},
+    onScreenshot: () -> Unit = {},
 ) {
     var renderedModal by remember { mutableStateOf(DesktopPlayerModal.None) }
     if (modal != DesktopPlayerModal.None) {
@@ -224,10 +225,8 @@ internal fun DesktopPlayerModalHost(
     Box(modifier = Modifier.fillMaxSize()) {
         AnimatedVisibility(
             visible = state.showP2pConsent,
-            enter = fadeIn(tween(240, easing = PlayerEaseOut)) +
-                scaleIn(tween(260, easing = PlayerEaseOut), initialScale = 0.95f),
-            exit = fadeOut(tween(200, easing = PlayerEaseOut)) +
-                scaleOut(tween(200, easing = PlayerEaseOut), targetScale = 0.96f),
+            enter = fadeIn(tween(150, easing = PlayerEaseOut)),
+            exit = fadeOut(tween(110, easing = PlayerEaseIn)),
             modifier = Modifier.fillMaxSize(),
         ) {
             P2pConsentOverlayModal(
@@ -244,8 +243,8 @@ internal fun DesktopPlayerModalHost(
         val scrimInteraction = remember { MutableInteractionSource() }
         AnimatedVisibility(
             visible = isModalVisible,
-            enter = fadeIn(tween(240, easing = PlayerEaseOut)),
-            exit = fadeOut(tween(220, easing = PlayerEaseOut)),
+            enter = fadeIn(tween(150, easing = PlayerEaseOut)),
+            exit = fadeOut(tween(110, easing = PlayerEaseIn)),
             modifier = Modifier.fillMaxSize(),
         ) {
             Box(
@@ -256,122 +255,131 @@ internal fun DesktopPlayerModalHost(
             )
         }
 
-        // Sliding / scaling modal surface
+        // Modal surface (lightweight fade only so Skia doesn't allocate extra offscreen buffers over 4K video)
         val alignment = when (renderedModal) {
             DesktopPlayerModal.Subtitles -> Alignment.Center
             else -> Alignment.CenterEnd
         }
-        val isCenteredModal = renderedModal == DesktopPlayerModal.Subtitles
         AnimatedVisibility(
             visible = isModalVisible,
-            enter = if (isCenteredModal) {
-                fadeIn(tween(260, easing = PlayerEaseOut)) +
-                    scaleIn(tween(260, easing = PlayerEaseOut), initialScale = 0.94f)
-            } else {
-                fadeIn(tween(260, easing = PlayerEaseOut)) +
-                    slideInHorizontally(tween(280, easing = PlayerEaseOut)) { it / 4 } +
-                    scaleIn(tween(260, easing = PlayerEaseOut), initialScale = 0.97f)
-            },
-            exit = if (isCenteredModal) {
-                fadeOut(tween(200, easing = PlayerEaseOut)) +
-                    scaleOut(tween(200, easing = PlayerEaseOut), targetScale = 0.96f)
-            } else {
-                fadeOut(tween(210, easing = PlayerEaseOut)) +
-                    slideOutHorizontally(tween(220, easing = PlayerEaseOut)) { it / 4 } +
-                    scaleOut(tween(210, easing = PlayerEaseOut), targetScale = 0.97f)
-            },
+            enter = fadeIn(tween(150, easing = PlayerEaseOut)),
+            exit = fadeOut(tween(110, easing = PlayerEaseIn)),
             modifier = Modifier
                 .align(alignment)
                 .padding(horizontal = 24.dp, vertical = 20.dp),
         ) {
             Box(
                 modifier = Modifier
+                    .then(if (useLocalSmoothWheel) Modifier.desktopSmoothWheelScroll(enabled = true) else Modifier)
                     .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {},
             ) {
-                DesktopSmoothWheelScroll {
-                    when (renderedModal) {
-                        DesktopPlayerModal.Speed -> SpeedRailPanel(
-                            state = state,
-                            currentSpeed = currentSpeed,
-                            theme = theme,
-                            onSelectSpeed = onSelectSpeed,
-                        )
-                        DesktopPlayerModal.Audio -> AudioTracksRailPanel(
-                            state = state,
-                            audioTracks = audioTracks,
-                            audioEnhancement = audioEnhancement,
-                            theme = theme,
-                            onSelectAudioTrack = onSelectAudioTrack,
-                            onNightModeChange = onNightModeChange,
-                            onVoiceBoostChange = onVoiceBoostChange,
-                            onAudioAmplificationChange = onAudioAmplificationChange,
-                        )
-                        DesktopPlayerModal.SleepTimer -> SleepTimerSidePanel(
-                            sleepTimer = sleepTimer,
-                            theme = theme,
-                            onSelectSleepTimer = onSelectSleepTimer,
-                            onDismiss = onDismiss,
-                        )
-                        DesktopPlayerModal.Subtitles -> SubtitlesMultiRailPanel(
-                            state = state,
-                            theme = theme,
-                            getPositionMs = getPositionMs,
-                            onDismiss = onDismiss,
-                            onSendEvent = onSendEvent,
-                        )
-                        DesktopPlayerModal.Sources -> SourcesSidePanel(
-                            state = state,
-                            theme = theme,
-                            onDismiss = onDismiss,
-                            onSendEvent = onSendEvent,
-                        )
-                        DesktopPlayerModal.Episodes -> EpisodesSidePanel(
-                            state = state,
-                            theme = theme,
-                            onDismiss = onDismiss,
-                            onSendEvent = onSendEvent,
-                        )
-                        DesktopPlayerModal.Chapters -> ChaptersSidePanel(
-                            state = state,
-                            positionMs = positionMs,
-                            durationMs = durationMs,
-                            theme = theme,
-                            onDismiss = onDismiss,
-                            onSendEvent = onSendEvent,
-                        )
-                        DesktopPlayerModal.StreamInfo -> StreamInfoSidePanel(
-                            state = state,
-                            showStatsHud = showStatsHud,
-                            theme = theme,
-                            onToggleStatsHud = onToggleStatsHud,
-                            onDismiss = onDismiss,
-                        )
-                        DesktopPlayerModal.Picture -> PictureSidePanel(
-                            pictureState = pictureState,
-                            theme = theme,
-                            onPictureStateChange = onPictureStateChange,
-                            onReset = onResetPictureState,
-                            onDismiss = onDismiss,
-                        )
-                        DesktopPlayerModal.Shortcuts -> ShortcutsSidePanel(
-                            theme = theme,
-                            onDismiss = onDismiss,
-                        )
-                        DesktopPlayerModal.SubmitIntro -> SubmitIntroSidePanel(
-                            state = state,
-                            positionMs = positionMs,
-                            theme = theme,
-                            onDismiss = onDismiss,
-                            onSendEvent = onSendEvent,
-                        )
-                        DesktopPlayerModal.Party -> WatchPartySidePanel(
-                            state = state,
-                            theme = theme,
-                            onDismiss = onDismiss,
-                            onSendEvent = onSendEvent,
-                        )
-                        DesktopPlayerModal.None -> Unit
-                    }
+                when (renderedModal) {
+                    DesktopPlayerModal.More -> MoreToolsSidePanel(
+                        state = state,
+                        currentSpeed = currentSpeed,
+                        sleepTimer = sleepTimer,
+                        theme = theme,
+                        onSelectSpeed = onSelectSpeed,
+                        onCycleResizeMode = onCycleResizeMode,
+                        onWhatDidTheySay = {
+                            onDismiss()
+                            onWhatDidTheySay()
+                        },
+                        onOpenModal = onOpenModal,
+                        onScreenshot = {
+                            onDismiss()
+                            onScreenshot()
+                        },
+                        onDismiss = onDismiss,
+                    )
+                    DesktopPlayerModal.Speed -> SpeedRailPanel(
+                        state = state,
+                        currentSpeed = currentSpeed,
+                        theme = theme,
+                        onSelectSpeed = onSelectSpeed,
+                        onBack = onBack,
+                        onDismiss = onDismiss,
+                    )
+                    DesktopPlayerModal.Audio -> AudioTracksRailPanel(
+                        state = state,
+                        audioTracks = audioTracks,
+                        audioEnhancement = audioEnhancement,
+                        theme = theme,
+                        onSelectAudioTrack = onSelectAudioTrack,
+                        onNightModeChange = onNightModeChange,
+                        onVoiceBoostChange = onVoiceBoostChange,
+                        onAudioAmplificationChange = onAudioAmplificationChange,
+                    )
+                    DesktopPlayerModal.SleepTimer -> SleepTimerSidePanel(
+                        sleepTimer = sleepTimer,
+                        theme = theme,
+                        onSelectSleepTimer = onSelectSleepTimer,
+                        onBack = onBack,
+                        onDismiss = onDismiss,
+                    )
+                    DesktopPlayerModal.Subtitles -> SubtitlesMultiRailPanel(
+                        state = state,
+                        theme = theme,
+                        getPositionMs = getPositionMs,
+                        onDismiss = onDismiss,
+                        onSendEvent = onSendEvent,
+                    )
+                    DesktopPlayerModal.Sources -> SourcesSidePanel(
+                        state = state,
+                        theme = theme,
+                        onDismiss = onDismiss,
+                        onSendEvent = onSendEvent,
+                    )
+                    DesktopPlayerModal.Episodes -> EpisodesSidePanel(
+                        state = state,
+                        theme = theme,
+                        onDismiss = onDismiss,
+                        onSendEvent = onSendEvent,
+                    )
+                    DesktopPlayerModal.Chapters -> ChaptersSidePanel(
+                        state = state,
+                        positionMs = positionMs,
+                        durationMs = durationMs,
+                        theme = theme,
+                        onBack = onBack,
+                        onDismiss = onDismiss,
+                        onSendEvent = onSendEvent,
+                    )
+                    DesktopPlayerModal.StreamInfo -> StreamInfoSidePanel(
+                        state = state,
+                        showStatsHud = showStatsHud,
+                        theme = theme,
+                        onToggleStatsHud = onToggleStatsHud,
+                        onBack = onBack,
+                        onDismiss = onDismiss,
+                    )
+                    DesktopPlayerModal.Picture -> PictureSidePanel(
+                        pictureState = pictureState,
+                        theme = theme,
+                        onPictureStateChange = onPictureStateChange,
+                        onReset = onResetPictureState,
+                        onBack = onBack,
+                        onDismiss = onDismiss,
+                    )
+                    DesktopPlayerModal.Shortcuts -> ShortcutsSidePanel(
+                        theme = theme,
+                        onBack = onBack,
+                        onDismiss = onDismiss,
+                    )
+                    DesktopPlayerModal.SubmitIntro -> SubmitIntroSidePanel(
+                        state = state,
+                        positionMs = positionMs,
+                        theme = theme,
+                        onDismiss = onDismiss,
+                        onSendEvent = onSendEvent,
+                    )
+                    DesktopPlayerModal.Party -> WatchPartySidePanel(
+                        state = state,
+                        theme = theme,
+                        onDismiss = onDismiss,
+                        onSendEvent = onSendEvent,
+                    )
+                    DesktopPlayerModal.None -> Unit
                 }
             }
         }
@@ -387,13 +395,41 @@ private fun PanelSurface(
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(18.dp),
-        color = theme.surfaceElevated,
-        border = BorderStroke(1.dp, theme.borderDefault),
-        shadowElevation = 18.dp,
+        color = theme.surfaceElevated.copy(alpha = 0.96f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+        shadowElevation = 0.dp,
     ) {
         Column(
             modifier = Modifier.padding(18.dp),
             content = content,
+        )
+    }
+}
+
+@Composable
+private fun PanelBackButton(
+    theme: DesktopPlayerThemeColors,
+    backLabel: String = "Back",
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg = Color.White.copy(alpha = if (hovered) 0.18f else 0.08f)
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .background(bg)
+            .hoverable(interaction)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = DesktopPlayerIcons.Back,
+            contentDescription = backLabel.ifBlank { "Back" },
+            tint = theme.textPrimary,
+            modifier = Modifier.size(16.dp),
         )
     }
 }
@@ -426,26 +462,10 @@ private fun PanelHeaderRow(
         trailingAction?.invoke()
         val closeInteraction = remember { MutableInteractionSource() }
         val closeHovered by closeInteraction.collectIsHoveredAsState()
-        val closePressed by closeInteraction.collectIsPressedAsState()
-        val closeScale by animateFloatAsState(
-            targetValue = when {
-                closePressed -> 0.90f
-                closeHovered -> 1.08f
-                else -> 1f
-            },
-            animationSpec = PlayerSpringMicro,
-        )
-        val closeBg by animateColorAsState(
-            targetValue = Color.White.copy(alpha = if (closeHovered) 0.18f else 0.08f),
-            animationSpec = tween(150, easing = PlayerEaseOut),
-        )
+        val closeBg = Color.White.copy(alpha = if (closeHovered) 0.18f else 0.08f)
         Box(
             modifier = Modifier
                 .size(32.dp)
-                .graphicsLayer {
-                    scaleX = closeScale
-                    scaleY = closeScale
-                }
                 .clip(CircleShape)
                 .background(closeBg)
                 .hoverable(closeInteraction)
@@ -463,12 +483,204 @@ private fun PanelHeaderRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MoreToolsSidePanel(
+    state: PlayerControlsState,
+    currentSpeed: Float,
+    sleepTimer: DesktopSleepTimerState,
+    theme: DesktopPlayerThemeColors,
+    onSelectSpeed: (Float) -> Unit,
+    onCycleResizeMode: () -> Unit,
+    onWhatDidTheySay: () -> Unit,
+    onOpenModal: (DesktopPlayerModal) -> Unit,
+    onScreenshot: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val speeds = remember { listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f) }
+    val activeSleepBadge = sleepTimer.formatBadgeText(System.currentTimeMillis())
+
+    PanelSurface(
+        theme = theme,
+        modifier = Modifier
+            .width(340.dp)
+            .heightIn(max = 580.dp),
+    ) {
+        PanelHeaderRow(
+            title = "More Tools",
+            theme = theme,
+            onClose = onDismiss,
+        )
+        Column(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            StyleSectionCard(theme) {
+                Text(
+                    text = state.speedPanelTitle,
+                    color = theme.textSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    speeds.forEach { speed ->
+                        val selected = abs(currentSpeed - speed) < 0.02f
+                        val label = if (speed == 1f) "1x" else "${speed.toString().trimEnd('0').trimEnd('.')}x"
+                        SmallPillButton(
+                            label = label,
+                            theme = theme,
+                            highlighted = selected,
+                        ) { onSelectSpeed(speed) }
+                    }
+                }
+            }
+
+            MoreToolRowItem(
+                icon = DesktopPlayerIcons.Aspect,
+                label = "Aspect Ratio",
+                trailing = state.resizeModeLabel,
+                theme = theme,
+                onClick = onCycleResizeMode,
+            )
+            MoreToolRowItem(
+                icon = DesktopPlayerIcons.Replay,
+                label = "What Did They Say? (-8s)",
+                trailing = "W",
+                theme = theme,
+                onClick = onWhatDidTheySay,
+            )
+            MoreToolRowItem(
+                icon = DesktopPlayerIcons.SleepTimer,
+                label = "Sleep Timer",
+                trailing = activeSleepBadge ?: "T",
+                highlighted = sleepTimer.mode != SleepTimerMode.OFF,
+                theme = theme,
+                onClick = { onOpenModal(DesktopPlayerModal.SleepTimer) },
+            )
+            MoreToolRowItem(
+                icon = DesktopPlayerIcons.Tune,
+                label = "Picture & HDR",
+                trailing = "V",
+                theme = theme,
+                onClick = { onOpenModal(DesktopPlayerModal.Picture) },
+            )
+            if (state.chapters.isNotEmpty()) {
+                MoreToolRowItem(
+                    icon = DesktopPlayerIcons.Chapters,
+                    label = state.chaptersLabel,
+                    trailing = "${state.chapters.size}",
+                    theme = theme,
+                    onClick = { onOpenModal(DesktopPlayerModal.Chapters) },
+                )
+            }
+            MoreToolRowItem(
+                icon = DesktopPlayerIcons.Camera,
+                label = "Take Screenshot",
+                trailing = "S",
+                theme = theme,
+                onClick = onScreenshot,
+            )
+            MoreToolRowItem(
+                icon = DesktopPlayerIcons.Info,
+                label = "Stream Info & Stats",
+                trailing = "I",
+                theme = theme,
+                onClick = { onOpenModal(DesktopPlayerModal.StreamInfo) },
+            )
+            MoreToolRowItem(
+                icon = DesktopPlayerIcons.Build,
+                label = "Keyboard Shortcuts",
+                trailing = "H",
+                theme = theme,
+                onClick = { onOpenModal(DesktopPlayerModal.Shortcuts) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun MoreToolRowItem(
+    icon: ImageVector,
+    label: String,
+    trailing: String,
+    theme: DesktopPlayerThemeColors,
+    highlighted: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val bgColor = when {
+        highlighted -> theme.selectedSurface
+        pressed -> Color.White.copy(alpha = 0.16f)
+        hovered -> Color.White.copy(alpha = 0.13f)
+        else -> theme.surfaceCard
+    }
+    val borderColor = when {
+        highlighted -> theme.focus.copy(alpha = 0.55f)
+        hovered -> Color.White.copy(alpha = 0.16f)
+        else -> Color.Transparent
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(bgColor)
+            .border(1.dp, borderColor, RoundedCornerShape(12.dp))
+            .hoverable(interaction)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (highlighted) theme.accent else theme.textSecondary,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = label,
+            color = theme.textPrimary,
+            fontSize = 13.sp,
+            fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (trailing.isNotBlank()) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (highlighted) theme.accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.10f))
+                    .padding(horizontal = 7.dp, vertical = 3.dp),
+            ) {
+                Text(
+                    text = trailing,
+                    color = if (highlighted) theme.accent else theme.textSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun SpeedRailPanel(
     state: PlayerControlsState,
     currentSpeed: Float,
     theme: DesktopPlayerThemeColors,
     onSelectSpeed: (Float) -> Unit,
+    onBack: (() -> Unit)? = null,
+    onDismiss: () -> Unit = {},
 ) {
     val speeds = remember { listOf(0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f) }
     PanelSurface(
@@ -477,12 +689,11 @@ private fun SpeedRailPanel(
             .width(300.dp)
             .heightIn(max = 520.dp),
     ) {
-        Text(
-            text = state.speedPanelTitle,
-            color = theme.textPrimary,
-            fontSize = 17.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(bottom = 12.dp),
+        PanelHeaderRow(
+            title = state.speedPanelTitle,
+            theme = theme,
+            leadingAction = onBack?.let { { PanelBackButton(theme, state.backLabel, it) } },
+            onClose = onDismiss,
         )
         LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             items(speeds) { speed ->
@@ -647,6 +858,7 @@ private fun SleepTimerSidePanel(
     sleepTimer: DesktopSleepTimerState,
     theme: DesktopPlayerThemeColors,
     onSelectSleepTimer: (DesktopSleepTimerState) -> Unit,
+    onBack: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -665,6 +877,7 @@ private fun SleepTimerSidePanel(
         PanelHeaderRow(
             title = "Sleep Timer",
             theme = theme,
+            leadingAction = onBack?.let { { PanelBackButton(theme, "Back", it) } },
             onClose = onDismiss,
         )
         if (sleepTimer.mode != SleepTimerMode.OFF) {
@@ -697,7 +910,7 @@ private fun SleepTimerSidePanel(
                 theme = theme,
             ) {
                 onSelectSleepTimer(DesktopSleepTimerState())
-                onDismiss()
+                if (onBack == null) onDismiss()
             }
             listOf(15, 30, 45, 60).forEach { minutes ->
                 val activeMinutes = if (sleepTimer.mode == SleepTimerMode.DURATION) {
@@ -711,7 +924,7 @@ private fun SleepTimerSidePanel(
                     theme = theme,
                 ) {
                     onSelectSleepTimer(DesktopSleepTimerState.startDuration(System.currentTimeMillis(), minutes))
-                    onDismiss()
+                    if (onBack == null) onDismiss()
                 }
             }
             TrackRowItem(
@@ -720,7 +933,7 @@ private fun SleepTimerSidePanel(
                 theme = theme,
             ) {
                 onSelectSleepTimer(DesktopSleepTimerState.startEndOfContent())
-                onDismiss()
+                if (onBack == null) onDismiss()
             }
         }
     }
@@ -737,33 +950,20 @@ private fun TrackRowItem(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.985f else 1f,
-        animationSpec = PlayerSpringMicro,
-    )
-    val bgColor by animateColorAsState(
-        targetValue = when {
-            selected -> theme.selectedSurface
-            hovered -> Color.White.copy(alpha = 0.13f)
-            else -> theme.surfaceCard
-        },
-        animationSpec = tween(150, easing = PlayerEaseOut),
-    )
-    val borderColor by animateColorAsState(
-        targetValue = when {
-            selected -> theme.focus.copy(alpha = 0.55f)
-            hovered -> Color.White.copy(alpha = 0.16f)
-            else -> Color.Transparent
-        },
-        animationSpec = tween(150, easing = PlayerEaseOut),
-    )
+    val bgColor = when {
+        selected -> theme.selectedSurface
+        pressed -> Color.White.copy(alpha = 0.16f)
+        hovered -> Color.White.copy(alpha = 0.13f)
+        else -> theme.surfaceCard
+    }
+    val borderColor = when {
+        selected -> theme.focus.copy(alpha = 0.55f)
+        hovered -> Color.White.copy(alpha = 0.16f)
+        else -> Color.Transparent
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
             .clip(RoundedCornerShape(12.dp))
             .background(bgColor)
             .border(
@@ -828,594 +1028,723 @@ private fun SubtitlesMultiRailPanel(
             },
         )
     }
+    var activeSubTab by remember { mutableIntStateOf(0) } // 0 = Tracks, 1 = Style
     var showFontPicker by remember { mutableStateOf(false) }
+    var showAiKeyEditor by remember { mutableStateOf(false) }
+    val savedAiKey by DesktopSubtitleAiKeyStore.apiKey.collectAsState()
+    var aiKeyDraft by remember(savedAiKey) { mutableStateOf(savedAiKey) }
+    val autoTranslateNoSpanish by DesktopSubtitleAiKeyStore.autoTranslateWhenNoSpanish.collectAsState()
+    val translationState by DesktopLatAmSubtitleTranslator.state.collectAsState()
 
     val activeOptions = remember(state.subtitleOptionItems, activeLanguageKey) {
         state.subtitleOptionItems.filter { it.languageKey == activeLanguageKey }
     }
     val hasActiveTrack = activeLanguageKey != "__off__" &&
         activeOptions.any { it.id == pendingOptionId || (pendingOptionId.isBlank() && it.isSelected) }
+    val hasAnyAddonSubtitle = remember(state.subtitleOptionItems) {
+        state.subtitleOptionItems.any { it.kind != "builtIn" && it.languageKey != "__off__" }
+    }
 
     PanelSurface(
         theme = theme,
         modifier = Modifier
-            .widthIn(min = 660.dp, max = 980.dp)
-            .fillMaxWidth(0.86f)
-            .heightIn(max = 580.dp),
+            .widthIn(min = 680.dp, max = 840.dp)
+            .fillMaxWidth(0.82f)
+            .heightIn(max = 620.dp),
     ) {
         PanelHeaderRow(
             title = state.subtitlesPanelTitle,
             theme = theme,
+            trailingAction = {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color.White.copy(alpha = 0.08f))
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    SmallPillButton(
+                        label = state.subtitlesLabel,
+                        theme = theme,
+                        highlighted = activeSubTab == 0,
+                    ) { activeSubTab = 0 }
+                    SmallPillButton(
+                        label = state.subtitleStyleTabLabel,
+                        theme = theme,
+                        highlighted = activeSubTab == 1,
+                    ) { activeSubTab = 1 }
+                }
+            },
             onClose = onDismiss,
         )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f, fill = false),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            // Languages Rail
-            Column(
-                modifier = Modifier
-                    .width(200.dp)
-                    .fillMaxHeight(),
-            ) {
-                Text(
-                    text = state.subtitleLanguagesLabel,
-                    color = theme.textSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(bottom = 8.dp),
-                )
-                LazyColumn(
-                    modifier = Modifier.weight(1f, fill = false),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    items(state.subtitleLanguageItems, key = { it.key }) { item ->
-                        TrackRowItem(
-                            label = item.label,
-                            selected = item.key == activeLanguageKey,
-                            trailing = if (item.count > 0) item.count.toString() else null,
-                            theme = theme,
-                            onClick = {
-                                activeLanguageKey = item.key
-                                val matching = state.subtitleOptionItems.filter { it.languageKey == item.key }
-                                if (matching.none { it.id == pendingOptionId }) {
-                                    pendingOptionId = ""
-                                }
-                                onSendEvent("subtitleVisibility", 1.0)
-                                if (item.key == "__off__") {
-                                    onSendEvent("selectBuiltInSubtitleTrack", -1.0)
-                                }
-                            },
-                        )
-                    }
-                }
-            }
 
-            // Options Rail
+        if (activeSubTab == 0) {
             Column(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(
-                    text = state.subtitlesLabel,
-                    color = theme.textSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(bottom = 8.dp),
-                )
-                when {
-                    activeLanguageKey == "__off__" -> {
-                        EmptyRailMessage(state.noneLabel, theme)
-                    }
-                    activeOptions.isEmpty() && state.isLoadingAddonSubtitles -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(24.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            CircularProgressIndicator(
-                                color = theme.accent,
-                                modifier = Modifier.size(28.dp),
-                                strokeWidth = 2.5.dp,
-                            )
-                        }
-                    }
-                    activeOptions.isEmpty() -> {
-                        EmptyRailMessage(state.noSubtitlesLabel, theme)
-                    }
-                    else -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    // Languages Rail
+                    Column(
+                        modifier = Modifier
+                            .width(190.dp)
+                            .fillMaxHeight(),
+                    ) {
+                        Text(
+                            text = state.subtitleLanguagesLabel,
+                            color = theme.textSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        )
                         LazyColumn(
                             modifier = Modifier.weight(1f, fill = false),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            items(activeOptions, key = { it.id }) { option ->
-                                val selected = option.id == pendingOptionId ||
-                                    (pendingOptionId.isBlank() && option.isSelected)
-                                Row(
+                            items(state.subtitleLanguageItems, key = { it.key }) { item ->
+                                TrackRowItem(
+                                    label = item.label,
+                                    selected = item.key == activeLanguageKey,
+                                    trailing = if (item.count > 0) item.count.toString() else null,
+                                    theme = theme,
+                                    onClick = {
+                                        activeLanguageKey = item.key
+                                        val matching = state.subtitleOptionItems.filter { it.languageKey == item.key }
+                                        if (matching.none { it.id == pendingOptionId }) {
+                                            pendingOptionId = ""
+                                        }
+                                        onSendEvent("subtitleVisibility", 1.0)
+                                        if (item.key == "__off__") {
+                                            onSendEvent("selectBuiltInSubtitleTrack", -1.0)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    // Options Rail (spacious right column)
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    ) {
+                        Text(
+                            text = state.subtitlesLabel,
+                            color = theme.textSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        )
+                        when {
+                            activeLanguageKey == "__off__" -> {
+                                EmptyRailMessage(state.noneLabel, theme)
+                            }
+                            activeOptions.isEmpty() && state.isLoadingAddonSubtitles -> {
+                                Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (selected) theme.selectedSurface else theme.surfaceCard)
-                                        .border(
-                                            1.dp,
-                                            if (selected) theme.focus.copy(alpha = 0.55f) else Color.Transparent,
-                                            RoundedCornerShape(12.dp),
-                                        )
-                                        .clickable {
-                                            pendingOptionId = option.id
-                                            onSendEvent("subtitleVisibility", 1.0)
-                                            if (option.kind == "builtIn") {
-                                                onSendEvent("selectBuiltInSubtitleTrack", option.index.toDouble())
-                                            } else {
-                                                onSendEvent("selectAddonSubtitle", option.index.toDouble())
-                                            }
-                                        }
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        .padding(24.dp),
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                                    ) {
+                                    CircularProgressIndicator(
+                                        color = theme.accent,
+                                        modifier = Modifier.size(28.dp),
+                                        strokeWidth = 2.5.dp,
+                                    )
+                                }
+                            }
+                            activeOptions.isEmpty() -> {
+                                EmptyRailMessage(state.noSubtitlesLabel, theme)
+                            }
+                            else -> {
+                                LazyColumn(
+                                    modifier = Modifier.weight(1f, fill = false),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    items(activeOptions, key = { it.id }) { option ->
+                                        val selected = option.id == pendingOptionId ||
+                                            (pendingOptionId.isBlank() && option.isSelected)
                                         Row(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Text(
-                                                text = option.sourceLabel,
-                                                color = theme.textMuted,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Medium,
-                                            )
-                                            if (option.isAutoSynced) {
-                                                Text(
-                                                    text = state.autoSyncedLabel,
-                                                    color = theme.accent,
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(if (selected) theme.selectedSurface else theme.surfaceCard)
+                                                .border(
+                                                    1.dp,
+                                                    if (selected) theme.focus.copy(alpha = 0.55f) else Color.Transparent,
+                                                    RoundedCornerShape(12.dp),
                                                 )
-                                            }
-                                        }
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                .pointerHoverIcon(PointerIcon.Hand)
+                                                .clickable {
+                                                    pendingOptionId = option.id
+                                                    onSendEvent("subtitleVisibility", 1.0)
+                                                    if (option.kind == "builtIn") {
+                                                        onSendEvent("selectBuiltInSubtitleTrack", option.index.toDouble())
+                                                    } else {
+                                                        onSendEvent("selectAddonSubtitle", option.index.toDouble())
+                                                    }
+                                                }
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
                                             verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         ) {
-                                            Text(
-                                                text = option.title,
-                                                color = theme.textPrimary,
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false),
-                                            )
-                                            if (option.formatBadge.isNotBlank()) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .clip(RoundedCornerShape(6.dp))
-                                                        .background(Color.White.copy(alpha = 0.12f))
-                                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                                            ) {
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
                                                 ) {
                                                     Text(
-                                                        text = option.formatBadge,
-                                                        color = theme.textPrimary,
-                                                        fontSize = 10.sp,
-                                                        fontWeight = FontWeight.SemiBold,
+                                                        text = option.sourceLabel,
+                                                        color = theme.textMuted,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    if (option.isAutoSynced) {
+                                                        Text(
+                                                            text = state.autoSyncedLabel,
+                                                            color = theme.accent,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                        )
+                                                    }
+                                                    if (option.formatBadge.isNotBlank()) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(6.dp))
+                                                                .background(Color.White.copy(alpha = 0.12f))
+                                                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                                                        ) {
+                                                            Text(
+                                                                text = option.formatBadge,
+                                                                color = theme.textPrimary,
+                                                                fontSize = 10.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                maxLines = 1,
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                Text(
+                                                    text = option.title,
+                                                    color = theme.textPrimary,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                if (option.metadata.isNotBlank()) {
+                                                    Text(
+                                                        text = option.metadata,
+                                                        color = theme.textSecondary,
+                                                        fontSize = 12.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
                                                     )
                                                 }
                                             }
+                                            if (selected) {
+                                                Icon(
+                                                    imageVector = DesktopPlayerIcons.Check,
+                                                    contentDescription = null,
+                                                    tint = theme.accent,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
                                         }
-                                        if (option.metadata.isNotBlank()) {
-                                            Text(
-                                                text = option.metadata,
-                                                color = theme.textSecondary,
-                                                fontSize = 12.sp,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
-                                    if (selected) {
-                                        Icon(
-                                            imageVector = DesktopPlayerIcons.Check,
-                                            contentDescription = null,
-                                            tint = theme.accent,
-                                            modifier = Modifier.size(18.dp),
-                                        )
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+
+                // Full-Width Bottom Auto-Sync, LatAm Translation & Timing Bar
+                if (hasActiveTrack || hasAnyAddonSubtitle) {
+                    val autoSyncStatus by AutoSyncSyncedSubtitle.status.collectAsState()
+                    val isSyncing = autoSyncStatus?.state == AutoSyncState.IN_PROGRESS
+                    val isSynced = autoSyncStatus?.state == AutoSyncState.SYNCED ||
+                        autoSyncStatus?.state == AutoSyncState.NOT_NEEDED
+                    val canSync = hasAnyAddonSubtitle || state.hasSelectedAddonSubtitle
+
+                    val isTranslating = translationState.phase == DesktopSubtitleTranslationPhase.TRANSLATING
+                    val isTranslationReady = translationState.phase == DesktopSubtitleTranslationPhase.PRIORITY_READY ||
+                        translationState.phase == DesktopSubtitleTranslationPhase.COMPLETED
+                    val activeProvider = remember(savedAiKey) { detectSubtitleAiProvider(savedAiKey) }
+
+                    val syncButtonLabel = when {
+                        isSyncing -> "Syncing..."
+                        autoSyncStatus?.state == AutoSyncState.SYNCED -> "Subtitles Synced"
+                        autoSyncStatus?.state == AutoSyncState.NOT_NEEDED -> "Already in Sync"
+                        else -> "Auto-Sync Subtitles"
+                    }
+                    val translateButtonLabel = when (translationState.phase) {
+                        DesktopSubtitleTranslationPhase.TRANSLATING -> "Español (MX) ${translationState.progressPercent}%"
+                        DesktopSubtitleTranslationPhase.PRIORITY_READY -> "Español (MX) ${translationState.progressPercent}%"
+                        DesktopSubtitleTranslationPhase.COMPLETED -> "Español (MX)"
+                        else -> "Español (MX)"
+                    }
+
+                    StyleSectionCard(theme) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (hasActiveTrack) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            when {
+                                                isSynced -> theme.accent.copy(alpha = 0.22f)
+                                                canSync -> theme.accent
+                                                else -> Color.White.copy(alpha = 0.08f)
+                                            },
+                                        )
+                                        .border(
+                                            width = 1.dp,
+                                            color = when {
+                                                isSynced -> theme.accent.copy(alpha = 0.7f)
+                                                canSync -> theme.accent
+                                                else -> Color.White.copy(alpha = 0.12f)
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                        )
+                                        .then(
+                                            if (canSync && !isSyncing) {
+                                                Modifier
+                                                    .pointerHoverIcon(PointerIcon.Hand)
+                                                    .clickable {
+                                                        onSendEvent("subtitleOneClickAutoSync", 0.0)
+                                                    }
+                                            } else {
+                                                Modifier
+                                            },
+                                        )
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    when {
+                                        isSyncing -> {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(14.dp),
+                                                strokeWidth = 2.dp,
+                                                color = if (isSynced) theme.accent else theme.onAccent,
+                                            )
+                                        }
+                                        isSynced -> {
+                                            Icon(
+                                                imageVector = DesktopPlayerIcons.Check,
+                                                contentDescription = null,
+                                                tint = theme.accent,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        }
+                                        else -> {
+                                            Icon(
+                                                imageVector = DesktopPlayerIcons.AutoSync,
+                                                contentDescription = null,
+                                                tint = if (canSync) theme.onAccent else theme.textMuted,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = syncButtonLabel,
+                                        color = when {
+                                            isSynced -> theme.accent
+                                            canSync -> theme.onAccent
+                                            else -> theme.textMuted
+                                        },
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+
+                            // 1-Click Mexican / Latin American Spanish Progressive Translator
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        when {
+                                            isTranslationReady -> theme.accent.copy(alpha = 0.22f)
+                                            hasAnyAddonSubtitle || hasActiveTrack -> Color.White.copy(alpha = 0.12f)
+                                            else -> Color.White.copy(alpha = 0.06f)
+                                        },
+                                    )
+                                    .border(
+                                        width = 1.dp,
+                                        color = when {
+                                            isTranslationReady -> theme.accent.copy(alpha = 0.7f)
+                                            hasAnyAddonSubtitle || hasActiveTrack -> Color.White.copy(alpha = 0.22f)
+                                            else -> Color.White.copy(alpha = 0.10f)
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                    )
+                                    .then(
+                                        if ((hasAnyAddonSubtitle || hasActiveTrack) && !isTranslating) {
+                                            Modifier
+                                                .pointerHoverIcon(PointerIcon.Hand)
+                                                .clickable {
+                                                    onSendEvent("subtitleTranslateLatAm", getPositionMs().toDouble())
+                                                }
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (isTranslating || translationState.phase == DesktopSubtitleTranslationPhase.PRIORITY_READY) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = theme.accent,
+                                    )
+                                } else if (translationState.phase == DesktopSubtitleTranslationPhase.COMPLETED) {
+                                    Icon(
+                                        imageVector = DesktopPlayerIcons.Check,
+                                        contentDescription = null,
+                                        tint = theme.accent,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                                Text(
+                                    text = translateButtonLabel,
+                                    color = if (isTranslationReady) theme.accent else theme.textPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+
+                            SmallPillButton(
+                                label = if (activeProvider == SubtitleAiProvider.FREE_NATURAL) {
+                                    "AI Key"
+                                } else {
+                                    "AI: ${activeProvider.displayName}"
+                                },
+                                theme = theme,
+                                highlighted = showAiKeyEditor || activeProvider != SubtitleAiProvider.FREE_NATURAL,
+                            ) {
+                                showAiKeyEditor = !showAiKeyEditor
+                            }
+
+                            SmallPillButton(
+                                label = if (autoTranslateNoSpanish) "Auto MX: On" else "Auto MX",
+                                theme = theme,
+                                highlighted = autoTranslateNoSpanish,
+                            ) {
+                                DesktopSubtitleAiKeyStore.setAutoTranslateWhenNoSpanish(!autoTranslateNoSpanish)
+                            }
+
+                            Spacer(Modifier.weight(1f))
+
+                            if (hasActiveTrack) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    SmallPillButton("-1s", theme) { onSendEvent("subtitleDelayDelta", -1000.0) }
+                                    StepCircleButton("-", theme) { onSendEvent("subtitleDelayDelta", -100.0) }
+                                    Box(
+                                        modifier = Modifier.widthIn(min = 48.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = formatSubtitleDelayLabel(state.subtitleDelayMs),
+                                            color = theme.textPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = TextStyle(fontFeatureSettings = "tnum"),
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    StepCircleButton("+", theme) { onSendEvent("subtitleDelayDelta", 100.0) }
+                                    SmallPillButton("+1s", theme) { onSendEvent("subtitleDelayDelta", 1000.0) }
+                                    SmallPillButton(state.resetLabel, theme) { onSendEvent("subtitleDelayReset", 0.0) }
+                                }
+                            }
+                        }
+
+                        if (showAiKeyEditor) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                OutlinedTextField(
+                                    value = aiKeyDraft,
+                                    onValueChange = { aiKeyDraft = it },
+                                    singleLine = true,
+                                    placeholder = {
+                                        Text(
+                                            "Opcional: clave Gemini / Groq / OpenRouter / OpenAI",
+                                            color = theme.textMuted,
+                                            fontSize = 11.sp,
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedTextColor = theme.textPrimary,
+                                        unfocusedTextColor = theme.textPrimary,
+                                        focusedBorderColor = theme.accent,
+                                        unfocusedBorderColor = theme.borderDefault,
+                                    ),
+                                )
+                                SmallPillButton("Save", theme, highlighted = aiKeyDraft.trim() != savedAiKey) {
+                                    DesktopSubtitleAiKeyStore.setApiKey(aiKeyDraft)
+                                    showAiKeyEditor = false
+                                }
+                                if (savedAiKey.isNotEmpty() || aiKeyDraft.isNotEmpty()) {
+                                    SmallPillButton("Clear", theme) {
+                                        aiKeyDraft = ""
+                                        DesktopSubtitleAiKeyStore.setApiKey("")
+                                    }
+                                }
+                            }
+                            Text(
+                                text = "Gratis sin clave (${SubtitleAiProvider.FREE_NATURAL.displayName}). Con clave Gemini / Groq / OpenRouter / OpenAI usa IA de cine.",
+                                color = theme.textMuted,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        val translationHint = translationState.message.takeIf {
+                            translationState.phase != DesktopSubtitleTranslationPhase.IDLE && it.isNotBlank()
+                        }
+                        val syncHint = if (!canSync && hasActiveTrack) {
+                            "Select or load an online subtitle to auto-sync."
+                        } else if (!isSyncing && hasActiveTrack) {
+                            when (autoSyncStatus?.state) {
+                                AutoSyncState.NO_REFERENCE -> "Syncs directly against the movie audio."
+                                AutoSyncState.NO_FIT -> "Didn't match container timing — press again to match audio."
+                                AutoSyncState.FAILED -> "Auto-sync couldn't finish — press to retry or adjust delay."
+                                else -> null
+                            }
+                        } else {
+                            null
+                        }
+                        val footerHint = translationHint ?: syncHint
+                        if (footerHint != null) {
+                            Text(
+                                text = footerHint,
+                                color = if (translationState.phase == DesktopSubtitleTranslationPhase.FAILED) {
+                                    Color(0xFFFF8A80)
+                                } else {
+                                    theme.textMuted
+                                },
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
             }
+        } else {
+            // Dedicated Style Tab (lightweight separation prevents lag while browsing subtitle tracks)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (state.showCustomSubtitleStyleToggle) {
+                    StyleSectionCard(theme) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(state.customSubtitleStyleLabel, color = theme.textPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            SmallPillButton(
+                                label = if (state.customSubtitleStylingEnabled) state.onLabel else state.offLabel,
+                                theme = theme,
+                                highlighted = state.customSubtitleStylingEnabled,
+                            ) { onSendEvent("subtitleCustomStyleToggle", 0.0) }
+                        }
+                    }
+                }
 
-            // Style + Delay + Auto Sync Rail
-            if (hasActiveTrack) {
-                Column(
-                    modifier = Modifier
-                        .width(300.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = state.subtitleStyleTabLabel,
-                        color = theme.textSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
+                val style = state.subtitleStyle
+                StyleSectionCard(theme) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(state.fontSizeLabel, color = theme.textSecondary, fontSize = 12.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            StepCircleButton("-", theme) { onSendEvent("subtitleFontSizeDelta", -2.0) }
+                            Text("${style.fontSizeSp}", color = theme.textPrimary, fontSize = 13.sp)
+                            StepCircleButton("+", theme) { onSendEvent("subtitleFontSizeDelta", 2.0) }
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(state.bottomOffsetLabel, color = theme.textSecondary, fontSize = 12.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            StepCircleButton("-", theme) { onSendEvent("subtitleBottomOffsetDelta", -5.0) }
+                            Text("${style.bottomOffset}", color = theme.textPrimary, fontSize = 13.sp)
+                            StepCircleButton("+", theme) { onSendEvent("subtitleBottomOffsetDelta", 5.0) }
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SmallPillButton(
+                            label = "${state.boldLabel}: ${if (style.bold) state.onLabel else state.offLabel}",
+                            theme = theme,
+                            highlighted = style.bold,
+                            modifier = Modifier.weight(1f),
+                        ) { onSendEvent("subtitleBoldToggle", 0.0) }
+                        SmallPillButton(
+                            label = "${state.outlineLabel}: ${if (style.outlineEnabled) state.onLabel else state.offLabel}",
+                            theme = theme,
+                            highlighted = style.outlineEnabled,
+                            modifier = Modifier.weight(1f),
+                        ) { onSendEvent("subtitleOutlineToggle", 0.0) }
+                    }
+                }
+
+                StyleSectionCard(theme) {
+                    Text(state.colorLabel, color = theme.textSecondary, fontSize = 12.sp)
+                    SwatchRow(
+                        selectedColor = style.textColor,
+                        theme = theme,
+                        onSelect = { idx -> onSendEvent("subtitleTextColor", idx.toDouble()) },
+                    )
+                    val textOpacityPct = (style.textColor.alpha * 100f).roundToInt()
+                    SliderRow(
+                        label = state.textOpacityLabel,
+                        valueText = "$textOpacityPct%",
+                        value = textOpacityPct.toFloat(),
+                        range = 10f..100f,
+                        theme = theme,
+                        onChange = { onSendEvent("subtitleTextOpacity", it.roundToInt().toDouble()) },
                     )
 
-                    StyleSectionCard(theme) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(state.subtitleDelayLabel, color = theme.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                            SmallPillButton(state.resetLabel, theme) { onSendEvent("subtitleDelayReset", 0.0) }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                SmallPillButton("-1s", theme) { onSendEvent("subtitleDelayDelta", -1000.0) }
-                                StepCircleButton("-", theme) { onSendEvent("subtitleDelayDelta", -100.0) }
-                            }
-                            Text(
-                                text = formatSubtitleDelayLabel(state.subtitleDelayMs),
-                                color = theme.textPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                StepCircleButton("+", theme) { onSendEvent("subtitleDelayDelta", 100.0) }
-                                SmallPillButton("+1s", theme) { onSendEvent("subtitleDelayDelta", 1000.0) }
-                            }
-                        }
-
-                        var twoTapState by remember { mutableStateOf(SubtitleTwoTapSyncState()) }
-                        Text(
-                            text = "2-Tap Sync (Z / X in player)",
-                            color = theme.textMuted,
-                            fontSize = 11.sp,
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            val heardText = twoTapState.heardAtMs?.let { "Heard ${formatShortSyncTimestamp(it)}" } ?: "I Heard It"
-                            val seenText = twoTapState.seenAtMs?.let { "Saw ${formatShortSyncTimestamp(it)}" } ?: "I Saw Sub"
-                            SmallPillButton(
-                                label = heardText,
-                                theme = theme,
-                                highlighted = twoTapState.heardAtMs != null,
-                            ) {
-                                val nowPos = getPositionMs()
-                                val seen = twoTapState.seenAtMs
-                                if (seen != null) {
-                                    val delta = computeTwoTapSubtitleDeltaMs(heardAtMs = nowPos, seenAtMs = seen)
-                                    onSendEvent("subtitleDelayDelta", delta.toDouble())
-                                    twoTapState = SubtitleTwoTapSyncState(lastAppliedDeltaMs = delta)
-                                } else {
-                                    twoTapState = twoTapState.copy(heardAtMs = nowPos, lastAppliedDeltaMs = null)
-                                }
-                            }
-                            SmallPillButton(
-                                label = seenText,
-                                theme = theme,
-                                highlighted = twoTapState.seenAtMs != null,
-                            ) {
-                                val nowPos = getPositionMs()
-                                val heard = twoTapState.heardAtMs
-                                if (heard != null) {
-                                    val delta = computeTwoTapSubtitleDeltaMs(heardAtMs = heard, seenAtMs = nowPos)
-                                    onSendEvent("subtitleDelayDelta", delta.toDouble())
-                                    twoTapState = SubtitleTwoTapSyncState(lastAppliedDeltaMs = delta)
-                                } else {
-                                    twoTapState = twoTapState.copy(seenAtMs = nowPos, lastAppliedDeltaMs = null)
-                                }
-                            }
-                            if (twoTapState.heardAtMs != null || twoTapState.seenAtMs != null) {
-                                SmallPillButton("Clear", theme) {
-                                    twoTapState = SubtitleTwoTapSyncState()
-                                }
-                            }
-                        }
-                        when {
-                            twoTapState.heardAtMs != null && twoTapState.seenAtMs == null ->
-                                Text("Now tap \"I Saw Sub\" when that spoken line appears.", color = theme.accent, fontSize = 11.sp)
-                            twoTapState.seenAtMs != null && twoTapState.heardAtMs == null ->
-                                Text("Now tap \"I Heard It\" when you hear that line spoken.", color = theme.accent, fontSize = 11.sp)
-                            twoTapState.lastAppliedDeltaMs != null ->
-                                Text(
-                                    text = "Applied ${formatSubtitleDelayLabel(twoTapState.lastAppliedDeltaMs ?: 0)} sync",
-                                    color = theme.accent,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                        }
-                    }
-
-                    if (state.hasSelectedAddonSubtitle) {
-                        val autoSyncStatus by AutoSyncSyncedSubtitle.status.collectAsState()
-                        val speechModel by SubtitleSyncStatus.speechModel.collectAsState()
-                        val audioFallbackOn by AudioSyncSettings.fallbackEnabled.collectAsState()
-                        val activeAddonOption = activeOptions.firstOrNull {
-                            (it.id == pendingOptionId || (pendingOptionId.isBlank() && it.isSelected)) && it.kind != "builtIn"
-                        }
-
-                        StyleSectionCard(theme) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(state.autoSyncLabel, color = theme.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    SmallPillButton(state.reloadSmallLabel, theme) { onSendEvent("subtitleAutoSyncReload", 0.0) }
-                                    SmallPillButton(state.captureLineLabel, theme) { onSendEvent("subtitleAutoSyncCapture", 0.0) }
-                                }
-                            }
-                            val statusText = when (autoSyncStatus?.state) {
-                                AutoSyncState.IN_PROGRESS -> "Syncing subtitles to track/audio..."
-                                AutoSyncState.SYNCED -> "Auto-synced to video"
-                                AutoSyncState.NOT_NEEDED -> "Already in sync"
-                                AutoSyncState.NO_REFERENCE -> "No reference sub — try AI Audio Sync"
-                                AutoSyncState.NO_FIT -> "Timeline mismatch — try AI Audio Sync"
-                                AutoSyncState.FAILED -> "Auto-sync unavailable — use 2-Tap or AI Sync"
-                                null -> if (audioFallbackOn) "Audio AI sync active on addon selection" else "Ready to sync"
-                            }
-                            Text(
-                                text = statusText,
-                                color = if (autoSyncStatus?.state == AutoSyncState.SYNCED || autoSyncStatus?.state == AutoSyncState.NOT_NEEDED) theme.accent else theme.textMuted,
-                                fontSize = 11.sp,
-                            )
-                            if (speechModel.supported) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text("AI Audio Sync", color = theme.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                                    when {
-                                        speechModel.downloading -> {
-                                            Text("Downloading ${(speechModel.progress * 100f).roundToInt()}%", color = theme.accent, fontSize = 11.sp)
-                                        }
-                                        !speechModel.downloaded -> {
-                                            SmallPillButton("Download Model (~${speechModel.sizeMb} MB)", theme) {
-                                                SubtitleSyncStatus.modelActions?.download()
-                                            }
-                                        }
-                                        else -> {
-                                            SmallPillButton("Sync with Audio", theme, highlighted = audioFallbackOn) {
-                                                AudioSyncSettings.setFallbackEnabled(true)
-                                                val idx = activeAddonOption?.index ?: -1
-                                                if (idx >= 0) {
-                                                    onSendEvent("selectAddonSubtitle", idx.toDouble())
-                                                } else {
-                                                    onSendEvent("subtitleAutoSyncReload", 0.0)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if (state.subtitleAutoSyncIsLoading) {
-                                Text(state.loadingSubtitleLinesLabel, color = theme.textMuted, fontSize = 12.sp)
-                            } else if (state.subtitleAutoSyncErrorMessage.isNotBlank()) {
-                                Text(state.subtitleAutoSyncErrorMessage, color = theme.danger, fontSize = 12.sp)
-                            } else if (state.subtitleAutoSyncCues.isNotEmpty()) {
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    state.subtitleAutoSyncCues.take(8).forEachIndexed { idx, cue ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(Color.White.copy(alpha = 0.06f))
-                                                .clickable { onSendEvent("subtitleAutoSyncCue", idx.toDouble()) }
-                                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            Text(cue.timeLabel, color = theme.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                            Text(cue.text, color = theme.textPrimary, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                        }
-                                    }
-                                }
-                            } else {
-                                Text(state.noSubtitleLinesFoundLabel, color = theme.textMuted, fontSize = 11.sp)
-                            }
-                        }
-                    }
-
-                    if (state.showCustomSubtitleStyleToggle) {
-                        StyleSectionCard(theme) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(state.customSubtitleStyleLabel, color = theme.textPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                                SmallPillButton(
-                                    label = if (state.customSubtitleStylingEnabled) state.onLabel else state.offLabel,
-                                    theme = theme,
-                                    highlighted = state.customSubtitleStylingEnabled,
-                                ) { onSendEvent("subtitleCustomStyleToggle", 0.0) }
-                            }
-                        }
-                    }
-
-                    val style = state.subtitleStyle
-                    StyleSectionCard(theme) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(state.fontSizeLabel, color = theme.textSecondary, fontSize = 12.sp)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                StepCircleButton("-", theme) { onSendEvent("subtitleFontSizeDelta", -2.0) }
-                                Text("${style.fontSizeSp}", color = theme.textPrimary, fontSize = 13.sp)
-                                StepCircleButton("+", theme) { onSendEvent("subtitleFontSizeDelta", 2.0) }
-                            }
-                        }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(state.bottomOffsetLabel, color = theme.textSecondary, fontSize = 12.sp)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                StepCircleButton("-", theme) { onSendEvent("subtitleBottomOffsetDelta", -5.0) }
-                                Text("${style.bottomOffset}", color = theme.textPrimary, fontSize = 13.sp)
-                                StepCircleButton("+", theme) { onSendEvent("subtitleBottomOffsetDelta", 5.0) }
-                            }
-                        }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SmallPillButton(
-                                label = "${state.boldLabel}: ${if (style.bold) state.onLabel else state.offLabel}",
-                                theme = theme,
-                                highlighted = style.bold,
-                                modifier = Modifier.weight(1f),
-                            ) { onSendEvent("subtitleBoldToggle", 0.0) }
-                            SmallPillButton(
-                                label = "${state.outlineLabel}: ${if (style.outlineEnabled) state.onLabel else state.offLabel}",
-                                theme = theme,
-                                highlighted = style.outlineEnabled,
-                                modifier = Modifier.weight(1f),
-                            ) { onSendEvent("subtitleOutlineToggle", 0.0) }
-                        }
-                    }
-
-                    StyleSectionCard(theme) {
-                        Text(state.colorLabel, color = theme.textSecondary, fontSize = 12.sp)
-                        SwatchRow(
-                            selectedColor = style.textColor,
-                            theme = theme,
-                            onSelect = { idx -> onSendEvent("subtitleTextColor", idx.toDouble()) },
-                        )
-                        val textOpacityPct = (style.textColor.alpha * 100f).roundToInt()
-                        SliderRow(
-                            label = state.textOpacityLabel,
-                            valueText = "$textOpacityPct%",
-                            value = textOpacityPct.toFloat(),
-                            range = 10f..100f,
-                            theme = theme,
-                            onChange = { onSendEvent("subtitleTextOpacity", it.roundToInt().toDouble()) },
-                        )
-
-                        Text(state.outlineColorLabel, color = theme.textSecondary, fontSize = 12.sp)
-                        SwatchRow(
-                            selectedColor = style.outlineColor,
-                            theme = theme,
-                            onSelect = { idx -> onSendEvent("subtitleOutlineColor", idx.toDouble()) },
-                        )
-
-                        Text(state.backgroundColorLabel, color = theme.textSecondary, fontSize = 12.sp)
-                        SwatchRow(
-                            selectedColor = style.backgroundColor,
-                            theme = theme,
-                            onSelect = { idx -> onSendEvent("subtitleBackgroundColor", idx.toDouble()) },
-                        )
-                        val bgOpacityPct = (style.backgroundColor.alpha * 100f).roundToInt()
-                        SliderRow(
-                            label = state.backgroundOpacityLabel,
-                            valueText = "$bgOpacityPct%",
-                            value = bgOpacityPct.toFloat(),
-                            range = 0f..100f,
-                            theme = theme,
-                            onChange = { onSendEvent("subtitleBackgroundOpacity", it.roundToInt().toDouble()) },
-                        )
-                    }
-
-                    StyleSectionCard(theme) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(state.shadowLabel, color = theme.textSecondary, fontSize = 12.sp)
-                            SmallPillButton(
-                                label = if (style.appearance.shadowEnabled) state.onLabel else state.offLabel,
-                                theme = theme,
-                                highlighted = style.appearance.shadowEnabled,
-                            ) { onSendEvent("subtitleShadowToggle", 0.0) }
-                        }
-                        if (style.appearance.shadowEnabled) {
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Text(state.shadowOpacityLabel, color = theme.textSecondary, fontSize = 12.sp)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    StepCircleButton("-", theme) { onSendEvent("subtitleShadowOpacityDelta", -15.0) }
-                                    Text("${style.appearance.shadowOpacity}%", color = theme.textPrimary, fontSize = 12.sp)
-                                    StepCircleButton("+", theme) { onSendEvent("subtitleShadowOpacityDelta", 15.0) }
-                                }
-                            }
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Text(state.shadowSizeLabel, color = theme.textSecondary, fontSize = 12.sp)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    StepCircleButton("-", theme) { onSendEvent("subtitleShadowSizeDelta", -1.0) }
-                                    Text("${style.appearance.shadowSize}", color = theme.textPrimary, fontSize = 12.sp)
-                                    StepCircleButton("+", theme) { onSendEvent("subtitleShadowSizeDelta", 1.0) }
-                                }
-                            }
-                        }
-                        if (state.subtitleFonts.isNotEmpty()) {
-                            val activeFont = state.subtitleFonts.firstOrNull { it.id == style.appearance.fontId }
-                                ?: state.subtitleFonts.first()
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(state.fontLabel, color = theme.textSecondary, fontSize = 12.sp)
-                                SmallPillButton(activeFont.label, theme) { showFontPicker = !showFontPicker }
-                            }
-                            if (showFontPicker) {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    state.subtitleFonts.forEachIndexed { idx, font ->
-                                        SmallPillButton(
-                                            label = font.label,
-                                            theme = theme,
-                                            highlighted = font.id == style.appearance.fontId,
-                                        ) {
-                                            onSendEvent("subtitleFont", idx.toDouble())
-                                            showFontPicker = false
-                                        }
-                                    }
-                                    if (state.fontImportLabel.isNotBlank()) {
-                                        SmallPillButton(state.fontImportLabel, theme) {
-                                            onSendEvent("subtitleFontImport", 0.0)
-                                        }
-                                    }
-                                }
-                                val installedStart = BuiltInSubtitleFonts.size
-                                if (state.subtitleFonts.size > installedStart) {
-                                    state.subtitleFonts.drop(installedStart).forEachIndexed { offset, font ->
-                                        val fullIdx = installedStart + offset
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Text(font.label, color = theme.textMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            SmallPillButton("x", theme) { onSendEvent("subtitleFontRemove", fullIdx.toDouble()) }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    SmallPillButton(
-                        label = state.resetDefaultsLabel,
+                    Text(state.outlineColorLabel, color = theme.textSecondary, fontSize = 12.sp)
+                    SwatchRow(
+                        selectedColor = style.outlineColor,
                         theme = theme,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { onSendEvent("subtitleStyleReset", 0.0) }
+                        onSelect = { idx -> onSendEvent("subtitleOutlineColor", idx.toDouble()) },
+                    )
+
+                    Text(state.backgroundColorLabel, color = theme.textSecondary, fontSize = 12.sp)
+                    SwatchRow(
+                        selectedColor = style.backgroundColor,
+                        theme = theme,
+                        onSelect = { idx -> onSendEvent("subtitleBackgroundColor", idx.toDouble()) },
+                    )
+                    val bgOpacityPct = (style.backgroundColor.alpha * 100f).roundToInt()
+                    SliderRow(
+                        label = state.backgroundOpacityLabel,
+                        valueText = "$bgOpacityPct%",
+                        value = bgOpacityPct.toFloat(),
+                        range = 0f..100f,
+                        theme = theme,
+                        onChange = { onSendEvent("subtitleBackgroundOpacity", it.roundToInt().toDouble()) },
+                    )
                 }
+
+                StyleSectionCard(theme) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(state.shadowLabel, color = theme.textSecondary, fontSize = 12.sp)
+                        SmallPillButton(
+                            label = if (style.appearance.shadowEnabled) state.onLabel else state.offLabel,
+                            theme = theme,
+                            highlighted = style.appearance.shadowEnabled,
+                        ) { onSendEvent("subtitleShadowToggle", 0.0) }
+                    }
+                    if (style.appearance.shadowEnabled) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(state.shadowOpacityLabel, color = theme.textSecondary, fontSize = 12.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                StepCircleButton("-", theme) { onSendEvent("subtitleShadowOpacityDelta", -15.0) }
+                                Text("${style.appearance.shadowOpacity}%", color = theme.textPrimary, fontSize = 12.sp)
+                                StepCircleButton("+", theme) { onSendEvent("subtitleShadowOpacityDelta", 15.0) }
+                            }
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(state.shadowSizeLabel, color = theme.textSecondary, fontSize = 12.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                StepCircleButton("-", theme) { onSendEvent("subtitleShadowSizeDelta", -1.0) }
+                                Text("${style.appearance.shadowSize}", color = theme.textPrimary, fontSize = 12.sp)
+                                StepCircleButton("+", theme) { onSendEvent("subtitleShadowSizeDelta", 1.0) }
+                            }
+                        }
+                    }
+                    if (state.subtitleFonts.isNotEmpty()) {
+                        val activeFont = state.subtitleFonts.firstOrNull { it.id == style.appearance.fontId }
+                            ?: state.subtitleFonts.first()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(state.fontLabel, color = theme.textSecondary, fontSize = 12.sp)
+                            SmallPillButton(activeFont.label, theme) { showFontPicker = !showFontPicker }
+                        }
+                        if (showFontPicker) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                state.subtitleFonts.forEachIndexed { idx, font ->
+                                    SmallPillButton(
+                                        label = font.label,
+                                        theme = theme,
+                                        highlighted = font.id == style.appearance.fontId,
+                                    ) {
+                                        onSendEvent("subtitleFont", idx.toDouble())
+                                        showFontPicker = false
+                                    }
+                                }
+                                if (state.fontImportLabel.isNotBlank()) {
+                                    SmallPillButton(state.fontImportLabel, theme) {
+                                        onSendEvent("subtitleFontImport", 0.0)
+                                    }
+                                }
+                            }
+                            val installedStart = BuiltInSubtitleFonts.size
+                            if (state.subtitleFonts.size > installedStart) {
+                                state.subtitleFonts.drop(installedStart).forEachIndexed { offset, font ->
+                                    val fullIdx = installedStart + offset
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(font.label, color = theme.textMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        SmallPillButton("x", theme) { onSendEvent("subtitleFontRemove", fullIdx.toDouble()) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SmallPillButton(
+                    label = state.resetDefaultsLabel,
+                    theme = theme,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { onSendEvent("subtitleStyleReset", 0.0) }
             }
         }
     }
@@ -1630,6 +1959,7 @@ private fun ChaptersSidePanel(
     positionMs: Long,
     durationMs: Long,
     theme: DesktopPlayerThemeColors,
+    onBack: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onSendEvent: (String, Double) -> Unit,
 ) {
@@ -1642,6 +1972,7 @@ private fun ChaptersSidePanel(
         PanelHeaderRow(
             title = state.chaptersPanelTitle,
             theme = theme,
+            leadingAction = onBack?.let { { PanelBackButton(theme, state.backLabel, it) } },
             onClose = onDismiss,
         )
         LazyColumn(
@@ -1752,6 +2083,7 @@ private fun StreamInfoSidePanel(
     showStatsHud: Boolean,
     theme: DesktopPlayerThemeColors,
     onToggleStatsHud: () -> Unit,
+    onBack: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     PanelSurface(
@@ -1763,6 +2095,7 @@ private fun StreamInfoSidePanel(
         PanelHeaderRow(
             title = state.streamInfoLabel,
             theme = theme,
+            leadingAction = onBack?.let { { PanelBackButton(theme, state.backLabel, it) } },
             trailingAction = {
                 SmallPillButton(
                     label = if (showStatsHud) "HUD: On" else "Stats HUD",
@@ -2379,25 +2712,14 @@ private fun StepCircleButton(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = when {
-            pressed -> 0.91f
-            hovered -> 1.07f
-            else -> 1f
-        },
-        animationSpec = PlayerSpringMicro,
-    )
-    val bgColor by animateColorAsState(
-        targetValue = Color.White.copy(alpha = if (hovered) 0.19f else 0.10f),
-        animationSpec = tween(150, easing = PlayerEaseOut),
-    )
+    val bgColor = when {
+        pressed -> Color.White.copy(alpha = 0.24f)
+        hovered -> Color.White.copy(alpha = 0.19f)
+        else -> Color.White.copy(alpha = 0.10f)
+    }
     Box(
         modifier = Modifier
             .size(26.dp)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
             .clip(CircleShape)
             .background(bgColor)
             .hoverable(interaction)
@@ -2420,28 +2742,14 @@ private fun SmallPillButton(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = when {
-            pressed -> 0.95f
-            hovered -> 1.04f
-            else -> 1f
-        },
-        animationSpec = PlayerSpringMicro,
-    )
-    val bgColor by animateColorAsState(
-        targetValue = when {
-            highlighted -> theme.accent
-            hovered -> Color.White.copy(alpha = 0.18f)
-            else -> Color.White.copy(alpha = 0.10f)
-        },
-        animationSpec = tween(150, easing = PlayerEaseOut),
-    )
+    val bgColor = when {
+        highlighted -> theme.accent
+        pressed -> Color.White.copy(alpha = 0.22f)
+        hovered -> Color.White.copy(alpha = 0.18f)
+        else -> Color.White.copy(alpha = 0.10f)
+    }
     Box(
         modifier = modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
             .clip(RoundedCornerShape(999.dp))
             .background(bgColor)
             .hoverable(interaction)
@@ -2512,6 +2820,7 @@ private fun PictureSidePanel(
     theme: DesktopPlayerThemeColors,
     onPictureStateChange: (DesktopVideoPictureState) -> Unit,
     onReset: () -> Unit,
+    onBack: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     PanelSurface(
@@ -2523,6 +2832,7 @@ private fun PictureSidePanel(
         PanelHeaderRow(
             title = "Picture & HDR",
             theme = theme,
+            leadingAction = onBack?.let { { PanelBackButton(theme, "Back", it) } },
             trailingAction = {
                 SmallPillButton(
                     label = "Reset",
@@ -2635,6 +2945,7 @@ private fun PictureSidePanel(
 @Composable
 private fun ShortcutsSidePanel(
     theme: DesktopPlayerThemeColors,
+    onBack: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val shortcuts = remember {
@@ -2647,6 +2958,9 @@ private fun ShortcutsSidePanel(
             "C / A" to "Subtitles / Audio tracks",
             "Z / X (or [ / ])" to "Subtitle delay -/+ 0.1s (Shift: 0.5s)",
             "\\" to "Reset subtitle delay",
+            "Alt + Up / Down" to "Subtitle position",
+            "Alt + + / -" to "Subtitle size",
+            "Drag & Drop" to "Load local .srt / .vtt / .ass",
             "W" to "What did they say? (-8s + temp subs)",
             "T" to "Sleep timer",
             ", / ." to "Frame step backward / forward",
@@ -2666,6 +2980,7 @@ private fun ShortcutsSidePanel(
         PanelHeaderRow(
             title = "Keyboard Shortcuts",
             theme = theme,
+            leadingAction = onBack?.let { { PanelBackButton(theme, "Back", it) } },
             onClose = onDismiss,
         )
         Column(

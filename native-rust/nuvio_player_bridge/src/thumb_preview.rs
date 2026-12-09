@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::{c_void, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,13 +14,29 @@ use crate::mpv::{
     MPV_RENDER_PARAM_SW_POINTER, MPV_RENDER_PARAM_SW_SIZE, MPV_RENDER_PARAM_SW_STRIDE,
     MPV_RENDER_UPDATE_FRAME,
 };
-use crate::win32::{lower_current_thread_priority, trim_process_working_set};
+use crate::win32::lower_current_thread_priority;
 
 const MIN_THUMB_SIDE: i32 = 32;
 const MAX_THUMB_W: i32 = 480;
 const MAX_THUMB_H: i32 = 360;
-const IDLE_TEARDOWN_MS: u64 = 15_000;
+const IDLE_TEARDOWN_MS: u64 = 90_000;
 const REQUEST_TIMEOUT_MS: u64 = 4_000;
+const THUMB_BUCKET_MS: i64 = 2_000;
+const MAX_THUMB_CACHE_ENTRIES: usize = 48;
+
+fn quantize_thumb_bucket_ms(position_ms: i64) -> i64 {
+    if position_ms <= 0 {
+        return 0;
+    }
+    ((position_ms + THUMB_BUCKET_MS / 2) / THUMB_BUCKET_MS) * THUMB_BUCKET_MS
+}
+
+struct CachedThumb {
+    bucket_ms: i64,
+    width: i32,
+    height: i32,
+    pixels: Vec<u8>,
+}
 
 #[derive(Copy, Clone, Debug)]
 struct ThumbRequest {
@@ -39,6 +56,7 @@ struct ThumbState {
     completed_w: i32,
     completed_h: i32,
     completed_pixels: Vec<u8>,
+    cache: VecDeque<CachedThumb>,
 }
 
 pub struct ThumbPreviewManager {
@@ -98,6 +116,7 @@ impl ThumbPreviewManager {
         {
             return false;
         }
+        let bucket_ms = quantize_thumb_bucket_ms(position_ms);
         let needed = (width as usize).saturating_mul(height as usize).saturating_mul(4);
 
         let mut old_join: Option<JoinHandle<()>> = None;
@@ -111,11 +130,24 @@ impl ThumbPreviewManager {
             if self.stopping.load(Ordering::Acquire) {
                 return false;
             }
+            if let Some(hit_idx) = st.cache.iter().position(|entry| {
+                entry.bucket_ms == bucket_ms && entry.width == width && entry.height == height
+            }) {
+                if let Some(entry) = st.cache.remove(hit_idx) {
+                    if entry.pixels.len() == needed {
+                        unsafe {
+                            ptr::copy_nonoverlapping(entry.pixels.as_ptr(), dst_ptr, needed);
+                        }
+                        st.cache.push_back(entry);
+                        return true;
+                    }
+                }
+            }
             st.next_id = st.next_id.wrapping_add(1).max(1);
             req_id = st.next_id;
             st.latest_req = Some(ThumbRequest {
                 id: req_id,
-                position_ms,
+                position_ms: bucket_ms,
                 width,
                 height,
             });
@@ -303,6 +335,22 @@ impl ThumbPreviewManager {
                 st.completed_w = active_req.width;
                 st.completed_h = active_req.height;
                 if ok && render_buf.len() == needed {
+                    if let Some(existing_idx) = st.cache.iter().position(|entry| {
+                        entry.bucket_ms == active_req.position_ms
+                            && entry.width == active_req.width
+                            && entry.height == active_req.height
+                    }) {
+                        st.cache.remove(existing_idx);
+                    }
+                    st.cache.push_back(CachedThumb {
+                        bucket_ms: active_req.position_ms,
+                        width: active_req.width,
+                        height: active_req.height,
+                        pixels: render_buf.clone(),
+                    });
+                    while st.cache.len() > MAX_THUMB_CACHE_ENTRIES {
+                        st.cache.pop_front();
+                    }
                     std::mem::swap(&mut st.completed_pixels, &mut render_buf);
                     st.completed_ok = true;
                 } else {
@@ -313,7 +361,10 @@ impl ThumbPreviewManager {
         }
 
         Self::destroy_mpv_pair(api, &mut instance, rc_free);
-        let _ = trim_process_working_set();
+        if self.stopping.load(Ordering::Acquire) {
+            // Player exit already trims working set; avoid mid-playback page-fault storms when
+            // idle seek preview workers tear down during playback.
+        }
         self.mark_worker_stopped();
     }
 
@@ -559,6 +610,41 @@ mod tests {
         assert!(!mgr.request_thumbnail(-1, 240, 135, buf.as_mut_ptr()));
         assert!(!mgr.request_thumbnail(1000, 16, 135, buf.as_mut_ptr()));
         assert!(!mgr.request_thumbnail(1000, 240, 135, ptr::null_mut()));
+        let guard = mgr.worker_handle.lock().unwrap();
+        assert!(guard.is_none());
+    }
+
+    #[test]
+    fn quantizes_thumbnail_timestamps_into_2s_buckets() {
+        assert_eq!(quantize_thumb_bucket_ms(0), 0);
+        assert_eq!(quantize_thumb_bucket_ms(999), 0);
+        assert_eq!(quantize_thumb_bucket_ms(1_000), 2_000);
+        assert_eq!(quantize_thumb_bucket_ms(2_999), 2_000);
+        assert_eq!(quantize_thumb_bucket_ms(3_000), 4_000);
+    }
+
+    #[test]
+    fn lru_cache_hits_return_immediately_without_spawning_worker() {
+        let mgr = ThumbPreviewManager::new(
+            "https://example.invalid/video.mkv".to_string(),
+            String::new(),
+            String::new(),
+        );
+        let w = 64;
+        let h = 36;
+        let needed = (w * h * 4) as usize;
+        {
+            let mut st = mgr.shared.0.lock().unwrap();
+            st.cache.push_back(CachedThumb {
+                bucket_ms: 4_000,
+                width: w,
+                height: h,
+                pixels: vec![0x7A; needed],
+            });
+        }
+        let mut out = vec![0u8; needed];
+        assert!(mgr.request_thumbnail(3_450, w, h, out.as_mut_ptr()));
+        assert!(out.iter().all(|&b| b == 0x7A));
         let guard = mgr.worker_handle.lock().unwrap();
         assert!(guard.is_none());
     }

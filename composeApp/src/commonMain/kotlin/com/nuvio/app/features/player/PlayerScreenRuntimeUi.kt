@@ -220,22 +220,58 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
     }
     val allFilterLabel = stringResource(Res.string.collections_tab_all)
     val playingLabel = stringResource(Res.string.compose_player_playing)
-    val sourceFilters = buildPlayerControlFilters(
-        allLabel = allFilterLabel,
-        selectedFilter = null,
-    )
+    val sourceFilters = remember(sourceStreamsState.groups, allFilterLabel) {
+        buildPlayerControlFilters(
+            groups = sourceStreamsState.groups,
+            allLabel = allFilterLabel,
+            selectedFilter = null,
+        )
+    }
     val sourceItems = buildPlayerControlSourceItems()
     val episodeItems = buildPlayerControlEpisodeItems()
     val episodeSeasons = buildPlayerControlSeasonItems(episodeItems)
-    val episodeStreamFilters = buildPlayerControlEpisodeStreamFilters(
-        allLabel = allFilterLabel,
-        selectedFilter = null,
-    )
+    val episodeStreamFilters = remember(episodeStreamsRepoState.groups, allFilterLabel) {
+        buildPlayerControlEpisodeStreamFilters(
+            allLabel = allFilterLabel,
+            selectedFilter = null,
+        )
+    }
     val episodeStreamItems = buildPlayerControlEpisodeStreamItems()
     val playerControlAddonSubtitles = buildPlayerControlAddonSubtitleItems()
     val playerControlSubtitleSelection = buildPlayerControlSubtitleSelection()
-    val playerControlAutoSyncCues = buildPlayerControlSubtitleCueItems()
+    val playerControlAutoSyncCues = remember(subtitleAutoSyncState.capturedPositionMs, subtitleAutoSyncState.cues) {
+        buildPlayerControlSubtitleCueItems()
+    }
     val themeColors = MaterialTheme.nuvio.colors
+    val accentGradient = MaterialTheme.themePalette.accentGradient
+    val themeCssPalette = remember(themeColors, accentGradient) {
+        DesktopPlayerThemeCssPalette(
+            accentColor = themeColors.accent.toCssColorString(),
+            accentGradientColors = accentGradient
+                .takeIf { it.size > 1 }
+                .orEmpty()
+                .map { it.toCssColorString() },
+            accentStrongColor = themeColors.accentStrong.toCssColorString(),
+            onAccentColor = themeColors.onAccent.toCssColorString(),
+            focusColor = themeColors.focusRing.toCssColorString(),
+            selectedSurfaceColor = themeColors.accent.copy(alpha = 0.24f).toCssColorString(),
+            selectedSurfaceHoverColor = themeColors.accent.copy(alpha = 0.34f).toCssColorString(),
+            selectedRingColor = themeColors.accent.copy(alpha = 0.35f).toCssColorString(),
+            timelineFillColor = themeColors.playerTimelineFill.toCssColorString(),
+            timelineTrackColor = themeColors.playerTimelineTrack.toCssColorString(),
+            bufferingColor = themeColors.playerBuffering.toCssColorString(),
+            bufferingTrackColor = themeColors.playerBuffering.copy(alpha = 0.35f).toCssColorString(),
+            controlForegroundColor = themeColors.playerControlsForeground.toCssColorString(),
+            surfaceElevatedColor = themeColors.surfaceElevated.toCssColorString(),
+            surfaceCardColor = themeColors.surfaceCard.toCssColorString(),
+            surfacePopoverColor = themeColors.surfacePopover.toCssColorString(),
+            textPrimaryColor = themeColors.textPrimary.toCssColorString(),
+            textSecondaryColor = themeColors.textSecondary.toCssColorString(),
+            textMutedColor = themeColors.textMuted.toCssColorString(),
+            borderDefaultColor = themeColors.borderDefault.toCssColorString(),
+            dangerColor = themeColors.danger.toCssColorString(),
+        )
+    }
     val selectedEpisodeLabel = episodeStreamsPanelState.selectedEpisode?.let { selected ->
         val selectedCode = selected.playerControlsEpisodeCode()
         buildString {
@@ -284,9 +320,13 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
             if (subtitleFontImportToken > 0) importSubtitleFont()
         }
     }
-    val subtitleFontItems = BuiltInSubtitleFonts.map {
-        PlayerControlSubtitleFont(it, subtitleFontLabel(it, installedSubtitleFonts))
-    } + installedSubtitleFonts.map { PlayerControlSubtitleFont(it.id, it.name) }
+    val builtInFontLabels = BuiltInSubtitleFonts.map {
+        it to subtitleFontLabel(it, installedSubtitleFonts)
+    }
+    val subtitleFontItems = remember(builtInFontLabels, installedSubtitleFonts) {
+        builtInFontLabels.map { (id, label) -> PlayerControlSubtitleFont(id, label) } +
+            installedSubtitleFonts.map { PlayerControlSubtitleFont(it.id, it.name) }
+    }
     val streamInfoSections = if (isDesktop) {
         rememberStreamInfoSections(
             addonName = activeProviderName,
@@ -301,11 +341,14 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
             addonSubtitle = selectedAddonSubtitle.takeIf { useCustomSubtitles },
         )
     } else emptyList()
-    val controlChapters = chapters.mapIndexed { index, chapter ->
-        PlayerControlChapter(
-            startMs = chapter.startMs,
-            title = chapter.title ?: stringResource(Res.string.compose_player_chapter_number, index + 1),
-        )
+    val chapterNumberTemplate = stringResource(Res.string.compose_player_chapter_number, 918273)
+    val controlChapters = remember(chapters, chapterNumberTemplate) {
+        chapters.mapIndexed { index, chapter ->
+            PlayerControlChapter(
+                startMs = chapter.startMs,
+                title = chapter.title ?: chapterNumberTemplate.replace("918273", (index + 1).toString()),
+            )
+        }
     }
     val playerControlsState = PlayerControlsState(
         chapters = controlChapters,
@@ -430,30 +473,27 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
         resetDefaultsLabel = stringResource(Res.string.subtitle_reset_appearance),
         onLabel = stringResource(Res.string.compose_action_on),
         offLabel = stringResource(Res.string.compose_action_off),
-        themeAccentColor = themeColors.accent.toCssColorString(),
-        themeAccentGradientColors = MaterialTheme.themePalette.accentGradient
-            .takeIf { it.size > 1 }
-            .orEmpty()
-            .map { it.toCssColorString() },
-        themeAccentStrongColor = themeColors.accentStrong.toCssColorString(),
-        themeOnAccentColor = themeColors.onAccent.toCssColorString(),
-        themeFocusColor = themeColors.focusRing.toCssColorString(),
-        themeSelectedSurfaceColor = themeColors.accent.copy(alpha = 0.24f).toCssColorString(),
-        themeSelectedSurfaceHoverColor = themeColors.accent.copy(alpha = 0.34f).toCssColorString(),
-        themeSelectedRingColor = themeColors.accent.copy(alpha = 0.35f).toCssColorString(),
-        themeTimelineFillColor = themeColors.playerTimelineFill.toCssColorString(),
-        themeTimelineTrackColor = themeColors.playerTimelineTrack.toCssColorString(),
-        themeBufferingColor = themeColors.playerBuffering.toCssColorString(),
-        themeBufferingTrackColor = themeColors.playerBuffering.copy(alpha = 0.35f).toCssColorString(),
-        themeControlForegroundColor = themeColors.playerControlsForeground.toCssColorString(),
-        themeSurfaceElevatedColor = themeColors.surfaceElevated.toCssColorString(),
-        themeSurfaceCardColor = themeColors.surfaceCard.toCssColorString(),
-        themeSurfacePopoverColor = themeColors.surfacePopover.toCssColorString(),
-        themeTextPrimaryColor = themeColors.textPrimary.toCssColorString(),
-        themeTextSecondaryColor = themeColors.textSecondary.toCssColorString(),
-        themeTextMutedColor = themeColors.textMuted.toCssColorString(),
-        themeBorderDefaultColor = themeColors.borderDefault.toCssColorString(),
-        themeDangerColor = themeColors.danger.toCssColorString(),
+        themeAccentColor = themeCssPalette.accentColor,
+        themeAccentGradientColors = themeCssPalette.accentGradientColors,
+        themeAccentStrongColor = themeCssPalette.accentStrongColor,
+        themeOnAccentColor = themeCssPalette.onAccentColor,
+        themeFocusColor = themeCssPalette.focusColor,
+        themeSelectedSurfaceColor = themeCssPalette.selectedSurfaceColor,
+        themeSelectedSurfaceHoverColor = themeCssPalette.selectedSurfaceHoverColor,
+        themeSelectedRingColor = themeCssPalette.selectedRingColor,
+        themeTimelineFillColor = themeCssPalette.timelineFillColor,
+        themeTimelineTrackColor = themeCssPalette.timelineTrackColor,
+        themeBufferingColor = themeCssPalette.bufferingColor,
+        themeBufferingTrackColor = themeCssPalette.bufferingTrackColor,
+        themeControlForegroundColor = themeCssPalette.controlForegroundColor,
+        themeSurfaceElevatedColor = themeCssPalette.surfaceElevatedColor,
+        themeSurfaceCardColor = themeCssPalette.surfaceCardColor,
+        themeSurfacePopoverColor = themeCssPalette.surfacePopoverColor,
+        themeTextPrimaryColor = themeCssPalette.textPrimaryColor,
+        themeTextSecondaryColor = themeCssPalette.textSecondaryColor,
+        themeTextMutedColor = themeCssPalette.textMutedColor,
+        themeBorderDefaultColor = themeCssPalette.borderDefaultColor,
+        themeDangerColor = themeCssPalette.dangerColor,
         isPlaying = playbackSnapshot.isPlaying,
         isLoading = playbackSnapshot.isLoading,
         isLocked = playerControlsLocked,
@@ -1251,6 +1291,7 @@ internal fun PlayerScreenRuntime.handlePlayerControlsEvent(type: String, value: 
         "subtitleVisibility" -> playerController?.setSubtitleVisible(value != 0.0)
         "subtitleDelayDelta" -> setSubtitleDelay((subtitleDelayMs + value.toInt()).coerceIn(SUBTITLE_DELAY_MIN_MS, SUBTITLE_DELAY_MAX_MS))
         "subtitleDelayReset" -> setSubtitleDelay(0)
+        "subtitleOneClickAutoSync" -> triggerOneClickAutoSync()
         "subtitleAutoSyncCapture" -> captureSubtitleAutoSyncTime()
         "subtitleAutoSyncReload" -> loadSubtitleAutoSyncCues(force = true)
         "subtitleAutoSyncCue" -> {
@@ -1686,31 +1727,52 @@ private fun PlayerScreenRuntime.buildPlayerControlSourceItems(): List<PlayerCont
     val showFileSizeBadges = streamBadgeState.showFileSizeBadges
     val showAddonLogo = streamBadgeState.showAddonLogo
     val badgePlacement = streamBadgeState.badgePlacement.name
-    return sourceStreamsState.groups.flatMap { group ->
-        group.streams.map { stream -> group.addonId to stream }
-    }.mapIndexed { index, (filterId, stream) ->
-        PlayerControlSourceItem(
-            index = index,
-            filterId = filterId,
-            label = stream.streamLabel,
-            subtitle = stream.streamSubtitle.orEmpty(),
-            addonName = stream.addonName,
-            addonLogo = stream.addonLogo.orEmpty(),
-            showAddonLogo = showAddonLogo,
-            isCurrent = isCurrentPlayerControlStream(stream),
-            isEnabled = stream.isSelectableForPlayback(canResolveDebrid),
-            badges = stream.badges.map {
-                PlayerControlSourceBadgeItem(
-                    name = it.name,
-                    imageURL = it.imageURL,
-                    tagColor = it.tagColor,
-                    tagStyle = it.tagStyle,
-                    borderColor = it.borderColor,
-                )
-            },
-            formattedSize = if (showFileSizeBadges) formatStreamVideoSize(stream.behaviorHints.videoSize) else "",
-            badgePlacement = badgePlacement,
-        )
+    val gbLabel = stringResource(Res.string.unit_bytes_gb)
+    val mbLabel = stringResource(Res.string.unit_bytes_mb)
+    val sizeTemplate = stringResource(Res.string.streams_size, "{size}")
+    return remember(
+        sourceStreamsState.groups,
+        activeSourceIdentityKey,
+        activeSourceUrl,
+        activeTorrentInfoHash,
+        canResolveDebrid,
+        showFileSizeBadges,
+        showAddonLogo,
+        badgePlacement,
+        gbLabel,
+        mbLabel,
+        sizeTemplate,
+    ) {
+        sourceStreamsState.groups.flatMap { group ->
+            group.streams.map { stream -> group.addonId to stream }
+        }.mapIndexed { index, (filterId, stream) ->
+            PlayerControlSourceItem(
+                index = index,
+                filterId = filterId,
+                label = stream.streamLabel,
+                subtitle = stream.streamSubtitle.orEmpty(),
+                addonName = stream.addonName,
+                addonLogo = stream.addonLogo.orEmpty(),
+                showAddonLogo = showAddonLogo,
+                isCurrent = isCurrentPlayerControlStream(stream),
+                isEnabled = stream.isSelectableForPlayback(canResolveDebrid),
+                badges = stream.badges.map {
+                    PlayerControlSourceBadgeItem(
+                        name = it.name,
+                        imageURL = it.imageURL,
+                        tagColor = it.tagColor,
+                        tagStyle = it.tagStyle,
+                        borderColor = it.borderColor,
+                    )
+                },
+                formattedSize = if (showFileSizeBadges) {
+                    formatStreamVideoSizeText(stream.behaviorHints.videoSize, gbLabel, mbLabel, sizeTemplate)
+                } else {
+                    ""
+                },
+                badgePlacement = badgePlacement,
+            )
+        }
     }
 }
 
@@ -1721,46 +1783,68 @@ private fun PlayerScreenRuntime.buildPlayerControlEpisodeStreamItems(): List<Pla
     val showFileSizeBadges = streamBadgeState.showFileSizeBadges
     val showAddonLogo = streamBadgeState.showAddonLogo
     val badgePlacement = streamBadgeState.badgePlacement.name
-    return episodeStreamsRepoState.groups.flatMap { group ->
-        group.streams.map { stream -> group.addonId to stream }
-    }.mapIndexed { index, (filterId, stream) ->
-        PlayerControlSourceItem(
-            index = index,
-            filterId = filterId,
-            label = stream.streamLabel,
-            subtitle = stream.streamSubtitle.orEmpty(),
-            addonName = stream.addonName,
-            addonLogo = stream.addonLogo.orEmpty(),
-            showAddonLogo = showAddonLogo,
-            isCurrent = false,
-            isEnabled = stream.isSelectableForPlayback(canResolveDebrid),
-            badges = stream.badges.map {
-                PlayerControlSourceBadgeItem(
-                    name = it.name,
-                    imageURL = it.imageURL,
-                    tagColor = it.tagColor,
-                    tagStyle = it.tagStyle,
-                    borderColor = it.borderColor,
-                )
-            },
-            formattedSize = if (showFileSizeBadges) formatStreamVideoSize(stream.behaviorHints.videoSize) else "",
-            badgePlacement = badgePlacement,
-        )
+    val gbLabel = stringResource(Res.string.unit_bytes_gb)
+    val mbLabel = stringResource(Res.string.unit_bytes_mb)
+    val sizeTemplate = stringResource(Res.string.streams_size, "{size}")
+    return remember(
+        episodeStreamsRepoState.groups,
+        canResolveDebrid,
+        showFileSizeBadges,
+        showAddonLogo,
+        badgePlacement,
+        gbLabel,
+        mbLabel,
+        sizeTemplate,
+    ) {
+        episodeStreamsRepoState.groups.flatMap { group ->
+            group.streams.map { stream -> group.addonId to stream }
+        }.mapIndexed { index, (filterId, stream) ->
+            PlayerControlSourceItem(
+                index = index,
+                filterId = filterId,
+                label = stream.streamLabel,
+                subtitle = stream.streamSubtitle.orEmpty(),
+                addonName = stream.addonName,
+                addonLogo = stream.addonLogo.orEmpty(),
+                showAddonLogo = showAddonLogo,
+                isCurrent = false,
+                isEnabled = stream.isSelectableForPlayback(canResolveDebrid),
+                badges = stream.badges.map {
+                    PlayerControlSourceBadgeItem(
+                        name = it.name,
+                        imageURL = it.imageURL,
+                        tagColor = it.tagColor,
+                        tagStyle = it.tagStyle,
+                        borderColor = it.borderColor,
+                    )
+                },
+                formattedSize = if (showFileSizeBadges) {
+                    formatStreamVideoSizeText(stream.behaviorHints.videoSize, gbLabel, mbLabel, sizeTemplate)
+                } else {
+                    ""
+                },
+                badgePlacement = badgePlacement,
+            )
+        }
     }
 }
 
-@Composable
-private fun formatStreamVideoSize(bytes: Long?): String {
+private fun formatStreamVideoSizeText(
+    bytes: Long?,
+    gbLabel: String,
+    mbLabel: String,
+    sizeTemplate: String,
+): String {
     if (bytes == null || bytes <= 0L) return ""
     val gib = bytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
     val sizeLabel = if (gib >= 1.0) {
         val roundedGiB = kotlin.math.round(gib * 10.0) / 10.0
-        "$roundedGiB ${stringResource(Res.string.unit_bytes_gb)}"
+        "$roundedGiB $gbLabel"
     } else {
         val mib = bytes.toDouble() / (1024.0 * 1024.0)
-        "${kotlin.math.round(mib).toInt()} ${stringResource(Res.string.unit_bytes_mb)}"
+        "${kotlin.math.round(mib).toInt()} $mbLabel"
     }
-    return stringResource(Res.string.streams_size, sizeLabel)
+    return sizeTemplate.replace("{size}", sizeLabel)
 }
 
 private fun PlayerScreenRuntime.isCurrentPlayerControlStream(stream: StreamItem): Boolean {
@@ -1777,18 +1861,52 @@ private fun PlayerScreenRuntime.isCurrentPlayerControlStream(stream: StreamItem)
 }
 
 @Composable
-private fun PlayerScreenRuntime.buildPlayerControlAddonSubtitleItems(): List<PlayerControlAddonSubtitleItem> =
-    visibleAddonSubtitles.mapIndexed { index, subtitle ->
-        PlayerControlAddonSubtitleItem(
-            index = index,
-            id = subtitle.id,
-            display = subtitle.display,
-            language = subtitle.language,
-            languageLabel = languageLabelForCode(subtitle.language),
-            addonName = subtitle.addonName.orEmpty(),
-            isSelected = subtitle.id == selectedAddonSubtitleId || subtitle.url == selectedAddonSubtitleId,
-        )
+private fun PlayerScreenRuntime.buildPlayerControlAddonSubtitleItems(): List<PlayerControlAddonSubtitleItem> {
+    val distinctLanguages = remember(visibleAddonSubtitles) {
+        visibleAddonSubtitles.mapTo(LinkedHashSet()) { it.language }.toList()
     }
+    val languageLabels = HashMap<String, String>(distinctLanguages.size * 2)
+    for (lang in distinctLanguages) {
+        languageLabels[lang] = languageLabelForCode(lang)
+    }
+    return remember(visibleAddonSubtitles, selectedAddonSubtitleId, languageLabels) {
+        visibleAddonSubtitles.mapIndexed { index, subtitle ->
+            PlayerControlAddonSubtitleItem(
+                index = index,
+                id = subtitle.id,
+                display = subtitle.display,
+                language = subtitle.language,
+                languageLabel = languageLabels[subtitle.language].orEmpty(),
+                addonName = subtitle.addonName.orEmpty(),
+                isSelected = subtitle.id == selectedAddonSubtitleId || subtitle.url == selectedAddonSubtitleId,
+            )
+        }
+    }
+}
+
+private data class DesktopPlayerThemeCssPalette(
+    val accentColor: String,
+    val accentGradientColors: List<String>,
+    val accentStrongColor: String,
+    val onAccentColor: String,
+    val focusColor: String,
+    val selectedSurfaceColor: String,
+    val selectedSurfaceHoverColor: String,
+    val selectedRingColor: String,
+    val timelineFillColor: String,
+    val timelineTrackColor: String,
+    val bufferingColor: String,
+    val bufferingTrackColor: String,
+    val controlForegroundColor: String,
+    val surfaceElevatedColor: String,
+    val surfaceCardColor: String,
+    val surfacePopoverColor: String,
+    val textPrimaryColor: String,
+    val textSecondaryColor: String,
+    val textMutedColor: String,
+    val borderDefaultColor: String,
+    val dangerColor: String,
+)
 
 private data class PlayerControlSubtitleSelection(
     val languages: List<PlayerControlSubtitleLanguageItem>,
@@ -1814,96 +1932,157 @@ private fun PlayerScreenRuntime.buildPlayerControlSubtitleSelection(): PlayerCon
     val selectedAddon = selectedAddonSubtitle
     val syncState = autoSync?.takeIf { it.url == selectedAddon?.url }?.state
     val syncStateLabel = syncState?.let { stringResource(autoSyncStatusLabel(it)) }.orEmpty()
-    var selectedLanguageKey = "__off__"
-    var selectedOptionId = ""
-    if (selectedAddon != null || selectedSubtitleIndex != -1) {
-        selectedLanguageKey = selectedSubtitleLanguageKey(
-            subtitleTracks = subtitleTracks,
-            selectedSubtitleIndex = selectedSubtitleIndex,
-            selectedAddonSubtitle = selectedAddon,
-        )
-        selectedOptionId = selectedSubtitleOptionId(
-            subtitleTracks = subtitleTracks,
-            selectedSubtitleIndex = selectedSubtitleIndex,
-            selectedAddonSubtitle = selectedAddon,
-        ).orEmpty()
-    }
     val preferredLanguages = preferredSubtitleTargetsForSettings(playerSettingsUiState)
-    val languageItems = buildSubtitleLanguageItems(
-        subtitleTracks = subtitleTracks,
-        addonSubtitles = visibleAddonSubtitles,
-        preferredLanguages = preferredLanguages,
-        showOnlyPreferredLanguages = subtitleStyle.showOnlyPreferredLanguages && preferredLanguages.isNotEmpty(),
-        selectedLanguageKey = selectedLanguageKey,
-    )
+    val showOnlyPreferred = subtitleStyle.showOnlyPreferredLanguages && preferredLanguages.isNotEmpty()
+
+    val (selectedLanguageKey, selectedOptionId, languageItems) = remember(
+        subtitleTracks,
+        visibleAddonSubtitles,
+        selectedSubtitleIndex,
+        selectedAddon,
+        preferredLanguages,
+        showOnlyPreferred,
+    ) {
+        var langKey = "__off__"
+        var optId = ""
+        if (selectedAddon != null || selectedSubtitleIndex != -1) {
+            langKey = selectedSubtitleLanguageKey(
+                subtitleTracks = subtitleTracks,
+                selectedSubtitleIndex = selectedSubtitleIndex,
+                selectedAddonSubtitle = selectedAddon,
+            )
+            optId = selectedSubtitleOptionId(
+                subtitleTracks = subtitleTracks,
+                selectedSubtitleIndex = selectedSubtitleIndex,
+                selectedAddonSubtitle = selectedAddon,
+            ).orEmpty()
+        }
+        val langItems = buildSubtitleLanguageItems(
+            subtitleTracks = subtitleTracks,
+            addonSubtitles = visibleAddonSubtitles,
+            preferredLanguages = preferredLanguages,
+            showOnlyPreferredLanguages = showOnlyPreferred,
+            selectedLanguageKey = langKey,
+        )
+        Triple(langKey, optId, langItems)
+    }
+
     val noneLabel = stringResource(Res.string.compose_player_none)
     val unknownLabel = stringResource(Res.string.subtitle_language_unknown)
     val builtInLabel = stringResource(Res.string.compose_player_built_in)
     val addonLabel = stringResource(Res.string.addon_title)
     val forcedLabel = stringResource(Res.string.settings_playback_option_forced)
-    val languages = languageItems.map { item ->
-        PlayerControlSubtitleLanguageItem(
-            key = item.key,
-            label = when (item.key) {
-                SubtitleOffLanguageKey -> noneLabel
-                SubtitleUnknownLanguageKey -> unknownLabel
-                else -> languageLabelForCode(item.key)
-            },
-            count = item.count,
-            isSelected = item.key == selectedLanguageKey,
-        )
-    }
-    val options = languageItems.flatMap { language ->
-        buildSubtitleSelectionOptions(
-            languageKey = language.key,
-            subtitleTracks = subtitleTracks,
-            addonSubtitles = visibleAddonSubtitles,
-        ).map { option ->
-            when (option) {
-                is SubtitleSelectionOption.BuiltIn -> PlayerControlSubtitleOptionItem(
-                    id = option.id,
-                    languageKey = language.key,
-                    kind = "builtIn",
-                    index = option.track.index,
-                    sourceLabel = builtInLabel,
-                    title = localizedTrackDisplayName(
-                        option.track.label,
-                        option.track.language,
-                        option.track.index,
-                    ),
-                    metadata = forcedLabel.takeIf { option.track.isForced }.orEmpty(),
-                    formatBadge = option.track.formatBadge?.label.orEmpty(),
-                    isSelected = option.id == selectedOptionId,
-                )
 
-                is SubtitleSelectionOption.Addon -> {
-                    val title = option.subtitle.title ?: languageLabelForCode(option.subtitle.language)
-                    PlayerControlSubtitleOptionItem(
-                        id = option.id,
-                        languageKey = language.key,
-                        kind = "addon",
-                        index = visibleAddonSubtitles.indexOf(option.subtitle).coerceAtLeast(0),
-                        sourceLabel = option.subtitle.addonName ?: addonLabel,
-                        title = title,
-                        metadata = (option.subtitle.label ?: option.subtitle.display).takeIf {
-                            it.isNotBlank() && it != title
-                        }.orEmpty(),
-                        formatBadge = option.subtitle.formatBadge?.label.orEmpty(),
-                        isSelected = option.id == selectedOptionId,
-                        isAutoSynced = option.id == selectedOptionId && syncState == AutoSyncState.SYNCED,
-                    )
+    val distinctOptionLangCodes = remember(languageItems, visibleAddonSubtitles) {
+        buildList {
+            val seen = HashSet<String>()
+            languageItems.forEach { item ->
+                if (item.key != SubtitleOffLanguageKey && item.key != SubtitleUnknownLanguageKey && seen.add(item.key)) {
+                    add(item.key)
+                }
+            }
+            visibleAddonSubtitles.forEach { sub ->
+                if (seen.add(sub.language)) {
+                    add(sub.language)
                 }
             }
         }
     }
-    return PlayerControlSubtitleSelection(
-        languages = languages,
-        options = options,
-        selectedLanguageKey = selectedLanguageKey,
-        selectedOptionId = selectedOptionId,
-        syncState = syncState?.name?.lowercase().orEmpty(),
-        syncStateLabel = syncStateLabel,
-    )
+    val languageLabels = HashMap<String, String>(distinctOptionLangCodes.size * 2)
+    for (code in distinctOptionLangCodes) {
+        languageLabels[code] = languageLabelForCode(code)
+    }
+    val builtInTrackLabels = HashMap<Int, String>(subtitleTracks.size * 2)
+    for (track in subtitleTracks) {
+        builtInTrackLabels[track.index] = localizedTrackDisplayName(
+            track.label,
+            track.language,
+            track.index,
+        )
+    }
+
+    return remember(
+        languageItems,
+        subtitleTracks,
+        visibleAddonSubtitles,
+        selectedLanguageKey,
+        selectedOptionId,
+        syncState,
+        syncStateLabel,
+        noneLabel,
+        unknownLabel,
+        builtInLabel,
+        addonLabel,
+        forcedLabel,
+        languageLabels,
+        builtInTrackLabels,
+    ) {
+        val languages = languageItems.map { item ->
+            PlayerControlSubtitleLanguageItem(
+                key = item.key,
+                label = when (item.key) {
+                    SubtitleOffLanguageKey -> noneLabel
+                    SubtitleUnknownLanguageKey -> unknownLabel
+                    else -> languageLabels[item.key].orEmpty()
+                },
+                count = item.count,
+                isSelected = item.key == selectedLanguageKey,
+            )
+        }
+        val addonIndexByItem = HashMap<AddonSubtitle, Int>(visibleAddonSubtitles.size * 2)
+        visibleAddonSubtitles.forEachIndexed { idx, sub ->
+            if (!addonIndexByItem.containsKey(sub)) {
+                addonIndexByItem[sub] = idx
+            }
+        }
+        val options = languageItems.flatMap { language ->
+            buildSubtitleSelectionOptions(
+                languageKey = language.key,
+                subtitleTracks = subtitleTracks,
+                addonSubtitles = visibleAddonSubtitles,
+            ).map { option ->
+                when (option) {
+                    is SubtitleSelectionOption.BuiltIn -> PlayerControlSubtitleOptionItem(
+                        id = option.id,
+                        languageKey = language.key,
+                        kind = "builtIn",
+                        index = option.track.index,
+                        sourceLabel = builtInLabel,
+                        title = builtInTrackLabels[option.track.index].orEmpty(),
+                        metadata = forcedLabel.takeIf { option.track.isForced }.orEmpty(),
+                        formatBadge = option.track.formatBadge?.label.orEmpty(),
+                        isSelected = option.id == selectedOptionId,
+                    )
+
+                    is SubtitleSelectionOption.Addon -> {
+                        val title = option.subtitle.title ?: languageLabels[option.subtitle.language].orEmpty()
+                        PlayerControlSubtitleOptionItem(
+                            id = option.id,
+                            languageKey = language.key,
+                            kind = "addon",
+                            index = addonIndexByItem[option.subtitle] ?: 0,
+                            sourceLabel = option.subtitle.addonName ?: addonLabel,
+                            title = title,
+                            metadata = (option.subtitle.label ?: option.subtitle.display).takeIf {
+                                it.isNotBlank() && it != title
+                            }.orEmpty(),
+                            formatBadge = option.subtitle.formatBadge?.label.orEmpty(),
+                            isSelected = option.id == selectedOptionId,
+                            isAutoSynced = option.id == selectedOptionId && syncState == AutoSyncState.SYNCED,
+                        )
+                    }
+                }
+            }
+        }
+        PlayerControlSubtitleSelection(
+            languages = languages,
+            options = options,
+            selectedLanguageKey = selectedLanguageKey,
+            selectedOptionId = selectedOptionId,
+            syncState = syncState?.name?.lowercase().orEmpty(),
+            syncStateLabel = syncStateLabel,
+        )
+    }
 }
 
 private fun PlayerScreenRuntime.buildPlayerControlSubtitleCueItems(): List<PlayerControlSubtitleCueItem> =
@@ -1932,73 +2111,95 @@ private fun formatPlayerControlsCueTimestamp(timeMs: Long): String {
 
 @Composable
 private fun PlayerScreenRuntime.buildPlayerControlEpisodeItems(): List<PlayerControlEpisodeItem> {
-    if (playerMetaVideos.isEmpty()) return emptyList()
-    val items = mutableListOf<PlayerControlEpisodeItem>()
-    // byVideoId is a computed property that regroups every progress entry, so read it once.
-    val progressByVideoId = watchProgressUiState.byVideoId
-    for ((index, video) in playerMetaVideos.withIndex()) {
-        if (video.season == null && video.episode == null) continue
-        val episodeVideoId = buildPlaybackVideoId(
-            parentMetaId = parentMetaId,
-            seasonNumber = video.season,
-            episodeNumber = video.episode,
-            fallbackVideoId = video.id,
-        )
-        val isWatched = progressByVideoId[episodeVideoId]?.isEffectivelyCompleted == true ||
-            WatchingState.isEpisodeWatched(
-                watchedKeys = watchedUiState.watchedKeys,
-                metaType = parentMetaType,
-                metaId = parentMetaId,
-                episode = video,
+    val fullCodeTemplate = stringResource(Res.string.compose_player_episode_code_full, 918273, 827364)
+    val epOnlyCodeTemplate = stringResource(Res.string.compose_player_episode_code_episode_only, 918273)
+    return remember(
+        playerMetaVideos,
+        watchProgressUiState,
+        watchedUiState.watchedKeys,
+        parentMetaId,
+        parentMetaType,
+        activeSeasonNumber,
+        activeEpisodeNumber,
+        fullCodeTemplate,
+        epOnlyCodeTemplate,
+    ) {
+        if (playerMetaVideos.isEmpty()) return@remember emptyList()
+        val items = mutableListOf<PlayerControlEpisodeItem>()
+        // byVideoId is a computed property that regroups every progress entry, so read it once.
+        val progressByVideoId = watchProgressUiState.byVideoId
+        for ((index, video) in playerMetaVideos.withIndex()) {
+            if (video.season == null && video.episode == null) continue
+            val episodeVideoId = buildPlaybackVideoId(
+                parentMetaId = parentMetaId,
+                seasonNumber = video.season,
+                episodeNumber = video.episode,
+                fallbackVideoId = video.id,
             )
-        items.add(
-            PlayerControlEpisodeItem(
-                index = index,
-                id = video.id,
-                title = video.title,
-                code = video.playerControlsEpisodeCode(),
-                overview = video.overview.orEmpty(),
-                thumbnail = video.thumbnail.orEmpty(),
-                released = video.released
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let(::formatReleaseDateForDisplay)
-                    .orEmpty(),
-                season = video.season?.coerceAtLeast(0) ?: 0,
-                episode = video.episode ?: 0,
-                isCurrent = video.season == activeSeasonNumber && video.episode == activeEpisodeNumber,
-                isWatched = isWatched,
-            ),
-        )
+            val isWatched = progressByVideoId[episodeVideoId]?.isEffectivelyCompleted == true ||
+                WatchingState.isEpisodeWatched(
+                    watchedKeys = watchedUiState.watchedKeys,
+                    metaType = parentMetaType,
+                    metaId = parentMetaId,
+                    episode = video,
+                )
+            val epCode = when {
+                video.season != null && video.episode != null -> fullCodeTemplate
+                    .replace("918273", video.season.toString())
+                    .replace("827364", video.episode.toString())
+                video.episode != null -> epOnlyCodeTemplate
+                    .replace("918273", video.episode.toString())
+                else -> ""
+            }
+            items.add(
+                PlayerControlEpisodeItem(
+                    index = index,
+                    id = video.id,
+                    title = video.title,
+                    code = epCode,
+                    overview = video.overview.orEmpty(),
+                    thumbnail = video.thumbnail.orEmpty(),
+                    released = video.released
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let(::formatReleaseDateForDisplay)
+                        .orEmpty(),
+                    season = video.season?.coerceAtLeast(0) ?: 0,
+                    episode = video.episode ?: 0,
+                    isCurrent = video.season == activeSeasonNumber && video.episode == activeEpisodeNumber,
+                    isWatched = isWatched,
+                ),
+            )
+        }
+        items
     }
-    return items
 }
 
 @Composable
 private fun PlayerScreenRuntime.buildPlayerControlSeasonItems(
     episodes: List<PlayerControlEpisodeItem>,
 ): List<PlayerControlSeasonItem> {
-    val availableSeasons = episodes
-        .map { it.season }
-        .distinct()
-        .let { seasons ->
-            seasons.filter { it > 0 }.sorted() + seasons.filter { it == 0 }
-        }
-    val items = mutableListOf<PlayerControlSeasonItem>()
-    for (season in availableSeasons) {
-        val label = if (season == 0) {
-            stringResource(Res.string.episodes_specials)
-        } else {
-            stringResource(Res.string.episodes_season, season)
-        }
-        items.add(
+    val specialsLabel = stringResource(Res.string.episodes_specials)
+    val seasonTemplate = stringResource(Res.string.episodes_season, 918273)
+    return remember(episodes, activeSeasonNumber, specialsLabel, seasonTemplate) {
+        val availableSeasons = episodes
+            .map { it.season }
+            .distinct()
+            .let { seasons ->
+                seasons.filter { it > 0 }.sorted() + seasons.filter { it == 0 }
+            }
+        availableSeasons.map { season ->
+            val label = if (season == 0) {
+                specialsLabel
+            } else {
+                seasonTemplate.replace("918273", season.toString())
+            }
             PlayerControlSeasonItem(
                 season = season,
                 label = label,
                 isSelected = activeSeasonNumber == season,
-            ),
-        )
+            )
+        }
     }
-    return items
 }
 
 @Composable

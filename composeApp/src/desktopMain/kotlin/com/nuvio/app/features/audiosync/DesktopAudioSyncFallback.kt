@@ -15,9 +15,10 @@ internal fun createDesktopAudioSyncFallback(
     sourceUrl: String,
     sourceHeaders: Map<String, String>,
     getSubtitleHeaders: (String) -> Map<String, String>,
+    forceEnable: Boolean = false,
 ): AutoSyncMpvAudioFallback? {
     ensureAudioSyncInitialized()
-    if (!AudioSyncSettings.fallbackEnabled.value) return null
+    if (!forceEnable && !AudioSyncSettings.fallbackEnabled.value) return null
     val host = object : MpvSpotAudioSyncHost {
         override fun positionMs(): Long = controller.snapshot().positionMs
 
@@ -44,6 +45,46 @@ internal fun createDesktopAudioSyncFallback(
         host = host,
         reader = LibmpvSpotReader,
         recognizers = DesktopAudioSyncRecognizers,
+        sourceUrl = sourceUrl,
+        sourceHeaders = sourceHeaders,
+        getSubtitleHeaders = getSubtitleHeaders,
+        log = { message -> audioSyncLog.d { audioSyncUrl.replace(message, "<url>") } },
+        forceEnabled = forceEnable,
+    )
+}
+
+internal fun createDesktopInstantAudioSyncFallback(
+    scope: CoroutineScope,
+    controller: NativePlayerController,
+    sourceUrl: String,
+    sourceHeaders: Map<String, String>,
+    getSubtitleHeaders: (String) -> Map<String, String>,
+): AutoSyncMpvAudioFallback {
+    ensureAudioSyncInitialized()
+    val host = object : MpvSpotAudioSyncHost {
+        override fun positionMs(): Long = controller.snapshot().positionMs
+
+        override fun durationMs(): Long = controller.snapshot().durationMs
+
+        override fun isPlaying(): Boolean = controller.snapshot().isPlaying
+
+        override fun selectedAudioLanguage(): String? =
+            controller.getAudioTracks().firstOrNull { it.isSelected }?.language?.takeIf { it.isNotBlank() }
+
+        override fun replaceSubtitle(replacedUrl: String, path: String) {
+            controller.setSubtitleUri(path)
+        }
+
+        override fun setSubtitleDelayMs(delayMs: Int) {
+            controller.setSubtitleDelayMs(delayMs)
+        }
+
+        override suspend fun writeSubtitleFile(fileName: String, stalePrefix: String, content: String): String? =
+            DesktopAutoSyncMpvPlatform.writeSubtitleFile(fileName, stalePrefix, content)
+    }
+    return DesktopInstantAudioSync(
+        scope = scope,
+        host = host,
         sourceUrl = sourceUrl,
         sourceHeaders = sourceHeaders,
         getSubtitleHeaders = getSubtitleHeaders,

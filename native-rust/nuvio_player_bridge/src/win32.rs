@@ -325,6 +325,7 @@ pub struct PixelFormatDescriptor {
 #[link(name = "user32")]
 extern "system" {
     pub fn IsWindow(hWnd: Hwnd) -> i32;
+    pub fn IsWindowVisible(hWnd: Hwnd) -> i32;
     pub fn IsIconic(hWnd: Hwnd) -> i32;
     pub fn IsZoomed(hWnd: Hwnd) -> i32;
     pub fn ShowWindow(hWnd: Hwnd, nCmdShow: c_int) -> i32;
@@ -439,6 +440,87 @@ pub unsafe fn lower_current_thread_priority() -> bool {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0
 }
 
+type AvSetMmThreadCharacteristicsWFn = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
+type AvSetMmThreadPriorityFn = unsafe extern "system" fn(*mut c_void, i32) -> i32;
+type AvRevertMmThreadCharacteristicsFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+const AVRT_PRIORITY_NORMAL: i32 = 0;
+
+pub unsafe fn register_mmcss_playback_thread() -> *mut c_void {
+    static AV_SET_CHARS: OnceLock<Option<AvSetMmThreadCharacteristicsWFn>> = OnceLock::new();
+    static AV_SET_PRIO: OnceLock<Option<AvSetMmThreadPriorityFn>> = OnceLock::new();
+
+    let set_chars = AV_SET_CHARS.get_or_init(|| {
+        let m = LoadLibraryA(b"avrt.dll\0".as_ptr());
+        if m.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(m, b"AvSetMmThreadCharacteristicsW\0".as_ptr());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*const c_void, AvSetMmThreadCharacteristicsWFn>(p))
+        }
+    });
+    let set_prio = AV_SET_PRIO.get_or_init(|| {
+        let m = LoadLibraryA(b"avrt.dll\0".as_ptr());
+        if m.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(m, b"AvSetMmThreadPriority\0".as_ptr());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*const c_void, AvSetMmThreadPriorityFn>(p))
+        }
+    });
+
+    let Some(func) = set_chars else {
+        return ptr::null_mut();
+    };
+    let task_name: [u16; 9] = [
+        b'P' as u16,
+        b'l' as u16,
+        b'a' as u16,
+        b'y' as u16,
+        b'b' as u16,
+        b'a' as u16,
+        b'c' as u16,
+        b'k' as u16,
+        0,
+    ];
+    let mut task_index: u32 = 0;
+    let handle = func(task_name.as_ptr(), &mut task_index);
+    if !handle.is_null() {
+        if let Some(prio_fn) = set_prio {
+            let _ = prio_fn(handle, AVRT_PRIORITY_NORMAL);
+        }
+    }
+    handle
+}
+
+pub unsafe fn revert_mmcss_thread(handle: *mut c_void) {
+    if handle.is_null() {
+        return;
+    }
+    static AV_REVERT: OnceLock<Option<AvRevertMmThreadCharacteristicsFn>> = OnceLock::new();
+    let revert = AV_REVERT.get_or_init(|| {
+        let m = LoadLibraryA(b"avrt.dll\0".as_ptr());
+        if m.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(m, b"AvRevertMmThreadCharacteristics\0".as_ptr());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*const c_void, AvRevertMmThreadCharacteristicsFn>(p))
+        }
+    });
+    if let Some(func) = revert {
+        let _ = func(handle);
+    }
+}
+
 type GetStockObjectFn = unsafe extern "system" fn(c_int) -> *mut c_void;
 type StretchDIBitsFn = unsafe extern "system" fn(
     Hdc,
@@ -461,6 +543,60 @@ type SetPixelFormatFn = unsafe extern "system" fn(Hdc, c_int, *const PixelFormat
 type DwmSetWindowAttributeFn =
     unsafe extern "system" fn(Hwnd, u32, *const c_void, u32) -> i32;
 type DwmExtendFrameIntoClientAreaFn = unsafe extern "system" fn(Hwnd, *const Margins) -> i32;
+
+#[repr(C, packed(1))]
+#[derive(Copy, Clone, Default)]
+struct UnsignedRatio {
+    ui_numerator: u32,
+    ui_denominator: u32,
+}
+
+#[repr(C, packed(1))]
+#[derive(Copy, Clone, Default)]
+struct DwmTimingInfo {
+    cb_size: u32,
+    rate_refresh: UnsignedRatio,
+    qpc_refresh_period: u64,
+    rate_compose: UnsignedRatio,
+    qpc_vblank: u64,
+    c_refresh: u64,
+    c_dx_refresh: u32,
+    qpc_compose: u64,
+    c_frame: u64,
+    c_dx_present: u32,
+    c_refresh_frame: u64,
+    c_frame_submitted: u64,
+    c_dx_present_submitted: u32,
+    c_frame_confirmed: u64,
+    c_dx_present_confirmed: u32,
+    c_refresh_confirmed: u64,
+    c_dx_refresh_confirmed: u32,
+    c_frames_late: u64,
+    c_frames_outstanding: u32,
+    c_frame_displayed: u64,
+    qpc_frame_displayed: u64,
+    c_refresh_frame_displayed: u64,
+    c_frame_complete: u64,
+    qpc_frame_complete: u64,
+    c_frame_pending: u64,
+    qpc_frame_pending: u64,
+    c_frames_displayed: u64,
+    c_frames_complete: u64,
+    c_frames_pending: u64,
+    c_frames_available: u64,
+    c_frames_dropped: u64,
+    c_frames_missed: u64,
+    c_refresh_next_displayed: u64,
+    c_refresh_next_presented: u64,
+    c_refreshes_displayed: u64,
+    c_refreshes_presented: u64,
+    c_refresh_started: u64,
+    c_pixels_received: u64,
+    c_pixels_drawn: u64,
+    c_buffers_empty: u64,
+}
+
+type DwmGetCompositionTimingInfoFn = unsafe extern "system" fn(Hwnd, *mut DwmTimingInfo) -> i32;
 type SetProcessWorkingSetSizeExFn =
     unsafe extern "system" fn(Handle, usize, usize, u32) -> i32;
 type EmptyWorkingSetFn = unsafe extern "system" fn(Handle) -> i32;
@@ -669,6 +805,40 @@ unsafe fn DwmExtendFrameIntoClientArea(hwnd: Hwnd, p_mar_inset: *const Margins) 
     match f {
         Some(func) => func(hwnd, p_mar_inset),
         None => -1,
+    }
+}
+
+pub unsafe fn query_dwm_refresh_rate_hz() -> Option<f64> {
+    static FN: OnceLock<Option<DwmGetCompositionTimingInfoFn>> = OnceLock::new();
+    let func = (*FN.get_or_init(|| {
+        let m = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
+        if m.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(m, b"DwmGetCompositionTimingInfo\0".as_ptr());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*const c_void, DwmGetCompositionTimingInfoFn>(p))
+        }
+    }))?;
+    let mut info = DwmTimingInfo {
+        cb_size: std::mem::size_of::<DwmTimingInfo>() as u32,
+        ..Default::default()
+    };
+    let hr = func(ptr::null_mut(), &mut info);
+    if hr != 0 {
+        return None;
+    }
+    let rate = info.rate_refresh;
+    if rate.ui_denominator == 0 {
+        return None;
+    }
+    let hz = rate.ui_numerator as f64 / rate.ui_denominator as f64;
+    if hz.is_finite() && (24.0..=480.0).contains(&hz) {
+        Some(hz)
+    } else {
+        None
     }
 }
 
@@ -1398,5 +1568,18 @@ pub fn set_display_sleep_inhibited(inhibited: bool) -> bool {
         true
     } else {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dwm_timing_info_layout_matches_windows_abi_and_queries_safely() {
+        assert_eq!(std::mem::size_of::<DwmTimingInfo>(), 292);
+        if let Some(hz) = unsafe { query_dwm_refresh_rate_hz() } {
+            assert!((24.0..=480.0).contains(&hz), "unexpected refresh rate {hz}");
+        }
     }
 }

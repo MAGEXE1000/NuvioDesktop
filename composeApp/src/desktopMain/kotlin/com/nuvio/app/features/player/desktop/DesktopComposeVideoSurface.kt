@@ -11,6 +11,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -40,6 +41,7 @@ import org.jetbrains.skia.ColorSpace
 import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.ContentChangeMode
 import org.jetbrains.skia.DirectContext
+import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageInfo
 import org.jetbrains.skia.Rect
 import org.jetbrains.skia.SamplingMode
@@ -50,7 +52,7 @@ import kotlin.math.roundToInt
 
 private const val MinComposeVideoSide = 16
 private const val MaxComposeVideoSide = 4096
-private const val BoundedSkiaResourceCacheBytes = 96L * 1024L * 1024L
+private const val BoundedSkiaResourceCacheBytes = 192L * 1024L * 1024L
 private const val MaxRecycledVideoSlots = 2
 private const val ZeroCopySlotCount = 3
 private const val DxgiFormatR8G8B8A8Unorm = 28
@@ -65,6 +67,78 @@ private val ZeroCopyDeferredReleaseExecutor = Executors.newSingleThreadScheduled
 internal object DesktopComposeVideoSurfaceDiagnostics {
     @Volatile
     var onFrameDrawn: ((seq: Long, zeroCopy: Boolean) -> Unit)? = null
+}
+
+internal data class DesktopFramePacingSnapshot(
+    val presentedFps: Double = 0.0,
+    val p95IntervalMs: Double = 0.0,
+    val zeroCopyActive: Boolean = false,
+    val sampleCount: Int = 0,
+)
+
+internal object DesktopFramePacingTracker {
+    private const val WindowSize = 64
+    private val intervalsNs = LongArray(WindowSize)
+    private var writeIdx = 0
+    private var filledCount = 0
+    private var lastSeq = -1L
+    private var lastDrawNanos = 0L
+    private var lastZeroCopy = false
+
+    @Synchronized
+    fun reset() {
+        writeIdx = 0
+        filledCount = 0
+        lastSeq = -1L
+        lastDrawNanos = 0L
+        lastZeroCopy = false
+    }
+
+    @Synchronized
+    fun recordFrame(seq: Long, zeroCopy: Boolean, nowNanos: Long = System.nanoTime()) {
+        if (seq <= 0L || seq == lastSeq) return
+        val prevNanos = lastDrawNanos
+        lastSeq = seq
+        lastDrawNanos = nowNanos
+        lastZeroCopy = zeroCopy
+        if (prevNanos > 0L) {
+            val deltaNs = nowNanos - prevNanos
+            // Ignore long pauses/seeks (> 2s) or sub-0.5ms synthetic bursts so pacing stats reflect active playback.
+            if (deltaNs in 500_000L..2_000_000_000L) {
+                intervalsNs[writeIdx] = deltaNs
+                writeIdx = (writeIdx + 1) % WindowSize
+                if (filledCount < WindowSize) {
+                    filledCount++
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    fun snapshot(): DesktopFramePacingSnapshot {
+        val count = filledCount
+        if (count == 0) {
+            return DesktopFramePacingSnapshot(zeroCopyActive = lastZeroCopy, sampleCount = 0)
+        }
+        val sorted = LongArray(count)
+        var sumNs = 0L
+        for (i in 0 until count) {
+            val v = intervalsNs[i]
+            sorted[i] = v
+            sumNs += v
+        }
+        sorted.sort()
+        val avgNs = sumNs.toDouble() / count.toDouble()
+        val fps = if (avgNs > 0.0) 1_000_000_000.0 / avgNs else 0.0
+        val p95Idx = ((count - 1) * 95) / 100
+        val p95Ms = sorted[p95Idx].toDouble() / 1_000_000.0
+        return DesktopFramePacingSnapshot(
+            presentedFps = fps,
+            p95IntervalMs = p95Ms,
+            zeroCopyActive = lastZeroCopy,
+            sampleCount = count,
+        )
+    }
 }
 
 private class ComposeVideoFrameSlot private constructor(
@@ -132,8 +206,15 @@ private class ZeroCopySlotEntry(
     val renderTarget: BackendRenderTarget,
     val surface: Surface,
     var lastObservedSeq: Long = -1L,
+    var cachedSnapshot: Image? = null,
 ) {
     fun closeSkiaObjects() {
+        runCatching {
+            cachedSnapshot?.let { img ->
+                cachedSnapshot = null
+                if (!img.isClosed) img.close()
+            }
+        }
         runCatching {
             if (!surface.isClosed) surface.close()
         }
@@ -162,11 +243,11 @@ private class ZeroCopyD3d12SurfaceCache {
     private val slots = arrayOfNulls<ZeroCopySlotEntry>(ZeroCopySlotCount)
     private var lastContext: DirectContext? = null
 
-    fun acquireSurface(
+    fun acquireImage(
         directContext: DirectContext,
         d3d12DevicePtr: Long,
         frame: PublishedZeroCopyFrame,
-    ): Surface? {
+    ): Image? {
         if (d3d12DevicePtr == 0L || frame.ntHandle == 0L) return null
         val idx = frame.slotIdx
         if (idx !in 0 until ZeroCopySlotCount) return null
@@ -185,11 +266,21 @@ private class ZeroCopyD3d12SurfaceCache {
             existing.height == frame.height &&
             existing.ntHandle == frame.ntHandle
         ) {
+            val cached = existing.cachedSnapshot
+            if (existing.lastObservedSeq == frame.seq && cached != null && !cached.isClosed) {
+                return cached
+            }
+            existing.cachedSnapshot = null
+            if (cached != null && !cached.isClosed) {
+                runCatching { cached.close() }
+            }
             if (existing.lastObservedSeq != frame.seq) {
                 runCatching { existing.surface.notifyContentWillChange(ContentChangeMode.DISCARD) }
                 existing.lastObservedSeq = frame.seq
             }
-            return existing.surface
+            val fresh = runCatching { existing.surface.makeImageSnapshot() }.getOrNull()
+            existing.cachedSnapshot = fresh
+            return fresh
         }
 
         if (existing != null) {
@@ -243,6 +334,7 @@ private class ZeroCopyD3d12SurfaceCache {
             return null
         }
 
+        val initialSnapshot = runCatching { surface.makeImageSnapshot() }.getOrNull()
         slots[idx] = ZeroCopySlotEntry(
             ntHandle = frame.ntHandle,
             width = frame.width,
@@ -252,8 +344,9 @@ private class ZeroCopyD3d12SurfaceCache {
             renderTarget = rt,
             surface = surface,
             lastObservedSeq = frame.seq,
+            cachedSnapshot = initialSnapshot,
         )
-        return surface
+        return initialSnapshot
     }
 
     fun closeAll() {
@@ -382,6 +475,7 @@ internal fun DesktopComposeVideoSurface(
     controller: NativePlayerController,
     sourceKey: String,
     modifier: Modifier = Modifier,
+    onFirstFrameDrawn: (() -> Unit)? = null,
 ) {
     val frameTick = remember(controller) { mutableIntStateOf(0) }
     val latestPublished = remember(controller) { AtomicReference<PublishedVideoFrame?>(null) }
@@ -394,6 +488,8 @@ internal fun DesktopComposeVideoSurface(
     val zeroCopyCache = remember(controller) { ZeroCopyD3d12SurfaceCache() }
     val d3d12HandlesRef = remember(controller) { AtomicReference<SkikoD3d12Handles?>(null) }
     val zeroCopyInitAttempted = remember(controller) { AtomicBoolean(false) }
+    val firstFrameReported = remember(controller, sourceKey) { AtomicBoolean(false) }
+    val latestOnFirstFrameDrawn = rememberUpdatedState(onFirstFrameDrawn)
 
     fun recycleOrClose(slot: ComposeVideoFrameSlot?) {
         if (slot == null) return
@@ -406,6 +502,7 @@ internal fun DesktopComposeVideoSurface(
     }
 
     fun clearSlots() {
+        DesktopFramePacingTracker.reset()
         latestZeroCopyFrame.set(null)
         activeZeroCopyRef.set(null)
         latestPublished.getAndSet(null)?.slot?.close()
@@ -601,62 +698,50 @@ internal fun DesktopComposeVideoSurface(
                     }
                 }
 
-                val recordingContext = runCatching { nativeCanvas.recordingContext }.getOrNull()
-                val directContext = recordingContext ?: handles?.directContext?.takeIf { !it.isClosed }
-                if (directContext != null && !directContext.isClosed) {
-                    gpuHolder.ensureBoundedCache(directContext)
-
-                    val zcFrame = activeZeroCopyRef.get()
-                    if (zcFrame != null && handles != null && !handles.directContext.isClosed) {
-                        val zcSurface = zeroCopyCache.acquireSurface(
-                            directContext = handles.directContext,
-                            d3d12DevicePtr = handles.d3d12DevicePtr,
-                            frame = zcFrame,
-                        )
-                        if (zcSurface != null) {
-                            val snapshot = runCatching { zcSurface.makeImageSnapshot() }.getOrNull()
-                            if (snapshot != null) {
-                                val ok = runCatching {
-                                    try {
-                                        val dstRect = computeCenteredVideoRect(
-                                            frameW = zcFrame.width,
-                                            frameH = zcFrame.height,
-                                            canvasW = size.width,
-                                            canvasH = size.height,
-                                        )
-                                        nativeCanvas.drawImageRect(
-                                            snapshot,
-                                            Rect.makeWH(zcFrame.width.toFloat(), zcFrame.height.toFloat()),
-                                            dstRect,
-                                            SamplingMode.LINEAR,
-                                            null,
-                                            false,
-                                        )
-                                        true
-                                    } finally {
-                                        runCatching { snapshot.close() }
-                                    }
-                                }.getOrDefault(false)
-                                if (ok) {
-                                    drewOnGpuSurface = true
-                                } else {
-                                    activeZeroCopyRef.set(null)
-                                    zeroCopyCache.closeAll()
-                                    controller.disableZeroCopyCapture()
-                                }
-                            } else {
-                                activeZeroCopyRef.set(null)
-                                zeroCopyCache.closeAll()
-                                controller.disableZeroCopyCapture()
-                            }
+                val zcFrame = activeZeroCopyRef.get()
+                if (zcFrame != null && handles != null && !handles.directContext.isClosed) {
+                    gpuHolder.ensureBoundedCache(handles.directContext)
+                    val zcImage = zeroCopyCache.acquireImage(
+                        directContext = handles.directContext,
+                        d3d12DevicePtr = handles.d3d12DevicePtr,
+                        frame = zcFrame,
+                    )
+                    if (zcImage != null && !zcImage.isClosed) {
+                        val ok = runCatching {
+                            val dstRect = computeCenteredVideoRect(
+                                frameW = zcFrame.width,
+                                frameH = zcFrame.height,
+                                canvasW = size.width,
+                                canvasH = size.height,
+                            )
+                            nativeCanvas.drawImageRect(
+                                zcImage,
+                                Rect.makeWH(zcFrame.width.toFloat(), zcFrame.height.toFloat()),
+                                dstRect,
+                                SamplingMode.LINEAR,
+                                null,
+                                false,
+                            )
+                            true
+                        }.getOrDefault(false)
+                        if (ok) {
+                            drewOnGpuSurface = true
                         } else {
                             activeZeroCopyRef.set(null)
                             zeroCopyCache.closeAll()
                             controller.disableZeroCopyCapture()
                         }
+                    } else {
+                        activeZeroCopyRef.set(null)
+                        zeroCopyCache.closeAll()
+                        controller.disableZeroCopyCapture()
                     }
+                }
 
-                    if (!drewOnGpuSurface && recordingContext != null) {
+                if (!drewOnGpuSurface) {
+                    val recordingContext = runCatching { nativeCanvas.recordingContext }.getOrNull()
+                    if (recordingContext != null && !recordingContext.isClosed) {
+                        gpuHolder.ensureBoundedCache(recordingContext)
                         val slot = activeHolder.slot
                         val slotSeq = activeHolder.seq
                         if (slot != null && !slot.bitmap.isClosed) {
@@ -711,13 +796,16 @@ internal fun DesktopComposeVideoSurface(
                     filterQuality = FilterQuality.Low,
                 )
             }
-            DesktopComposeVideoSurfaceDiagnostics.onFrameDrawn?.let { hook ->
-                val zcSeq = activeZeroCopyRef.get()?.seq ?: 0L
-                if (zcSeq > 0L) {
-                    hook(zcSeq, true)
-                } else if (activeHolder.seq > 0L) {
-                    hook(activeHolder.seq, false)
-                }
+            if (firstFrameReported.compareAndSet(false, true)) {
+                latestOnFirstFrameDrawn.value?.invoke()
+            }
+            val zcSeq = activeZeroCopyRef.get()?.seq ?: 0L
+            if (zcSeq > 0L) {
+                DesktopFramePacingTracker.recordFrame(seq = zcSeq, zeroCopy = true)
+                DesktopComposeVideoSurfaceDiagnostics.onFrameDrawn?.invoke(zcSeq, true)
+            } else if (activeHolder.seq > 0L) {
+                DesktopFramePacingTracker.recordFrame(seq = activeHolder.seq, zeroCopy = false)
+                DesktopComposeVideoSurfaceDiagnostics.onFrameDrawn?.invoke(activeHolder.seq, false)
             }
         }
     }

@@ -345,4 +345,26 @@ internal object DesktopPlayerIcons {
             "M12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
         )
     }
+
+    val AutoSync: ImageVector by lazy {
+        stroked(
+            "PlayerAutoSync",
+            1.9f,
+            "M21 12a9 9 0 0 0-15.5-6.3L3 8",
+            "M3 3v5h5",
+            "M3 12a9 9 0 0 0 15.5 6.3L21 16",
+            "M16 16h5v5",
+        )
+    }
+
+    val More: ImageVector by lazy {
+        filled(
+            "PlayerMore",
+            24f,
+            PathFillType.NonZero,
+            "M5 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z",
+            "M12 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z",
+            "M19 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z",
+        )
+    }
 }

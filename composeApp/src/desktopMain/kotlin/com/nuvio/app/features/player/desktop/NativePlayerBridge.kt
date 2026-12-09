@@ -96,6 +96,14 @@ internal object NativePlayerBridge {
     external fun isEnded(handle: Long): Boolean
     external fun isPaused(handle: Long): Boolean
     external fun speed(handle: Long): Float
+    private external fun snapshotPackedNative(handle: Long, includeP2pBytes: Boolean, outValues: LongArray): Boolean
+
+    fun snapshotPacked(handle: Long, includeP2pBytes: Boolean, outValues: LongArray): Boolean =
+        if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+            runCatching { snapshotPackedNative(handle, includeP2pBytes, outValues) }.getOrDefault(false)
+        } else {
+            false
+        }
     external fun audioTracksJson(handle: Long): String
     external fun subtitleTracksJson(handle: Long): String
     external fun stringProperty(handle: Long, name: String): String

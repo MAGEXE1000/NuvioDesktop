@@ -74,6 +74,9 @@ data class SubtitleRequestExtras(
     }
 }
 
+internal const val OPEN_SUBTITLES_V3_FALLBACK_MANIFEST =
+    "https://opensubtitles-v3.strem.io/manifest.json"
+
 internal fun buildSubtitleRequestUrl(
     manifestUrl: String,
     type: String,
@@ -94,7 +97,7 @@ internal fun addonSubtitleRequests(
 ): List<SubtitleAddonRequest> {
     if (ServerItemRef.isServerId(videoId)) return emptyList()
     val requestType = canonicalSubtitleType(type)
-    return AddonRepository.uiState.value.addons.enabledAddons().mapNotNull { addon ->
+    val enabledRequests = AddonRepository.uiState.value.addons.enabledAddons().mapNotNull { addon ->
         val manifest = addon.manifest ?: return@mapNotNull null
         if (manifest.resources.none { resource ->
                 (resource.name.equals("subtitles", true) || resource.name.equals("subtitle", true)) &&
@@ -106,6 +109,18 @@ internal fun addonSubtitleRequests(
             addonName = addon.displayTitle,
         )
     }
+    val hasOpenSubtitlesV3 = enabledRequests.any { req ->
+        req.url.contains("opensubtitles-v3.strem.io", ignoreCase = true) ||
+            req.addonId.contains("opensubtitlesv3", ignoreCase = true)
+    }
+    if (!videoId.startsWith("tt", ignoreCase = true) || hasOpenSubtitlesV3) {
+        return enabledRequests
+    }
+    return enabledRequests + SubtitleAddonRequest(
+        url = buildSubtitleRequestUrl(OPEN_SUBTITLES_V3_FALLBACK_MANIFEST, requestType, videoId, extras),
+        addonId = "org.stremio.opensubtitlesv3.builtin",
+        addonName = "OpenSubtitles v3",
+    )
 }
 
 internal suspend fun loadAddonSubtitles(

@@ -58,6 +58,7 @@ internal class MpvSpotAudioSyncFallback(
     sourceHeaders: Map<String, String>,
     private val getSubtitleHeaders: (String) -> Map<String, String>,
     private val log: (String) -> Unit,
+    forceEnabled: Boolean = false,
 ) : AutoSyncMpvAudioFallback {
     private class Target(
         val url: String,
@@ -105,9 +106,11 @@ internal class MpvSpotAudioSyncFallback(
     private var unmatchedPlayedMs = 0L
     private var unmatchedReported = false
     private var lockConfirmed = false
+    @Volatile
+    private var onDemandOverride = forceEnabled
 
     init {
-        engine.enabled = AudioSyncSettings.fallbackEnabled.value
+        engine.enabled = forceEnabled || AudioSyncSettings.fallbackEnabled.value
         engine.samplingMode = spotSamplingMode()
         engine.audioLanguage = host.selectedAudioLanguage()
         engine.setSource(sourceUrl, sourceHeaders)
@@ -117,7 +120,7 @@ internal class MpvSpotAudioSyncFallback(
                 AutoSyncPreferencesRepository.preferredSubtitleAutoSyncOnStart,
             ) { audio, auto -> audio && auto }
                 .collect { enabled ->
-                    if (!enabled) {
+                    if (!enabled && !onDemandOverride) {
                         stop(restoreOriginalOnMpv = true)
                         engine.enabled = false
                     }
@@ -140,9 +143,12 @@ internal class MpvSpotAudioSyncFallback(
         appliedListener = listener
     }
 
-    override fun arm() {
+    override fun arm() = arm(onDemand = false)
+
+    override fun arm(onDemand: Boolean) {
         stop(restoreOriginalOnMpv = false)
-        if (!AudioSyncSettings.fallbackEnabled.value) return
+        onDemandOverride = onDemand
+        if (!onDemand && !AudioSyncSettings.fallbackEnabled.value) return
         engine.enabled = true
         engine.samplingMode = spotSamplingMode()
         engine.prepareRecognizer()
@@ -155,11 +161,12 @@ internal class MpvSpotAudioSyncFallback(
     }
 
     override fun disarm() {
+        onDemandOverride = false
         stop(restoreOriginalOnMpv = false)
     }
 
     override fun takeOver(url: String): Boolean {
-        if (!AudioSyncSettings.fallbackEnabled.value || !engine.enabled) {
+        if ((!onDemandOverride && !AudioSyncSettings.fallbackEnabled.value) || !engine.enabled) {
             disarm()
             return false
         }

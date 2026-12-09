@@ -28,6 +28,7 @@ internal interface AutoSyncMpvAudioFallback {
     fun setCandidates(candidates: List<AutoSyncSubtitleCandidate>) {}
     fun setAppliedListener(listener: ((subtitleUrl: String, delayMs: Int) -> Unit)?) {}
     fun arm()
+    fun arm(onDemand: Boolean) = arm()
     fun disarm()
     fun takeOver(url: String): Boolean
     /** [restoreOriginalOnMpv]: the subtitle stays on, so mpv shows the original again in place of the retimed copy. */
@@ -49,6 +50,8 @@ internal class AutoSyncMpvCoordinator(
     private val getPreferredLanguage: () -> String?,
     private val platform: AutoSyncMpvPlatform,
     private val audioFallbackFactory: (() -> AutoSyncMpvAudioFallback?)? = null,
+    private val forcedAudioFallbackFactory: (() -> AutoSyncMpvAudioFallback?)? = null,
+    private val allowAutomaticStart: Boolean = true,
     private val awaitStartupReady: (suspend () -> Unit)? = null,
 ) {
     private var job: Job? = null
@@ -100,9 +103,14 @@ internal class AutoSyncMpvCoordinator(
         AutoSyncSyncedSubtitle.clear()
     }
 
-    private fun ensureAudioFallback(): AutoSyncMpvAudioFallback? {
+    private fun ensureAudioFallback(force: Boolean = false): AutoSyncMpvAudioFallback? {
         audioFallback?.let { return it }
-        return audioFallbackFactory?.invoke()?.also { fallback ->
+        val factory = if (force) {
+            forcedAudioFallbackFactory ?: audioFallbackFactory
+        } else {
+            audioFallbackFactory
+        }
+        return factory?.invoke()?.also { fallback ->
             fallback.setContent(contentType, videoId)
             fallback.setCandidates(candidates)
             fallback.setAppliedListener(appliedListener)
@@ -115,16 +123,22 @@ internal class AutoSyncMpvCoordinator(
         candidateScope: AutoSyncCandidateScope,
         base: PlayerEngineController,
         replaceExternalSubtitle: (replacedUrl: String, path: String) -> Unit,
+        onDemand: Boolean = false,
     ) {
         cancel()
         val token = operationToken
         AutoSyncSyncedSubtitle.clear()
         base.setSubtitleUri(url)
         AutoSyncPreferencesRepository.ensureLoaded()
-        if (decideAutoSyncStart(AutoSyncPreferencesRepository.preferredSubtitleAutoSyncOnStart.value) ==
-            AutoSyncStartAction.ATTACH_ORIGINAL ||
-            !(sourceUrl.startsWith("https://", true) || sourceUrl.startsWith("http://", true))
-        ) {
+        if (!onDemand) {
+            if (!allowAutomaticStart ||
+                decideAutoSyncStart(AutoSyncPreferencesRepository.preferredSubtitleAutoSyncOnStart.value) ==
+                AutoSyncStartAction.ATTACH_ORIGINAL
+            ) {
+                return
+            }
+        }
+        if (!(sourceUrl.startsWith("https://", true) || sourceUrl.startsWith("http://", true))) {
             return
         }
 
@@ -135,8 +149,8 @@ internal class AutoSyncMpvCoordinator(
             EmbeddedSubtitleTimelineLoader.prefetch(scope, sourceUrl, sourceHeaders)
         }
 
-        val fallback = ensureAudioFallback()
-        fallback?.arm()
+        val fallback = ensureAudioFallback(force = onDemand)
+        fallback?.arm(onDemand = onDemand)
         val statusRun = AutoSyncSyncedSubtitle.start(url)
 
         job = scope.launch {
@@ -288,6 +302,15 @@ internal open class AutoSyncMpvEngineController(
 
     override fun setSubtitleUriWithRestoredAutoSync(url: String) =
         coordinator.start(url, AutoSyncCandidateScope.SELECTED_THEN_SEARCH, base, replaceExternalSubtitle)
+
+    override fun syncSubtitleOnDemand(url: String) =
+        coordinator.start(
+            url = url,
+            candidateScope = AutoSyncCandidateScope.SELECTED_THEN_SEARCH,
+            base = base,
+            replaceExternalSubtitle = replaceExternalSubtitle,
+            onDemand = true,
+        )
 
     override fun selectSubtitleTrack(index: Int) {
         coordinator.cancel()

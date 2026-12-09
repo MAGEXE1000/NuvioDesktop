@@ -10,7 +10,7 @@ mod win32;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -30,12 +30,13 @@ use mpv::{
     MPV_EVENT_START_FILE, MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_INT64,
 };
 use win32::{
-    apply_dwm_window_chrome, has_pip_subclass, mark_pip_player_prop, register_container_class,
+    apply_dwm_window_chrome, has_pip_subclass, mark_pip_player_prop, query_dwm_refresh_rate_hz,
+    register_container_class,
     rgb_to_colorref, set_borderless_fullscreen, set_display_sleep_inhibited, set_module,
     set_window_aspect_ratio, set_window_resizable, to_wide_null, trim_process_working_set,
     CONTAINER_WINDOW_CLASS, CreateWindowExW, DestroyWindow, DefWindowProcW, DispatchMessageW,
     GetAncestor, GetClientRect, GetCurrentThreadId, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    HWND_TOP, IsWindow, KillTimer, Msg, Point, PostMessageW, PostQuitMessage, Rect,
+    HWND_TOP, IsWindow, IsWindowVisible, KillTimer, Msg, Point, PostMessageW, PostQuitMessage, Rect,
     RegisterClassExW, ReleaseCapture, SendMessageTimeoutW, SetFocus, SetParent, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WndClassExW, GA_ROOT, GWL_STYLE,
     GWLP_USERDATA, HTCAPTION, Hwnd, NUVIO_TIMER_ID, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_HIDE,
@@ -287,6 +288,7 @@ fn build_demuxer_cache_plan(
     }
 }
 
+#[allow(dead_code)]
 fn next_working_set_trim_delay_ms(trim_index: u32) -> u64 {
     match trim_index {
         0 => 3_500,  // Post-startup trim: reclaims decoder/shader init + Compose UI pages.
@@ -475,6 +477,8 @@ impl AdaptiveRebufferState {
 struct MpvState {
     mpv: MpvHandle,
     applied_video_filter: String,
+    cached_video_w: i32,
+    cached_video_h: i32,
 }
 
 unsafe impl Send for MpvState {}
@@ -495,6 +499,12 @@ struct WindowsMpvPlayer {
     stopping: AtomicBool,
     shutting_down: AtomicBool,
     startup_trim_scheduled: AtomicBool,
+
+    target_volume_percent: Mutex<f64>,
+    audio_fade_gen: AtomicU64,
+    logical_paused: AtomicBool,
+    pause_fade_active: AtomicBool,
+    initial_start_fade_pending: AtomicBool,
 
     streaming_friendly: bool,
     compose_video_mode: AtomicBool,
@@ -684,6 +694,8 @@ impl WindowsMpvPlayer {
             mpv_state: Mutex::new(MpvState {
                 mpv: ptr::null_mut(),
                 applied_video_filter: String::new(),
+                cached_video_w: 0,
+                cached_video_h: 0,
             }),
             capture_renderer: Mutex::new(None),
             thumb_preview,
@@ -691,6 +703,11 @@ impl WindowsMpvPlayer {
             stopping: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             startup_trim_scheduled: AtomicBool::new(false),
+            target_volume_percent: Mutex::new(100.0),
+            audio_fade_gen: AtomicU64::new(0),
+            logical_paused: AtomicBool::new(!cfg.play_when_ready),
+            pause_fade_active: AtomicBool::new(false),
+            initial_start_fade_pending: AtomicBool::new(cfg.play_when_ready),
             streaming_friendly: cfg.streaming_friendly,
             compose_video_mode: AtomicBool::new(cfg.streaming_friendly),
             rtx_super_resolution: AtomicBool::new(cfg.rtx_super_resolution && !cfg.streaming_friendly),
@@ -863,7 +880,7 @@ impl WindowsMpvPlayer {
             }
             st.mpv = mpv;
 
-            if let Ok(lvl) = CString::new("info") {
+            if let Ok(lvl) = CString::new("warn") {
                 unsafe {
                     let _ = (api.request_log_messages)(mpv, lvl.as_ptr());
                 }
@@ -918,18 +935,34 @@ impl WindowsMpvPlayer {
             set_option_string(mpv, "tone-mapping", profile.tone_mapping);
             set_option_string(mpv, "hwdec-software-fallback", profile.vd_lavc_software_fallback);
             set_option_string(mpv, "vd-lavc-threads", profile.vd_lavc_threads);
+            set_option_string(mpv, "vd-lavc-dr", "yes");
             set_option_string(mpv, "dither-depth", profile.dither_depth);
             set_option_string(mpv, "icc-cache", "no");
             if cfg.streaming_friendly {
                 // Keep OpenGL capture FBOs at 8-bit RGBA (matching our GL_RGBA8 target) to cut
-                // integrated-GPU memory bandwidth in half and guarantee opaque black pillarboxes.
+                // integrated-GPU memory bandwidth in half, avoid WGL PBO stalls on Intel Iris Xe,
+                // keep lightweight bilinear scalers, and preserve opaque black pillarboxes.
                 set_option_string(mpv, "fbo-format", "rgba8");
+                set_option_string(mpv, "opengl-pbo", "no");
+                set_option_string(mpv, "scale", "bilinear");
+                set_option_string(mpv, "cscale", "bilinear");
+                set_option_string(mpv, "dscale", "bilinear");
+                set_option_string(mpv, "correct-downscaling", "no");
+                set_option_string(mpv, "sigmoid-upscaling", "no");
+                set_option_string(mpv, "deband", "no");
                 set_option_string(mpv, "background", "color");
                 set_option_string(mpv, "background-color", "#000000");
+                if let Some(hz) = unsafe { query_dwm_refresh_rate_hz() } {
+                    set_option_string(mpv, "display-fps-override", &format!("{hz:.3}"));
+                }
             }
 
             set_option_string(mpv, "ao", profile.ao);
             set_option_string(mpv, "audio-exclusive", profile.audio_exclusive);
+            set_option_string(mpv, "audio-buffer", "0.2");
+            if cfg.play_when_ready {
+                set_option_string(mpv, "volume", "0");
+            }
             if cfg.streaming_friendly {
                 set_option_string(mpv, "audio-pitch-correction", "yes");
             }
@@ -1045,9 +1078,9 @@ impl WindowsMpvPlayer {
             if let Err(err) = cmd_res {
                 return Err(format!("mpv loadfile failed: {err}"));
             }
+            set_property_flag(mpv, "pause", !cfg.play_when_ready);
         }
 
-        self.set_paused(!cfg.play_when_ready);
         Ok(())
     }
 
@@ -1096,15 +1129,36 @@ impl WindowsMpvPlayer {
                             }
                         }
                         MPV_EVENT_START_FILE => {
+                            if let Ok(mut st) = player.mpv_state.lock() {
+                                st.cached_video_w = 0;
+                                st.cached_video_h = 0;
+                            }
                             player.sync_subtitle_track_override();
                         }
                         MPV_EVENT_VIDEO_RECONFIG => {
+                            if let Ok(mut st) = player.mpv_state.lock() {
+                                st.cached_video_w = 0;
+                                st.cached_video_h = 0;
+                            }
                             player.update_rtx_video_filter();
                             player.schedule_post_start_working_set_trim();
                         }
                         MPV_EVENT_PLAYBACK_RESTART => {
                             if let Ok(mut rb) = player.rebuffer_state.lock() {
                                 rb.note_playback_started();
+                            }
+                            if player.initial_start_fade_pending.swap(false, Ordering::AcqRel)
+                                && !player.logical_paused.load(Ordering::Acquire)
+                            {
+                                let target = player
+                                    .target_volume_percent
+                                    .lock()
+                                    .map(|v| *v)
+                                    .unwrap_or(100.0);
+                                let gen = player.audio_fade_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                                if target > 0.5 {
+                                    player.spawn_audio_fade(gen, 0.0, target, 420, false);
+                                }
                             }
                             player.schedule_post_start_working_set_trim();
                         }
@@ -1126,35 +1180,10 @@ impl WindowsMpvPlayer {
     }
 
     fn schedule_post_start_working_set_trim(self: &Arc<Self>) {
-        if self.startup_trim_scheduled.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let weak = Arc::downgrade(self);
-        let _ = thread::Builder::new()
-            .name("nuvio-ws-trim".to_string())
-            .spawn(move || {
-                // Reclaim cold GPU shader/decoder init pages 3.5s after playback starts, then
-                // periodically trim cold pages (60s, then every 120s) to prevent steady-state RAM
-                // drift during long 4K playback while keeping active video/P2P buffers hot.
-                let mut trim_index: u32 = 0;
-                loop {
-                    let wait_ms = next_working_set_trim_delay_ms(trim_index);
-                    let steps = (wait_ms / 250).max(1);
-                    for _ in 0..steps {
-                        thread::sleep(Duration::from_millis(250));
-                        let Some(player) = weak.upgrade() else {
-                            return;
-                        };
-                        if player.stopping.load(Ordering::SeqCst)
-                            || player.shutting_down.load(Ordering::SeqCst)
-                        {
-                            return;
-                        }
-                    }
-                    let _ = trim_process_working_set();
-                    trim_index = trim_index.saturating_add(1);
-                }
-            });
+        // Periodic mid-playback working-set eviction (K32EmptyWorkingSet) forcibly paged out hot
+        // JVM/Skia/libmpv/GPU driver memory while a movie was actively playing, causing severe
+        // page-fault stutter. Working set trimming is intentionally performed only on player exit.
+        let _ = self.startup_trim_scheduled.swap(true, Ordering::SeqCst);
     }
 
     fn send_ui_task(self: &Arc<Self>, task: Box<dyn FnOnce() + Send>) {
@@ -1295,6 +1324,7 @@ impl WindowsMpvPlayer {
         }));
 
         self.stopping.store(true, Ordering::SeqCst);
+        self.audio_fade_gen.fetch_add(1, Ordering::AcqRel);
         self.thumb_preview.shutdown();
         if let Ok(st) = self.mpv_state.lock() {
             if !st.mpv.is_null() {
@@ -1391,15 +1421,17 @@ impl WindowsMpvPlayer {
                             worker.set_compose_mode(true);
                         }
                     }
-                    SetWindowPos(
-                        cont,
-                        ptr::null_mut(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                    if IsWindowVisible(cont) != 0 {
+                        SetWindowPos(
+                            cont,
+                            ptr::null_mut(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
                 } else {
                     SetWindowPos(
                         cont,
@@ -1528,13 +1560,125 @@ impl WindowsMpvPlayer {
         }
     }
 
-    fn set_paused(&self, paused: bool) {
-        if let Ok(st) = self.mpv_state.lock() {
-            set_property_flag(st.mpv, "pause", paused);
+    fn spawn_audio_fade(
+        self: &Arc<Self>,
+        gen: u64,
+        start_vol: f64,
+        target_vol: f64,
+        duration_ms: u64,
+        pause_at_end: bool,
+    ) {
+        let weak = Arc::downgrade(self);
+        let _ = thread::Builder::new()
+            .name("nuvio-audio-fade".to_string())
+            .spawn(move || {
+                let start = Instant::now();
+                let dur = Duration::from_millis(duration_ms.max(1));
+                loop {
+                    let Some(player) = weak.upgrade() else {
+                        return;
+                    };
+                    if player.stopping.load(Ordering::Acquire)
+                        || player.shutting_down.load(Ordering::Acquire)
+                        || player.audio_fade_gen.load(Ordering::Acquire) != gen
+                    {
+                        return;
+                    }
+                    let elapsed = start.elapsed();
+                    if elapsed >= dur {
+                        if let Ok(st) = player.mpv_state.lock() {
+                            if !st.mpv.is_null() {
+                                set_property_f64(st.mpv, "volume", target_vol.clamp(0.0, MAX_VOLUME_PERCENT));
+                                if pause_at_end {
+                                    set_property_flag(st.mpv, "pause", true);
+                                }
+                            }
+                        }
+                        if pause_at_end {
+                            player.pause_fade_active.store(false, Ordering::Release);
+                        }
+                        return;
+                    }
+                    let frac = (elapsed.as_secs_f64() / dur.as_secs_f64()).clamp(0.0, 1.0);
+                    let vol = compute_audio_fade_volume(start_vol, target_vol, frac);
+                    if let Ok(st) = player.mpv_state.lock() {
+                        if !st.mpv.is_null() {
+                            set_property_f64(st.mpv, "volume", vol);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(8));
+                }
+            });
+    }
+
+    fn set_paused(self: &Arc<Self>, paused: bool) {
+        if paused {
+            self.initial_start_fade_pending.store(false, Ordering::Release);
+            self.logical_paused.store(true, Ordering::Release);
+            let gen = self.audio_fade_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let fade_from = {
+                let Ok(st) = self.mpv_state.lock() else {
+                    return;
+                };
+                let already_paused = get_property_flag(st.mpv, "pause", false);
+                let cur_vol = get_property_f64(st.mpv, "volume", 0.0);
+                let core_idle = get_property_flag(st.mpv, "core-idle", true);
+                if already_paused || core_idle || cur_vol <= 0.5 || self.stopping.load(Ordering::Acquire) {
+                    self.pause_fade_active.store(false, Ordering::Release);
+                    set_property_flag(st.mpv, "pause", true);
+                    None
+                } else {
+                    self.pause_fade_active.store(true, Ordering::Release);
+                    Some(cur_vol)
+                }
+            };
+            if let Some(start_vol) = fade_from {
+                self.spawn_audio_fade(gen, start_vol, 0.0, 180, true);
+            }
+        } else {
+            self.logical_paused.store(false, Ordering::Release);
+            self.pause_fade_active.store(false, Ordering::Release);
+            let gen = self.audio_fade_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let target = self
+                .target_volume_percent
+                .lock()
+                .map(|v| *v)
+                .unwrap_or(100.0)
+                .clamp(0.0, MAX_VOLUME_PERCENT);
+            if self.initial_start_fade_pending.load(Ordering::Acquire) {
+                if let Ok(st) = self.mpv_state.lock() {
+                    set_property_flag(st.mpv, "pause", false);
+                }
+                return;
+            }
+            let fade_start = {
+                let Ok(st) = self.mpv_state.lock() else {
+                    return;
+                };
+                let was_paused = get_property_flag(st.mpv, "pause", true);
+                let cur_vol = get_property_f64(st.mpv, "volume", 0.0);
+                let start_vol = if was_paused { 0.0 } else { cur_vol };
+                if was_paused {
+                    set_property_f64(st.mpv, "volume", 0.0);
+                    set_property_flag(st.mpv, "pause", false);
+                }
+                if target > 0.5 && (target - start_vol).abs() > 0.5 && !self.stopping.load(Ordering::Acquire) {
+                    Some(start_vol)
+                } else {
+                    set_property_f64(st.mpv, "volume", target);
+                    None
+                }
+            };
+            if let Some(start_vol) = fade_start {
+                self.spawn_audio_fade(gen, start_vol, target, 260, false);
+            }
         }
     }
 
     fn is_paused(&self) -> bool {
+        if self.pause_fade_active.load(Ordering::Acquire) {
+            return true;
+        }
         self.mpv_state
             .lock()
             .map(|st| get_property_flag(st.mpv, "pause", true))
@@ -1583,25 +1727,184 @@ impl WindowsMpvPlayer {
     }
 
     fn adjust_volume(&self, delta: f64) {
-        if let Ok(st) = self.mpv_state.lock() {
-            let current = get_property_f64(st.mpv, "volume", 100.0);
-            let next = (current + delta).clamp(0.0, MAX_VOLUME_PERCENT);
-            set_property_f64(st.mpv, "volume", next);
+        let next = if let Ok(mut target) = self.target_volume_percent.lock() {
+            *target = (*target + delta).clamp(0.0, MAX_VOLUME_PERCENT);
+            *target
+        } else {
+            return;
+        };
+        if !self.initial_start_fade_pending.load(Ordering::Acquire)
+            && !self.pause_fade_active.load(Ordering::Acquire)
+        {
+            self.audio_fade_gen.fetch_add(1, Ordering::AcqRel);
+            if let Ok(st) = self.mpv_state.lock() {
+                set_property_f64(st.mpv, "volume", next);
+            }
         }
     }
 
     fn set_volume(&self, level: f64) {
-        if let Ok(st) = self.mpv_state.lock() {
-            let next = (level * 100.0).clamp(0.0, MAX_VOLUME_PERCENT);
-            set_property_f64(st.mpv, "volume", next);
+        let next = (level * 100.0).clamp(0.0, MAX_VOLUME_PERCENT);
+        if let Ok(mut target) = self.target_volume_percent.lock() {
+            *target = next;
+        }
+        if !self.initial_start_fade_pending.load(Ordering::Acquire)
+            && !self.pause_fade_active.load(Ordering::Acquire)
+        {
+            self.audio_fade_gen.fetch_add(1, Ordering::AcqRel);
+            if let Ok(st) = self.mpv_state.lock() {
+                set_property_f64(st.mpv, "volume", next);
+            }
         }
     }
 
     fn volume(&self) -> f64 {
-        self.mpv_state
+        self.target_volume_percent
             .lock()
-            .map(|st| get_property_f64(st.mpv, "volume", 100.0).clamp(0.0, MAX_VOLUME_PERCENT) / 100.0)
+            .map(|v| (*v).clamp(0.0, MAX_VOLUME_PERCENT) / 100.0)
             .unwrap_or(1.0)
+    }
+
+    fn snapshot_packed(self: &Arc<Self>, include_p2p_bytes: bool) -> [i64; 9] {
+        let mut need_fade_fallback = false;
+        let out = {
+            let Ok(mut st) = self.mpv_state.lock() else {
+                return [1, 0, 0, 0, 1000, 0, 0, -1, -1];
+            };
+            if st.mpv.is_null() {
+                return [1, 0, 0, 0, 1000, 0, 0, -1, -1];
+            }
+            let mpv_paused = get_property_flag(st.mpv, "pause", true);
+            let eof = get_property_flag(st.mpv, "eof-reached", false);
+            let core_idle = get_property_flag(st.mpv, "core-idle", true);
+            let buffering = get_property_flag(st.mpv, "paused-for-cache", false);
+            let seeking = get_property_flag(st.mpv, "seeking", false);
+            let duration = get_property_f64(st.mpv, "duration", 0.0);
+            let tracks = get_property_i64(st.mpv, "track-list/count", 0);
+            let file_ready = (duration.is_finite() && duration > 0.0) || tracks > 0;
+            if file_ready && !eof {
+                let cache_dur = get_property_f64(st.mpv, "demuxer-cache-duration", 0.0);
+                let buffered_ahead_secs = if cache_dur.is_finite() && cache_dur > 0.0 {
+                    cache_dur
+                } else {
+                    0.0
+                };
+                if let Ok(mut rb) = self.rebuffer_state.lock() {
+                    if let Some(next_wait) =
+                        rb.update_and_next_wait(buffering && !seeking, buffered_ahead_secs)
+                    {
+                        let wait_str = format!("{next_wait:.1}");
+                        set_property_string(st.mpv, "cache-pause-wait", &wait_str);
+                    }
+                }
+            }
+            let effective_paused = self.pause_fade_active.load(Ordering::Acquire) || mpv_paused;
+            let is_loading =
+                compute_is_loading(file_ready, effective_paused, eof, core_idle, buffering, seeking);
+
+            let raw_pos = {
+                let p = get_property_f64(st.mpv, "time-pos", 0.0);
+                if p.is_finite() {
+                    p.max(0.0)
+                } else {
+                    0.0
+                }
+            };
+            let eff_pos = if self.initial_start_seconds > 0.0 && raw_pos + 5.0 < self.initial_start_seconds
+            {
+                self.initial_start_seconds
+            } else {
+                raw_pos
+            };
+            let cache_time = get_property_f64(st.mpv, "demuxer-cache-time", 0.0);
+            let cache_duration = get_property_f64(st.mpv, "demuxer-cache-duration", 0.0);
+            let ahead = resolve_buffered_ahead_secs(raw_pos, eff_pos, cache_time, cache_duration);
+
+            let duration_ms = if duration.is_finite() {
+                (duration * 1000.0).round() as i64
+            } else {
+                0
+            };
+            let position_ms = (raw_pos * 1000.0).round() as i64;
+            let buffered_ms = ((raw_pos + ahead).max(0.0) * 1000.0).round() as i64;
+            let speed = get_property_f64(st.mpv, "speed", 1.0);
+            let speed_milli = if speed.is_finite() {
+                (speed * 1000.0).round() as i64
+            } else {
+                1000
+            };
+
+            if st.cached_video_w <= 0 || st.cached_video_h <= 0 {
+                let mut w = get_property_i64(st.mpv, "video-out-params/dw", 0) as i32;
+                let mut h = get_property_i64(st.mpv, "video-out-params/dh", 0) as i32;
+                if w <= 0 || h <= 0 {
+                    w = get_property_i64(st.mpv, "video-params/w", 0) as i32;
+                    h = get_property_i64(st.mpv, "video-params/h", 0) as i32;
+                }
+                if w > 0 && h > 0 {
+                    st.cached_video_w = w;
+                    st.cached_video_h = h;
+                }
+            }
+
+            let (stream_pos, cache_fw) = if include_p2p_bytes {
+                (
+                    get_property_i64(st.mpv, "stream-pos", -1),
+                    get_property_i64(st.mpv, "demuxer-cache-state/fw-bytes", -1),
+                )
+            } else {
+                (-1, -1)
+            };
+
+            if !mpv_paused
+                && !core_idle
+                && !seeking
+                && file_ready
+                && raw_pos > 0.05
+                && !self.logical_paused.load(Ordering::Acquire)
+                && self.initial_start_fade_pending.swap(false, Ordering::AcqRel)
+            {
+                need_fade_fallback = true;
+            }
+
+            let mut flags = 0i64;
+            if is_loading {
+                flags |= 1;
+            }
+            if eof {
+                flags |= 2;
+            }
+            if effective_paused {
+                flags |= 4;
+            }
+            if seeking {
+                flags |= 8;
+            }
+            [
+                flags,
+                duration_ms,
+                position_ms,
+                buffered_ms,
+                speed_milli,
+                st.cached_video_w as i64,
+                st.cached_video_h as i64,
+                stream_pos,
+                cache_fw,
+            ]
+        };
+
+        if need_fade_fallback {
+            let target = self
+                .target_volume_percent
+                .lock()
+                .map(|v| *v)
+                .unwrap_or(100.0);
+            let gen = self.audio_fade_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            if target > 0.5 {
+                self.spawn_audio_fade(gen, 0.0, target, 420, false);
+            }
+        }
+        out
     }
 
     fn set_resize_mode(&self, mode: i32) {
@@ -2925,6 +3228,25 @@ pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativeP
 }
 
 #[no_mangle]
+pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_snapshotPackedNative(
+    env: *mut JNIEnv,
+    _obj: JObject,
+    handle: JLong,
+    includeP2pBytes: JBoolean,
+    outValues: JLongArray,
+) -> JBoolean {
+    let Some(p) = borrow_player(handle) else {
+        return JNI_FALSE;
+    };
+    if outValues.is_null() {
+        return JNI_FALSE;
+    }
+    let packed = p.snapshot_packed(includeP2pBytes == JNI_TRUE);
+    set_long_array_region(env, outValues, &packed);
+    JNI_TRUE
+}
+
+#[no_mangle]
 pub unsafe extern "system" fn Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_speed(
     _env: *mut JNIEnv,
     _obj: JObject,
@@ -3521,6 +3843,12 @@ fn compute_adaptive_cache_pause_wait_secs(
     current_wait_secs
 }
 
+fn compute_audio_fade_volume(start_vol: f64, target_vol: f64, progress: f64) -> f64 {
+    let t = progress.clamp(0.0, 1.0);
+    let eased = t * t * (3.0 - 2.0 * t);
+    (start_vol + (target_vol - start_vol) * eased).clamp(0.0, MAX_VOLUME_PERCENT)
+}
+
 fn compute_is_loading(
     file_ready: bool,
     paused: bool,
@@ -3794,5 +4122,18 @@ mod tests {
         assert_eq!((rw, rh), (1280, 720));
         let (mw, mh) = capture_render::compute_capture_render_size(1536, 864, 1920, 1080);
         assert_eq!((mw, mh), (1536, 864));
+    }
+
+    #[test]
+    fn computes_smooth_audio_fade_curve() {
+        assert!((compute_audio_fade_volume(0.0, 100.0, 0.0) - 0.0).abs() < 1e-6);
+        assert!((compute_audio_fade_volume(0.0, 100.0, 0.5) - 50.0).abs() < 1e-6);
+        assert!((compute_audio_fade_volume(0.0, 100.0, 1.0) - 100.0).abs() < 1e-6);
+        // Smoothstep easing rises slower near endpoints than linear
+        assert!(compute_audio_fade_volume(0.0, 100.0, 0.1) < 10.0);
+        assert!(compute_audio_fade_volume(0.0, 100.0, 0.9) > 90.0);
+        // Fade out clamps cleanly
+        assert!((compute_audio_fade_volume(80.0, 0.0, 1.5) - 0.0).abs() < 1e-6);
+        assert!((compute_audio_fade_volume(0.0, 250.0, 1.0) - MAX_VOLUME_PERCENT).abs() < 1e-6);
     }
 }

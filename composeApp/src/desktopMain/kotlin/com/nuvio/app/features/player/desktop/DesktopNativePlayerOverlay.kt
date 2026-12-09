@@ -2,10 +2,16 @@ package com.nuvio.app.features.player.desktop
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -65,12 +71,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.ComposeDialog
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -94,6 +100,7 @@ import org.jetbrains.skia.ImageInfo
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -122,12 +129,18 @@ import com.nuvio.app.core.format.rememberCurrentEpochMs
 import com.nuvio.app.core.nativeopt.WindowsRustCore
 import com.nuvio.app.core.ui.NuvioAsyncImage as AsyncImage
 import com.nuvio.app.core.ui.NuvioDesktopImageScaling
+import com.nuvio.app.features.autosync.AutoSyncState
+import com.nuvio.app.features.autosync.AutoSyncSyncedSubtitle
 import com.nuvio.app.features.player.AudioTrack
 import com.nuvio.app.features.player.NightMode
 import com.nuvio.app.features.player.PlayerControlChapter
 import com.nuvio.app.features.player.PlayerControlsAction
 import com.nuvio.app.features.player.PlayerControlsState
+import com.nuvio.app.features.player.PlayerResizeMode
 import com.nuvio.app.features.player.PlayerSettingsRepository
+import com.nuvio.app.features.player.SubtitleRepository
+import com.nuvio.app.features.player.subtitleFontSizeRangeSp
+import kotlin.math.abs
 import java.awt.Component
 import java.awt.Cursor
 import java.awt.Dialog
@@ -195,7 +208,7 @@ internal fun shouldOverlayReceiveTimeUpdates(
         chromeMounted ||
         activeModal == DesktopPlayerModal.Chapters ||
         activeModal == DesktopPlayerModal.SubmitIntro ||
-        (skipPromptVisible && !skipPromptDismissed)
+        (activeModal == DesktopPlayerModal.None && skipPromptVisible && !skipPromptDismissed)
 
 internal fun computeOverlayDialogBounds(
     hostX: Int,
@@ -233,6 +246,7 @@ internal fun DesktopNativePlayerOverlay(
     controller: NativePlayerController,
     state: PlayerControlsState,
     isInPip: Boolean,
+    videoFirstFrameReady: Boolean = true,
     onScrubChange: (Long) -> Boolean,
     onScrubFinished: (Long) -> Boolean,
 ) {
@@ -243,6 +257,7 @@ internal fun DesktopNativePlayerOverlay(
     }
     val latestState by rememberUpdatedState(effectiveState)
     val latestIsInPip by rememberUpdatedState(isInPip)
+    val latestVideoFirstFrameReady by rememberUpdatedState(videoFirstFrameReady)
     val latestOnScrubChange by rememberUpdatedState(onScrubChange)
     val latestOnScrubFinished by rememberUpdatedState(onScrubFinished)
 
@@ -355,6 +370,7 @@ internal fun DesktopNativePlayerOverlay(
                     controller = controller,
                     state = latestState,
                     isInPip = latestIsInPip,
+                    videoFirstFrameReady = latestVideoFirstFrameReady,
                     onNeedsTimeUpdatesChanged = { overlayNeedsTimeUpdates = it },
                     onScrubChange = { pos -> latestOnScrubChange(pos) },
                     onScrubFinished = { pos -> latestOnScrubFinished(pos) },
@@ -474,6 +490,7 @@ internal fun DesktopNativePlayerOverlay(
 internal fun DesktopInlinePlayerOverlay(
     controller: NativePlayerController,
     state: PlayerControlsState,
+    videoFirstFrameReady: Boolean = true,
     onScrubChange: (Long) -> Boolean,
     onScrubFinished: (Long) -> Boolean,
 ) {
@@ -499,6 +516,7 @@ internal fun DesktopInlinePlayerOverlay(
         controller = controller,
         state = effectiveState,
         isInPip = false,
+        videoFirstFrameReady = videoFirstFrameReady,
         externalFocusRequester = focusRequester,
         onNeedsTimeUpdatesChanged = { overlayNeedsTimeUpdates = it },
         onScrubChange = onScrubChange,
@@ -513,6 +531,7 @@ private fun DesktopNativePlayerOverlayContent(
     controller: NativePlayerController,
     state: PlayerControlsState,
     isInPip: Boolean,
+    videoFirstFrameReady: Boolean = true,
     externalFocusRequester: FocusRequester? = null,
     onNeedsTimeUpdatesChanged: (Boolean) -> Unit,
     onScrubChange: (Long) -> Boolean,
@@ -522,6 +541,19 @@ private fun DesktopNativePlayerOverlayContent(
     val focusRequester = externalFocusRequester ?: remember { FocusRequester() }
 
     var activeModal by remember { mutableStateOf(DesktopPlayerModal.None) }
+    var modalBackTarget by remember { mutableStateOf(DesktopPlayerModal.None) }
+    fun dismissAllModals() {
+        activeModal = DesktopPlayerModal.None
+        modalBackTarget = DesktopPlayerModal.None
+    }
+    fun navigateModalBack() {
+        if (modalBackTarget != DesktopPlayerModal.None) {
+            activeModal = modalBackTarget
+            modalBackTarget = DesktopPlayerModal.None
+        } else {
+            dismissAllModals()
+        }
+    }
     var audioTracks by remember { mutableStateOf<List<AudioTrack>>(emptyList()) }
     var chromeVisible by remember { mutableStateOf(true) }
     val lastActivityAtMs = remember { AtomicLong(System.currentTimeMillis()) }
@@ -547,6 +579,7 @@ private fun DesktopNativePlayerOverlayContent(
     var sleepTimer by remember { mutableStateOf(DesktopSleepTimerState()) }
     var sleepTimerNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var lastNotifiedDelaySessionKey by remember { mutableLongStateOf(-1L) }
+    var openingRevealActive by remember { mutableStateOf(state.showOpeningOverlay && !isInPip) }
 
     LaunchedEffect(controller) {
         desktopFullscreenChanges.collect {
@@ -567,12 +600,12 @@ private fun DesktopNativePlayerOverlayContent(
     }
     LaunchedEffect(state.closeModalsToken) {
         if (state.closeModalsToken > 0L) {
-            activeModal = DesktopPlayerModal.None
+            dismissAllModals()
         }
     }
     LaunchedEffect(state.submitIntroSuccessToken) {
         if (state.submitIntroSuccessToken > 0L && activeModal == DesktopPlayerModal.SubmitIntro) {
-            activeModal = DesktopPlayerModal.None
+            dismissAllModals()
         }
     }
     LaunchedEffect(state.notificationToken) {
@@ -584,7 +617,7 @@ private fun DesktopNativePlayerOverlayContent(
     }
     LaunchedEffect(isInPip) {
         if (!isInPip) pipLocked = false
-        if (isInPip) activeModal = DesktopPlayerModal.None
+        if (isInPip) dismissAllModals()
     }
 
     fun showToast(text: String, icon: ImageVector? = null) {
@@ -592,6 +625,132 @@ private fun DesktopNativePlayerOverlayContent(
         toastMessage = text
         toastIcon = icon
         toastToken++
+    }
+
+    val autoSyncStatus by AutoSyncSyncedSubtitle.status.collectAsState()
+    var lastAutoSyncToastStatus by remember { mutableStateOf<AutoSyncSyncedSubtitle.Status?>(null) }
+    LaunchedEffect(autoSyncStatus) {
+        val current = autoSyncStatus ?: return@LaunchedEffect
+        if (lastAutoSyncToastStatus === current) return@LaunchedEffect
+        lastAutoSyncToastStatus = current
+        when (current.state) {
+            AutoSyncState.SYNCED -> showToast("Subtitles synced", DesktopPlayerIcons.Subtitles)
+            AutoSyncState.NOT_NEEDED -> showToast("Subtitles already in sync", DesktopPlayerIcons.Subtitles)
+            AutoSyncState.FAILED -> showToast("Could not auto-sync — adjust delay manually", DesktopPlayerIcons.Subtitles)
+            else -> Unit
+        }
+    }
+
+    val translationState by DesktopLatAmSubtitleTranslator.state.collectAsState()
+    var lastNotifiedTranslationPhase by remember { mutableStateOf(DesktopSubtitleTranslationPhase.IDLE) }
+    LaunchedEffect(translationState.phase) {
+        val phase = translationState.phase
+        if (phase == lastNotifiedTranslationPhase) return@LaunchedEffect
+        lastNotifiedTranslationPhase = phase
+        when (phase) {
+            DesktopSubtitleTranslationPhase.PRIORITY_READY ->
+                showToast("Español (MX) listo — traduciendo resto...", DesktopPlayerIcons.Subtitles)
+            DesktopSubtitleTranslationPhase.COMPLETED ->
+                showToast("Subtítulos en Español (MX) listos", DesktopPlayerIcons.Subtitles)
+            DesktopSubtitleTranslationPhase.FAILED ->
+                showToast(
+                    translationState.message.ifBlank { "Error al traducir subtítulos" },
+                    DesktopPlayerIcons.Subtitles,
+                )
+            else -> Unit
+        }
+    }
+
+    val autoTranslateNoSpanish by DesktopSubtitleAiKeyStore.autoTranslateWhenNoSpanish.collectAsState()
+    var autoTranslateAttemptedSessionKey by remember(controller) { mutableLongStateOf(-1L) }
+    val seriesKey = remember(
+        state.title,
+        state.showEpisodes,
+        state.episodeText,
+        state.pauseOverlayEpisodeTitle,
+        state.nextEpisodeTitle,
+    ) {
+        deriveSeriesMemoryKey(
+            title = state.title,
+            isSeries = state.showEpisodes ||
+                state.episodeText.isNotBlank() ||
+                state.pauseOverlayEpisodeTitle.isNotBlank() ||
+                state.nextEpisodeTitle.isNotBlank(),
+        )
+    }
+    var restoredSeriesSessionKey by remember(controller) { mutableLongStateOf(-1L) }
+    var pendingSeriesResizeSave by remember { mutableStateOf(false) }
+
+    val isDragHoveringSubtitle by DesktopSubtitleDropBus.isDragHovering.collectAsState()
+    val lastDroppedSubtitle by DesktopSubtitleDropBus.lastDroppedFile.collectAsState()
+    var lastNotifiedDropToken by remember(controller) { mutableLongStateOf(0L) }
+    LaunchedEffect(lastDroppedSubtitle) {
+        val (token, fileName) = lastDroppedSubtitle ?: return@LaunchedEffect
+        if (token > lastNotifiedDropToken) {
+            lastNotifiedDropToken = token
+            showToast("Subtítulo cargado: $fileName", DesktopPlayerIcons.Subtitles)
+        }
+    }
+
+    LaunchedEffect(
+        autoTranslateNoSpanish,
+        state.isLoadingAddonSubtitles,
+        state.showOpeningOverlay,
+        state.subtitleLanguageItems,
+        controller.seekThumbnailSessionKey,
+    ) {
+        val sessionKey = controller.seekThumbnailSessionKey
+        if (sessionKey <= 0L) return@LaunchedEffect
+        val addonSubs = SubtitleRepository.addonSubtitles.value
+        val hasTranslatable = pickTranslationSourceSubtitle(controller.lastExternalSubtitleUrl, addonSubs) != null
+        val shouldAuto = shouldAutoTranslateToLatAmSpanish(
+            enabled = autoTranslateNoSpanish,
+            isLoadingAddonSubtitles = state.isLoadingAddonSubtitles,
+            isOpeningOverlayVisible = state.showOpeningOverlay,
+            alreadyAttemptedForSession = (autoTranslateAttemptedSessionKey == sessionKey),
+            subtitleLanguageKeys = state.subtitleLanguageItems.map { it.key },
+            hasTranslatableAddon = hasTranslatable,
+        )
+        if (shouldAuto) {
+            autoTranslateAttemptedSessionKey = sessionKey
+            DesktopLatAmSubtitleTranslator.startTranslation(
+                controller = controller,
+                currentPositionMs = state.positionMs,
+            )
+            showToast("Sin español — traduciendo a Español (MX)...", DesktopPlayerIcons.Subtitles)
+        }
+    }
+
+    LaunchedEffect(controller, seriesKey, state.showOpeningOverlay, controller.seekThumbnailSessionKey) {
+        val sessionKey = controller.seekThumbnailSessionKey
+        if (seriesKey == null || state.showOpeningOverlay || sessionKey <= 0L || restoredSeriesSessionKey == sessionKey) {
+            return@LaunchedEffect
+        }
+        restoredSeriesSessionKey = sessionKey
+        val saved = DesktopSeriesPlaybackMemory.load(seriesKey) ?: return@LaunchedEffect
+        if (saved.speed != null && abs(saved.speed - controller.cachedPlaybackSpeed) >= 0.02f) {
+            controller.dispatchOverlayEvent("setPlaybackSpeed", saved.speed.toDouble())
+            showToast("Serie: velocidad ${saved.speed}x")
+        }
+        saved.resizeModeName?.let { modeName ->
+            PlayerResizeMode.entries.firstOrNull { it.name == modeName }?.let { mode ->
+                if (playerSettings.resizeMode != mode) {
+                    PlayerSettingsRepository.setResizeMode(mode)
+                    controller.setResizeMode(mode)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(seriesKey, playerSettings.resizeMode, pendingSeriesResizeSave) {
+        if (pendingSeriesResizeSave && seriesKey != null) {
+            pendingSeriesResizeSave = false
+            DesktopSeriesPlaybackMemory.saveResizeModeName(seriesKey, playerSettings.resizeMode.name)
+        }
+    }
+
+    DisposableEffect(controller) {
+        onDispose { DesktopLatAmSubtitleTranslator.cancelActive() }
     }
 
     LaunchedEffect(controller, playerSettings.nightMode, playerSettings.audioAmplificationDb) {
@@ -644,9 +803,11 @@ private fun DesktopNativePlayerOverlayContent(
         val now = System.currentTimeMillis()
         lastActivityAtMs.set(now)
         if (!chromeVisible) chromeVisible = true
-        val prevDispatch = lastCursorEventAtMs.get()
-        if (now - prevDispatch >= 400L && lastCursorEventAtMs.compareAndSet(prevDispatch, now)) {
-            controller.dispatchOverlayEvent("cursorActivity", 0.0)
+        if (activeModal == DesktopPlayerModal.None) {
+            val prevDispatch = lastCursorEventAtMs.get()
+            if (now - prevDispatch >= 400L && lastCursorEventAtMs.compareAndSet(prevDispatch, now)) {
+                controller.dispatchOverlayEvent("cursorActivity", 0.0)
+            }
         }
     }
 
@@ -713,8 +874,12 @@ private fun DesktopNativePlayerOverlayContent(
         showToast("${(next * 100f).roundToInt()}%", if (next <= 0.001f) DesktopPlayerIcons.VolumeMuted else DesktopPlayerIcons.Volume)
     }
 
-    fun openModal(target: DesktopPlayerModal) {
+    fun openModal(
+        target: DesktopPlayerModal,
+        returnTo: DesktopPlayerModal = DesktopPlayerModal.None,
+    ) {
         noteActivity()
+        modalBackTarget = returnTo
         if (target == DesktopPlayerModal.Subtitles && whatDidTheySay.active) {
             whatDidTheySay = WhatDidTheySaySession()
         }
@@ -800,7 +965,7 @@ private fun DesktopNativePlayerOverlayContent(
         when (event.key) {
             Key.Escape -> {
                 when {
-                    activeModal != DesktopPlayerModal.None -> activeModal = DesktopPlayerModal.None
+                    activeModal != DesktopPlayerModal.None -> navigateModalBack()
                     controller.isFullscreen() -> {
                         controller.dispatchOverlayEvent("toggleFullscreen", 1.0)
                         isFullscreen = !isFullscreen
@@ -827,11 +992,37 @@ private fun DesktopNativePlayerOverlayContent(
                 return true
             }
             Key.DirectionUp -> {
-                adjustVolumeFraction(0.05f)
+                if (event.isAltPressed) {
+                    val nextOffset = (playerSettings.subtitleStyle.bottomOffset + 10).coerceIn(0, 200)
+                    controller.dispatchOverlayEvent("subtitleBottomOffsetDelta", 10.0)
+                    showToast("Posición subs: ${nextOffset}px", DesktopPlayerIcons.Subtitles)
+                } else {
+                    adjustVolumeFraction(0.05f)
+                }
                 return true
             }
             Key.DirectionDown -> {
-                adjustVolumeFraction(-0.05f)
+                if (event.isAltPressed) {
+                    val nextOffset = (playerSettings.subtitleStyle.bottomOffset - 10).coerceIn(0, 200)
+                    controller.dispatchOverlayEvent("subtitleBottomOffsetDelta", -10.0)
+                    showToast("Posición subs: ${nextOffset}px", DesktopPlayerIcons.Subtitles)
+                } else {
+                    adjustVolumeFraction(-0.05f)
+                }
+                return true
+            }
+            Key.Equals, Key.NumPadAdd -> {
+                if (!event.isAltPressed) return false
+                val nextSize = (playerSettings.subtitleStyle.fontSizeSp + 2).coerceIn(subtitleFontSizeRangeSp)
+                controller.dispatchOverlayEvent("subtitleFontSizeDelta", 2.0)
+                showToast("Tamaño subs: ${nextSize}sp", DesktopPlayerIcons.Subtitles)
+                return true
+            }
+            Key.Minus, Key.NumPadSubtract -> {
+                if (!event.isAltPressed) return false
+                val nextSize = (playerSettings.subtitleStyle.fontSizeSp - 2).coerceIn(subtitleFontSizeRangeSp)
+                controller.dispatchOverlayEvent("subtitleFontSizeDelta", -2.0)
+                showToast("Tamaño subs: ${nextSize}sp", DesktopPlayerIcons.Subtitles)
                 return true
             }
             Key.M -> {
@@ -972,28 +1163,29 @@ private fun DesktopNativePlayerOverlayContent(
         }
     }
 
-    LaunchedEffect(
-        sleepTimer.mode,
-        state.nextEpisodeVisible,
-        displayedPositionMs,
-        effectiveDurationMs,
-    ) {
-        if (sleepTimer.mode != SleepTimerMode.END_OF_CONTENT) return@LaunchedEffect
-        val nearEnd = effectiveDurationMs > 10_000L && displayedPositionMs >= effectiveDurationMs - 800L
-        if (state.nextEpisodeVisible || nearEnd) {
-            if (state.nextEpisodeVisible) {
-                controller.dispatchOverlayEvent("dismissNextEpisode", 0.0)
+    if (sleepTimer.mode == SleepTimerMode.END_OF_CONTENT) {
+        LaunchedEffect(
+            state.nextEpisodeVisible,
+            displayedPositionMs,
+            effectiveDurationMs,
+        ) {
+            val nearEnd = effectiveDurationMs > 10_000L && displayedPositionMs >= effectiveDurationMs - 800L
+            if (state.nextEpisodeVisible || nearEnd) {
+                if (state.nextEpisodeVisible) {
+                    controller.dispatchOverlayEvent("dismissNextEpisode", 0.0)
+                }
+                if (state.isPlaying) {
+                    controller.dispatchOverlayAction(PlayerControlsAction.TogglePlayback)
+                }
+                sleepTimer = DesktopSleepTimerState()
+                showToast("Sleep timer: paused at end", DesktopPlayerIcons.SleepTimer)
             }
-            if (state.isPlaying) {
-                controller.dispatchOverlayAction(PlayerControlsAction.TogglePlayback)
-            }
-            sleepTimer = DesktopSleepTimerState()
-            showToast("Sleep timer: paused at end", DesktopPlayerIcons.SleepTimer)
         }
     }
     val isError = state.playbackErrorMessage.isNotBlank()
     val chromeTarget = chromeVisible &&
         !state.showOpeningOverlay &&
+        !openingRevealActive &&
         !isError &&
         !(isInPip && pipLocked) &&
         activeModal == DesktopPlayerModal.None
@@ -1062,7 +1254,7 @@ private fun DesktopNativePlayerOverlayContent(
                         onTap = {
                             noteActivity()
                             if (activeModal != DesktopPlayerModal.None) {
-                                activeModal = DesktopPlayerModal.None
+                                dismissAllModals()
                             } else {
                                 controller.dispatchOverlayAction(PlayerControlsAction.TogglePlayback)
                             }
@@ -1471,39 +1663,14 @@ private fun DesktopNativePlayerOverlayContent(
                             )
                         }
 
-                        if (!isInPip) {
-                            if (state.nextEpisodePlayable) {
-                                BottomBarActionIcon(
-                                    icon = DesktopPlayerIcons.SkipNext,
-                                    label = state.nextEpisodeActionLabel,
-                                    hoverColor = theme.selectedSurface,
-                                ) {
-                                    noteActivity()
-                                    controller.dispatchOverlayEvent("playNextEpisode", 0.0)
-                                }
-                            }
+                        if (!isInPip && state.nextEpisodePlayable) {
                             BottomBarActionIcon(
-                                icon = DesktopPlayerIcons.Aspect,
-                                label = state.resizeModeLabel,
+                                icon = DesktopPlayerIcons.SkipNext,
+                                label = state.nextEpisodeActionLabel,
                                 hoverColor = theme.selectedSurface,
                             ) {
                                 noteActivity()
-                                controller.dispatchOverlayAction(PlayerControlsAction.ResizeMode)
-                            }
-                            BottomBarActionIcon(
-                                icon = DesktopPlayerIcons.Speed,
-                                label = state.playbackSpeedLabel,
-                                hoverColor = theme.selectedSurface,
-                            ) {
-                                openModal(DesktopPlayerModal.Speed)
-                            }
-                            BottomBarActionIcon(
-                                icon = DesktopPlayerIcons.Replay,
-                                label = "What did they say? (-8s)",
-                                hoverColor = theme.selectedSurface,
-                            ) {
-                                noteActivity()
-                                triggerWhatDidTheySay(latestDisplayedPositionMs.value)
+                                controller.dispatchOverlayEvent("playNextEpisode", 0.0)
                             }
                         }
 
@@ -1542,44 +1709,16 @@ private fun DesktopNativePlayerOverlayContent(
                                     openModal(DesktopPlayerModal.Episodes)
                                 }
                             }
-                            if (state.chapters.isNotEmpty()) {
-                                BottomBarActionIcon(
-                                    icon = DesktopPlayerIcons.Chapters,
-                                    label = state.chaptersLabel,
-                                    hoverColor = theme.selectedSurface,
-                                ) {
-                                    openModal(DesktopPlayerModal.Chapters)
-                                }
-                            }
+                            val hasModifiedMoreTool = sleepTimer.mode != SleepTimerMode.OFF ||
+                                kotlin.math.abs(controller.cachedPlaybackSpeed - 1f) > 0.02f ||
+                                pictureState != DesktopVideoPictureState()
                             BottomBarActionIcon(
-                                icon = DesktopPlayerIcons.Tune,
-                                label = "Picture & HDR",
+                                icon = DesktopPlayerIcons.More,
+                                label = "More tools",
                                 hoverColor = theme.selectedSurface,
+                                iconTint = if (hasModifiedMoreTool) theme.accent else Color.White,
                             ) {
-                                openModal(DesktopPlayerModal.Picture)
-                            }
-                            BottomBarActionIcon(
-                                icon = DesktopPlayerIcons.SleepTimer,
-                                label = "Sleep Timer",
-                                hoverColor = theme.selectedSurface,
-                                iconTint = if (sleepTimer.mode != SleepTimerMode.OFF) theme.accent else Color.White,
-                            ) {
-                                openModal(DesktopPlayerModal.SleepTimer)
-                            }
-                            BottomBarActionIcon(
-                                icon = DesktopPlayerIcons.Camera,
-                                label = "Screenshot (S)",
-                                hoverColor = theme.selectedSurface,
-                            ) {
-                                noteActivity()
-                                triggerScreenshot(includeSubs = false)
-                            }
-                            BottomBarActionIcon(
-                                icon = DesktopPlayerIcons.Info,
-                                label = state.streamInfoLabel,
-                                hoverColor = theme.selectedSurface,
-                            ) {
-                                openModal(DesktopPlayerModal.StreamInfo)
+                                openModal(DesktopPlayerModal.More)
                             }
                         }
                     }
@@ -1703,23 +1842,21 @@ private fun DesktopNativePlayerOverlayContent(
             }
         }
 
-        // Opening Loading Overlay
-        AnimatedVisibility(
+        // Opening Loading Overlay with GPU-accelerated 120Hz Logo Zoom-In Reveal
+        OpeningOverlayRevealHost(
             visible = state.showOpeningOverlay && !isInPip,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(340, easing = PlayerEaseOut)),
-        ) {
-            OpeningOverlayView(
-                state = state,
-                theme = theme,
-                isFullscreen = isFullscreen,
-                onToggleFullscreen = {
-                    controller.dispatchOverlayEvent("toggleFullscreen", 0.0)
-                    isFullscreen = !isFullscreen
-                },
-                onBack = { controller.dispatchOverlayAction(PlayerControlsAction.Back) },
-            )
-        }
+            videoFirstFrameReady = videoFirstFrameReady,
+            state = state,
+            theme = theme,
+            isFullscreen = isFullscreen,
+            onRevealActiveChanged = { openingRevealActive = it },
+            onRevealFinished = { chromeVisible = false },
+            onToggleFullscreen = {
+                controller.dispatchOverlayEvent("toggleFullscreen", 0.0)
+                isFullscreen = !isFullscreen
+            },
+            onBack = { controller.dispatchOverlayAction(PlayerControlsAction.Back) },
+        )
 
         // Error Overlay
         AnimatedVisibility(
@@ -1785,21 +1922,57 @@ private fun DesktopNativePlayerOverlayContent(
                 }
                 showToast(msg, DesktopPlayerIcons.SleepTimer)
             },
-            onDismiss = { activeModal = DesktopPlayerModal.None },
+            useLocalSmoothWheel = (dialog != null),
+            onOpenModal = { target ->
+                openModal(
+                    target = target,
+                    returnTo = if (activeModal == DesktopPlayerModal.More) DesktopPlayerModal.More else DesktopPlayerModal.None,
+                )
+            },
+            onBack = if (modalBackTarget != DesktopPlayerModal.None) ::navigateModalBack else null,
+            onCycleResizeMode = {
+                noteActivity()
+                pendingSeriesResizeSave = (seriesKey != null)
+                controller.dispatchOverlayAction(PlayerControlsAction.ResizeMode)
+            },
+            onWhatDidTheySay = {
+                noteActivity()
+                triggerWhatDidTheySay(latestDisplayedPositionMs.value)
+            },
+            onScreenshot = {
+                noteActivity()
+                triggerScreenshot(includeSubs = false)
+            },
+            onDismiss = ::dismissAllModals,
             onSendEvent = { type, value ->
                 noteActivity()
-                controller.dispatchOverlayEvent(type, value)
+                when (type) {
+                    "subtitleTranslateLatAm" -> {
+                        DesktopLatAmSubtitleTranslator.startTranslation(
+                            controller = controller,
+                            currentPositionMs = value.toLong().coerceAtLeast(0L),
+                        )
+                    }
+                    "selectBuiltInSubtitleTrack", "selectAddonSubtitle" -> {
+                        DesktopLatAmSubtitleTranslator.cancelActive()
+                        controller.dispatchOverlayEvent(type, value)
+                    }
+                    else -> controller.dispatchOverlayEvent(type, value)
+                }
             },
             onSelectSpeed = { speed ->
                 noteActivity()
+                if (seriesKey != null) {
+                    DesktopSeriesPlaybackMemory.saveSpeed(seriesKey, speed)
+                }
                 controller.dispatchOverlayEvent("setPlaybackSpeed", speed.toDouble())
-                activeModal = DesktopPlayerModal.None
+                dismissAllModals()
             },
             onSelectAudioTrack = { index ->
                 noteActivity()
                 controller.selectAudioTrack(index)
                 audioTracks = controller.getAudioTracks()
-                activeModal = DesktopPlayerModal.None
+                dismissAllModals()
             },
             onToggleStatsHud = {
                 noteActivity()
@@ -1829,6 +2002,40 @@ private fun DesktopNativePlayerOverlayContent(
                     .align(Alignment.TopStart)
                     .padding(start = 24.dp, top = if (chromeVisible) 86.dp else 24.dp),
             )
+        }
+
+        if (isDragHoveringSubtitle && !isInPip) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(18.dp)
+                    .border(2.dp, theme.accent.copy(alpha = 0.85f), RoundedCornerShape(18.dp))
+                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(18.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF141821).copy(alpha = 0.94f))
+                        .border(1.dp, theme.accent.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = DesktopPlayerIcons.Subtitles,
+                        contentDescription = null,
+                        tint = theme.accent,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = "Suelta el subtítulo (.srt / .vtt / .ass) para cargarlo",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
         }
 
         // Toast Notification (Top-Center)
@@ -2703,16 +2910,27 @@ private fun NextEpisodeFloatingCard(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (state.nextEpisodeThumbnail.isNotBlank()) {
-                AsyncImage(
-                    model = state.nextEpisodeThumbnail,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
+                Box(
                     modifier = Modifier
                         .width(108.dp)
                         .height(62.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .then(if (state.nextEpisodeThumbnailBlurred) Modifier.blur(12.dp) else Modifier),
-                )
+                        .clip(RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AsyncImage(
+                        model = state.nextEpisodeThumbnail,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.matchParentSize(),
+                    )
+                    if (state.nextEpisodeThumbnailBlurred) {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .background(Color(0xD8101218)),
+                        )
+                    }
+                }
             }
             Column(
                 modifier = Modifier.weight(1f),
@@ -2754,53 +2972,351 @@ private fun NextEpisodeFloatingCard(
     }
 }
 
+private val OpeningZoomRevealEasing = CubicBezierEasing(0.20f, 0.0f, 0.12f, 1.0f)
+
+@Composable
+private fun OpeningOverlayRevealHost(
+    visible: Boolean,
+    videoFirstFrameReady: Boolean = true,
+    state: PlayerControlsState,
+    theme: DesktopPlayerThemeColors,
+    isFullscreen: Boolean,
+    onRevealActiveChanged: (Boolean) -> Unit,
+    onRevealFinished: () -> Unit,
+    onToggleFullscreen: () -> Unit,
+    onBack: () -> Unit,
+) {
+    var isMounted by remember { mutableStateOf(visible) }
+    var isExiting by remember { mutableStateOf(false) }
+    var isReadyBeat by remember { mutableStateOf(false) }
+    val enterAlpha = remember { Animatable(if (visible) 1f else 0f) }
+    val revealProgressState = remember { mutableFloatStateOf(0f) }
+    val displayProgressState = remember { mutableFloatStateOf(0f) }
+    var firstFrameFallbackElapsed by remember { mutableStateOf(false) }
+    val latestOpeningProgress = rememberUpdatedState(state.openingProgress)
+
+    var cachedArtwork by remember { mutableStateOf(state.openingArtwork) }
+    var cachedLogo by remember { mutableStateOf(state.openingLogo) }
+    var cachedTitle by remember { mutableStateOf(state.openingTitle) }
+    if (visible) {
+        if (!state.openingArtwork.isNullOrBlank()) cachedArtwork = state.openingArtwork
+        if (!state.openingLogo.isNullOrBlank()) cachedLogo = state.openingLogo
+        if (state.openingTitle.isNotBlank()) cachedTitle = state.openingTitle
+    }
+
+    LaunchedEffect(visible, videoFirstFrameReady, isMounted) {
+        if (visible || videoFirstFrameReady || !isMounted) {
+            firstFrameFallbackElapsed = false
+            return@LaunchedEffect
+        }
+        delay(2_500L)
+        firstFrameFallbackElapsed = true
+    }
+
+    val curtainHeld = visible || (isMounted && !videoFirstFrameReady && !firstFrameFallbackElapsed)
+
+    // Smooth 120Hz progress glide while loading (zero recompositions on bar fill)
+    LaunchedEffect(isMounted, isExiting, curtainHeld) {
+        if (!isMounted || isExiting || !curtainHeld) return@LaunchedEffect
+        var prevNanos = 0L
+        while (true) {
+            withFrameNanos { nowNanos ->
+                if (prevNanos != 0L && nowNanos > prevNanos) {
+                    val deltaMs = (nowNanos - prevNanos) / 1_000_000f
+                    displayProgressState.floatValue = advanceOpeningLoadingProgress(
+                        currentProgress = displayProgressState.floatValue,
+                        externalProgress = latestOpeningProgress.value,
+                        isReady = false,
+                        deltaMs = deltaMs,
+                    )
+                }
+                prevNanos = nowNanos
+            }
+        }
+    }
+
+    LaunchedEffect(curtainHeld) {
+        if (curtainHeld) {
+            if (!isMounted || isExiting) {
+                displayProgressState.floatValue = 0f
+            }
+            isExiting = false
+            isReadyBeat = false
+            isMounted = true
+            onRevealActiveChanged(true)
+            revealProgressState.floatValue = 0f
+            if (enterAlpha.value < 1f) {
+                enterAlpha.animateTo(1f, tween(durationMillis = 240, easing = PlayerEaseOut))
+            }
+        } else if (isMounted) {
+            onRevealActiveChanged(true)
+            enterAlpha.snapTo(1f)
+            // 1. Glide progress bar smoothly to 100%
+            var progPrevNanos = 0L
+            while (displayProgressState.floatValue < 0.999f) {
+                withFrameNanos { nowNanos ->
+                    val deltaMs = if (progPrevNanos != 0L && nowNanos > progPrevNanos) {
+                        (nowNanos - progPrevNanos) / 1_000_000f
+                    } else {
+                        16f
+                    }
+                    progPrevNanos = nowNanos
+                    displayProgressState.floatValue = advanceOpeningLoadingProgress(
+                        currentProgress = displayProgressState.floatValue,
+                        externalProgress = 1f,
+                        isReady = true,
+                        deltaMs = deltaMs,
+                    )
+                }
+            }
+            displayProgressState.floatValue = 1f
+            // 2. "Ready" beat with subtle luminous glow while frame #1 is already settled underneath
+            isReadyBeat = true
+            delay(280L)
+            // 3. Immersive 1040ms ripple + portal zoom-through reveal
+            isExiting = true
+            revealProgressState.floatValue = 0f
+            repeat(2) { withFrameNanos { } }
+            var elapsedMs = 0f
+            var prevFrameNanos = 0L
+            val durationMs = 1040f
+            while (elapsedMs < durationMs) {
+                withFrameNanos { nowNanos ->
+                    if (prevFrameNanos != 0L && nowNanos > prevFrameNanos) {
+                        val deltaMs = (nowNanos - prevFrameNanos) / 1_000_000f
+                        elapsedMs = advanceOpeningRevealClockMs(elapsedMs, deltaMs)
+                    }
+                    prevFrameNanos = nowNanos
+                    val fraction = (elapsedMs / durationMs).coerceIn(0f, 1f)
+                    revealProgressState.floatValue = OpeningZoomRevealEasing.transform(fraction)
+                }
+            }
+            revealProgressState.floatValue = 1f
+            withFrameNanos { }
+            isMounted = false
+            isExiting = false
+            isReadyBeat = false
+            onRevealActiveChanged(false)
+            onRevealFinished()
+        } else {
+            onRevealActiveChanged(false)
+        }
+    }
+
+    if (!isMounted) return
+
+    OpeningOverlayView(
+        state = state.copy(
+            openingArtwork = cachedArtwork,
+            openingLogo = cachedLogo,
+            openingTitle = cachedTitle,
+        ),
+        theme = theme,
+        isFullscreen = isFullscreen,
+        isExiting = isExiting,
+        isReadyBeat = isReadyBeat,
+        displayProgress = { displayProgressState.floatValue },
+        revealProgress = { revealProgressState.floatValue },
+        enterAlpha = { enterAlpha.value },
+        onToggleFullscreen = onToggleFullscreen,
+        onBack = onBack,
+    )
+}
+
 @Composable
 private fun OpeningOverlayView(
     state: PlayerControlsState,
     theme: DesktopPlayerThemeColors,
     isFullscreen: Boolean,
+    isExiting: Boolean,
+    isReadyBeat: Boolean,
+    displayProgress: () -> Float,
+    revealProgress: () -> Float,
+    enterAlpha: () -> Float,
     onToggleFullscreen: () -> Unit,
     onBack: () -> Unit,
 ) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black),
-    ) {
-        if (!state.openingArtwork.isNullOrBlank()) {
-            AsyncImage(
-                model = state.openingArtwork,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .alpha(0.45f),
-            )
-        }
+    var frozenAmbientScale by remember { mutableFloatStateOf(1f) }
+    var frozenAmbientLogoScale by remember { mutableFloatStateOf(1f) }
+    val ambientScale: Float
+    val ambientLogoScale: Float
+    if (!isExiting) {
+        val ambientTransition = rememberInfiniteTransition(label = "opening_backdrop_breathe")
+        val animatedBackdropScale by ambientTransition.animateFloat(
+            initialValue = 1.0f,
+            targetValue = 1.045f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 7000, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "opening_backdrop_scale",
+        )
+        val animatedLogoScale by ambientTransition.animateFloat(
+            initialValue = 1.0f,
+            targetValue = 1.022f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 3600, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "opening_logo_breathe",
+        )
+        frozenAmbientScale = animatedBackdropScale
+        frozenAmbientLogoScale = animatedLogoScale
+        ambientScale = animatedBackdropScale
+        ambientLogoScale = animatedLogoScale
+    } else {
+        ambientScale = frozenAmbientScale
+        ambientLogoScale = frozenAmbientLogoScale
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Backdrop + dark veil (fades & zooms gently for 3D parallax revealing live video beneath)
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.55f)),
-        )
+                .graphicsLayer {
+                    val t = revealProgress()
+                    val frame = evaluateOpeningRevealFrame(t)
+                    alpha = frame.backdropAlpha * enterAlpha()
+                    val breath = 1f + (ambientScale - 1f) * (1f - t.coerceIn(0f, 1f))
+                    val s = breath * frame.backdropScale
+                    scaleX = s
+                    scaleY = s
+                }
+                .background(Color.Black),
+        ) {
+            if (!state.openingArtwork.isNullOrBlank()) {
+                AsyncImage(
+                    model = state.openingArtwork,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(0.48f),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.56f)),
+            )
+        }
+
+        // Radial cinema portal + dual luminous light ripples expanding from center (zero recompositions)
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val t = revealProgress()
+            if (t <= 0.001f) return@Canvas
+            val frame = evaluateOpeningRevealFrame(t)
+            val center = Offset(size.width * 0.5f, size.height * 0.5f)
+            val maxRadius = kotlin.math.hypot(size.width.toDouble(), size.height.toDouble()).toFloat() * 0.65f
+
+            if (frame.vignetteAlpha > 0.002f || frame.portalHaloAlpha > 0.002f) {
+                val radius = (maxRadius * (0.20f + 1.18f * frame.apertureProgress)).coerceAtLeast(1f)
+                val innerClearStop = (0.26f + 0.54f * frame.apertureProgress).coerceIn(0f, 0.86f)
+                val haloStop = (innerClearStop + 0.08f).coerceAtMost(0.95f)
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colorStops = arrayOf(
+                            0.0f to Color.Transparent,
+                            innerClearStop to Color.Transparent,
+                            haloStop to theme.accent.copy(alpha = frame.portalHaloAlpha),
+                            1.0f to Color.Black.copy(alpha = frame.vignetteAlpha),
+                        ),
+                        center = center,
+                        radius = radius,
+                    ),
+                )
+            }
+
+            if (frame.ripple1Alpha > 0.002f && frame.ripple1RadiusFraction > 0.01f) {
+                val r1 = (maxRadius * frame.ripple1RadiusFraction).coerceAtLeast(1f)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colorStops = arrayOf(
+                            0.0f to Color.Transparent,
+                            0.72f to Color.Transparent,
+                            0.86f to theme.accent.copy(alpha = frame.ripple1Alpha),
+                            0.93f to Color.White.copy(alpha = frame.ripple1Alpha * 0.65f),
+                            1.0f to Color.Transparent,
+                        ),
+                        center = center,
+                        radius = r1,
+                    ),
+                    radius = r1,
+                    center = center,
+                )
+            }
+
+            if (frame.ripple2Alpha > 0.002f && frame.ripple2RadiusFraction > 0.01f) {
+                val r2 = (maxRadius * frame.ripple2RadiusFraction).coerceAtLeast(1f)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colorStops = arrayOf(
+                            0.0f to Color.Transparent,
+                            0.75f to Color.Transparent,
+                            0.89f to theme.accent.copy(alpha = frame.ripple2Alpha * 0.85f),
+                            0.95f to Color.White.copy(alpha = frame.ripple2Alpha * 0.5f),
+                            1.0f to Color.Transparent,
+                        ),
+                        center = center,
+                        radius = r2,
+                    ),
+                    radius = r2,
+                    center = center,
+                )
+            }
+        }
+
+        // Top-right Fullscreen / Close buttons (glide away cleanly as the zoom begins)
         Row(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(horizontal = 24.dp, vertical = 20.dp),
+                .padding(horizontal = 24.dp, vertical = 20.dp)
+                .graphicsLayer {
+                    val frame = evaluateOpeningRevealFrame(revealProgress())
+                    alpha = frame.chromeAlpha * enterAlpha()
+                    translationY = -frame.chromeOffsetYDp.dp.toPx()
+                },
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             OverlayCircleIconButton(
                 icon = if (isFullscreen) DesktopPlayerIcons.FullscreenExit else DesktopPlayerIcons.Fullscreen,
                 contentDescription = "Fullscreen",
                 hoverColor = theme.selectedSurface,
-                onClick = onToggleFullscreen,
+                onClick = { if (!isExiting) onToggleFullscreen() },
             )
             OverlayCircleIconButton(
                 icon = DesktopPlayerIcons.Close,
                 contentDescription = state.closeLabel,
                 hoverColor = theme.selectedSurface,
-                onClick = onBack,
+                onClick = { if (!isExiting) onBack() },
             )
         }
+
+        // Radial glow bloom behind logo during takeoff
+        Box(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .size(460.dp)
+                .graphicsLayer {
+                    val frame = evaluateOpeningRevealFrame(revealProgress())
+                    alpha = frame.glowAlpha * enterAlpha()
+                    val s = (0.85f + (frame.logoScale - 1f).coerceAtLeast(0f) * 0.42f)
+                    scaleX = s
+                    scaleY = s
+                }
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(
+                            theme.accent.copy(alpha = 0.55f),
+                            Color.White.copy(alpha = 0.16f),
+                            Color.Transparent,
+                        ),
+                    ),
+                ),
+        )
+
+        // Centered Logo (seamless 1.0x -> 0.965x -> 5.2x GPU fly-through) + Loading Chrome underneath
         Column(
             modifier = Modifier
                 .align(Alignment.Center)
@@ -2810,51 +3326,150 @@ private fun OpeningOverlayView(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             var openingLogoError by remember(state.openingLogo) { mutableStateOf(false) }
-            if (!state.openingLogo.isNullOrBlank() && !openingLogoError) {
-                AsyncImage(
-                    model = state.openingLogo,
-                    contentDescription = state.openingTitle,
-                    desktopImageScaling = NuvioDesktopImageScaling.Auto,
-                    filterQuality = FilterQuality.Low,
-                    contentScale = ContentScale.Fit,
-                    onError = { openingLogoError = true },
-                    modifier = Modifier
-                        .widthIn(max = 360.dp)
-                        .heightIn(max = 150.dp),
-                )
-            } else if (state.openingTitle.isNotBlank()) {
-                Text(
-                    text = state.openingTitle,
-                    color = Color.White,
-                    fontSize = 38.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(40.dp))
-            if (!state.openingMessage.isNullOrBlank()) {
-                Text(
-                    text = state.openingMessage,
-                    color = Color.White.copy(alpha = 0.78f),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-            state.openingProgress?.let { progress ->
-                Box(
-                    modifier = Modifier
-                        .width(240.dp)
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(Color.White.copy(alpha = 0.2f)),
-                ) {
-                    Box(
+            val hasArtworkLogo = !state.openingLogo.isNullOrBlank() && !openingLogoError
+
+            // Hero Logo / Title layer
+            Box(
+                modifier = Modifier.graphicsLayer {
+                    val t = revealProgress()
+                    val ea = enterAlpha()
+                    val frame = evaluateOpeningRevealFrame(t)
+                    val enterGlide = 0.94f + 0.06f * ea
+                    val breath = 1f + (ambientLogoScale - 1f) * (1f - t.coerceIn(0f, 1f))
+                    val s = frame.logoScale * enterGlide * breath
+                    scaleX = s
+                    scaleY = s
+                    alpha = frame.logoAlpha * ea
+                },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (hasArtworkLogo) {
+                    AsyncImage(
+                        model = state.openingLogo,
+                        contentDescription = state.openingTitle,
+                        desktopImageScaling = NuvioDesktopImageScaling.Auto,
+                        filterQuality = FilterQuality.High,
+                        contentScale = ContentScale.Fit,
+                        onError = { openingLogoError = true },
                         modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(progress.coerceIn(0f, 1f))
-                            .background(theme.accent),
+                            .widthIn(max = 360.dp)
+                            .heightIn(max = 150.dp),
                     )
+                } else if (state.openingTitle.isNotBlank()) {
+                    Text(
+                        text = state.openingTitle,
+                        color = Color.White,
+                        fontSize = 38.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            // Immersive smooth gradient progress bar & Ready status chrome (vanishes early at 0.00 -> 0.14)
+            Column(
+                modifier = Modifier.graphicsLayer {
+                    val frame = evaluateOpeningRevealFrame(revealProgress())
+                    alpha = frame.chromeAlpha * enterAlpha()
+                    translationY = frame.chromeOffsetYDp.dp.toPx()
+                },
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Canvas(
+                    modifier = Modifier
+                        .width(260.dp)
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                ) {
+                    val p = displayProgress().coerceIn(0f, 1f)
+                    val radius = CornerRadius(size.height / 2f, size.height / 2f)
+                    drawRoundRect(
+                        color = Color.White.copy(alpha = 0.16f),
+                        cornerRadius = radius,
+                    )
+                    if (p > 0.002f) {
+                        val fillW = (size.width * p).coerceAtLeast(size.height)
+                        drawRoundRect(
+                            brush = Brush.horizontalGradient(
+                                colors = if (isReadyBeat) {
+                                    listOf(theme.accent, Color.White.copy(alpha = 0.92f))
+                                } else {
+                                    listOf(
+                                        theme.accent.copy(alpha = 0.85f),
+                                        theme.accent,
+                                        Color.White.copy(alpha = 0.85f),
+                                    )
+                                },
+                                startX = 0f,
+                                endX = fillW,
+                            ),
+                            size = Size(fillW, size.height),
+                            cornerRadius = radius,
+                        )
+                    }
+                }
+
+                if (isReadyBeat) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color.Black.copy(alpha = 0.52f))
+                            .border(1.dp, theme.accent.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = DesktopPlayerIcons.Check,
+                            contentDescription = null,
+                            tint = theme.accent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = "Ready",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "100%",
+                            color = theme.accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                        )
+                    }
+                } else {
+                    val pct by remember {
+                        derivedStateOf { (displayProgress() * 100f).roundToInt().coerceIn(0, 99) }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            color = theme.accent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = state.openingMessage?.takeIf { it.isNotBlank() } ?: "Preparing stream...",
+                            color = Color.White.copy(alpha = 0.80f),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "$pct%",
+                            color = Color.White.copy(alpha = 0.58f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                        )
+                    }
                 }
             }
         }
@@ -2937,6 +3552,8 @@ private fun LiveStatsHudCard(
                 "Color" to "${pri}TM: $tm"
             },
             stats.bufferedAheadSec.takeIf { it.isNotBlank() }?.let { "Buffer Ahead" to it },
+            stats.presentedFpsText.takeIf { it.isNotBlank() }?.let { "Present" to it },
+            stats.frameJitterText.takeIf { it.isNotBlank() }?.let { "Frame Time" to it },
             stats.droppedFrames.takeIf { it.isNotBlank() }?.let { "Dropped" to it },
             stats.p2pSpeedText.takeIf { it.isNotBlank() }?.let { "P2P" to "$it (${stats.p2pPeersText})" },
         )

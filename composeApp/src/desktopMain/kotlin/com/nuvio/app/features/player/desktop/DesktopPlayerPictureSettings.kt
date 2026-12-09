@@ -38,6 +38,8 @@ internal data class DesktopPlayerLiveStats(
     val bitrateMbps: String = "",
     val bufferedAheadSec: String = "",
     val droppedFrames: String = "",
+    val presentedFpsText: String = "",
+    val frameJitterText: String = "",
     val p2pSpeedText: String = "",
     val p2pPeersText: String = "",
 )

@@ -538,12 +538,9 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
 }
 
 @Composable
-private fun PlayerScreenRuntime.BindPlayerUiVisibilityEffects() {
-    val folded = LocalFold.current != null
-
-    // The engine publishes a playback snapshot every 250ms. Reading the raw snapshot here
-    // would restart these effects four times per second, so the state flags and the position
-    // are read through a derived state that only changes when the values really change.
+private fun PlayerScreenRuntime.rememberPlayerSnapshotSignals(): PlayerSnapshotSignals {
+    // The engine publishes playback snapshots sub-second; derivedStateOf ensures effects
+    // only restart when discrete whole-second playback flags or duration actually change.
     val snapshotSignals by remember(this) {
         derivedStateOf {
             val snapshot = playbackSnapshot
@@ -556,6 +553,13 @@ private fun PlayerScreenRuntime.BindPlayerUiVisibilityEffects() {
             )
         }
     }
+    return snapshotSignals
+}
+
+@Composable
+private fun PlayerScreenRuntime.BindPlayerUiVisibilityEffects() {
+    val folded = LocalFold.current != null
+    val snapshotSignals = rememberPlayerSnapshotSignals()
 
     LaunchedEffect(
         folded,
@@ -661,6 +665,7 @@ private fun PlayerScreenRuntime.BindPlayerUiVisibilityEffects() {
 @Composable
 private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
     val networkCondition = rememberNetworkCondition()
+    val snapshotSignals = rememberPlayerSnapshotSignals()
     val shuffleProfile by remember {
         EpisodeShuffleRepository.ensureLoaded()
         EpisodeShuffleRepository.uiState
@@ -778,16 +783,16 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
     }
 
     LaunchedEffect(
-        playbackSnapshot.positionMs,
-        playbackSnapshot.isLoading,
+        snapshotSignals.positionSeconds,
+        snapshotSignals.isLoading,
         skipIntervals,
         playerSettingsUiState.autoSkipSegmentTypes,
         playerController,
         initialLoadCompleted,
         activeInitialPositionMs,
         activeInitialProgressFraction,
-        playbackSnapshot.durationMs,
-        playbackSnapshot.isPlaying,
+        snapshotSignals.durationMs,
+        snapshotSignals.isPlaying,
         playerSettingsUiState.skipIntroEnabled,
         isScrubbingTimeline,
         initialSeekApplied,
@@ -961,7 +966,7 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
 
     LaunchedEffect(
         activePlaybackKey,
-        playbackSnapshot,
+        snapshotSignals,
         playbackSnapshotKey,
         initialSeekApplied,
         isScrubbingTimeline,

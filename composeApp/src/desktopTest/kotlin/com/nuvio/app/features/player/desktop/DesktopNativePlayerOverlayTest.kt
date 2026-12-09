@@ -62,6 +62,15 @@ class DesktopNativePlayerOverlayTest {
             shouldOverlayReceiveTimeUpdates(
                 chromeTarget = false,
                 chromeMounted = false,
+                activeModal = DesktopPlayerModal.Subtitles,
+                skipPromptVisible = true,
+                skipPromptDismissed = false,
+            ),
+        )
+        assertFalse(
+            shouldOverlayReceiveTimeUpdates(
+                chromeTarget = false,
+                chromeMounted = false,
                 activeModal = DesktopPlayerModal.Picture,
                 skipPromptVisible = false,
                 skipPromptDismissed = false,
@@ -154,5 +163,32 @@ class DesktopNativePlayerOverlayTest {
                 ),
             ),
         )
+    }
+
+    @Test
+    fun `frame pacing tracker ignores duplicate seq redraws and computes fps and p95 interval`() {
+        DesktopFramePacingTracker.reset()
+        try {
+            val frameStepNs = 41_666_667L // 24 fps
+            var now = 1_000_000_000L
+            for (seq in 1L..20L) {
+                DesktopFramePacingTracker.recordFrame(seq = seq, zeroCopy = true, nowNanos = now)
+                // Simulate UI-only repaint for the same video frame seq 4ms later: must not affect stats.
+                DesktopFramePacingTracker.recordFrame(seq = seq, zeroCopy = true, nowNanos = now + 4_000_000L)
+                now += frameStepNs
+            }
+            val snap = DesktopFramePacingTracker.snapshot()
+            assertEquals(19, snap.sampleCount)
+            assertTrue(snap.zeroCopyActive)
+            assertTrue(snap.presentedFps in 23.5..24.5, "expected ~24fps, got ${snap.presentedFps}")
+            assertTrue(snap.p95IntervalMs in 41.0..42.5, "expected ~41.7ms p95, got ${snap.p95IntervalMs}")
+
+            DesktopFramePacingTracker.reset()
+            val cleared = DesktopFramePacingTracker.snapshot()
+            assertEquals(0, cleared.sampleCount)
+            assertFalse(cleared.zeroCopyActive)
+        } finally {
+            DesktopFramePacingTracker.reset()
+        }
     }
 }

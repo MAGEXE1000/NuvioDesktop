@@ -1,14 +1,21 @@
 package com.nuvio.app.features.player
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -17,18 +24,25 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.ui.awt.SwingPanel
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.awt.SwingPanel
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import com.nuvio.app.core.nativeopt.WindowsRustCore
@@ -38,15 +52,21 @@ import com.nuvio.app.core.ui.PresenceSnapshot
 import com.nuvio.app.features.player.desktop.DesktopComposeVideoSurface
 import com.nuvio.app.features.player.desktop.DesktopHostOs
 import com.nuvio.app.features.player.desktop.DesktopInlinePlayerOverlay
+import com.nuvio.app.features.player.desktop.DesktopLatAmSubtitleTranslator
 import com.nuvio.app.features.player.desktop.DesktopNativePlayerOverlay
 import com.nuvio.app.features.player.desktop.DesktopPlayerPictureInPicture
+import com.nuvio.app.features.player.desktop.DesktopSubtitleDropBus
 import com.nuvio.app.features.player.desktop.NativePlayerBridge
 import com.nuvio.app.features.player.desktop.NativePlayerController
 import com.nuvio.app.features.player.desktop.NativePlayerHost
+import com.nuvio.app.features.player.desktop.computeEndCreditsVideoTransform
 import com.nuvio.app.features.player.desktop.desktopFullscreenChanges
+import com.nuvio.app.features.player.desktop.installDesktopSubtitleDropTarget
 import com.nuvio.app.features.audiosync.createDesktopAudioSyncFallback
+import com.nuvio.app.features.audiosync.createDesktopInstantAudioSyncFallback
 import com.nuvio.app.features.autosync.AutoSyncMpvCoordinator
 import com.nuvio.app.features.autosync.DesktopAutoSyncMpvPlatform
+import com.nuvio.app.features.autosync.EmbeddedSubtitleTimelineLoader
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -178,8 +198,18 @@ private fun NativePlayerSurface(
             getSubtitleHeaders = subtitleHeaders,
             getPreferredLanguage = { PlayerSettingsRepository.uiState.value.preferredSubtitleLanguage },
             platform = DesktopAutoSyncMpvPlatform,
+            allowAutomaticStart = false,
             audioFallbackFactory = {
                 createDesktopAudioSyncFallback(
+                    scope = autoSyncScope,
+                    controller = controller,
+                    sourceUrl = sourceUrl,
+                    sourceHeaders = playbackHeaders,
+                    getSubtitleHeaders = subtitleHeaders,
+                )
+            },
+            forcedAudioFallbackFactory = {
+                createDesktopInstantAudioSyncFallback(
                     scope = autoSyncScope,
                     controller = controller,
                     sourceUrl = sourceUrl,
@@ -276,6 +306,20 @@ private fun NativePlayerSurface(
         onDispose { uninstall?.invoke() }
     }
 
+    DisposableEffect(host, controller, hostFirstPaintComplete.value) {
+        val uninstallDrop = if (hostFirstPaintComplete.value) {
+            installDesktopSubtitleDropTarget(host) { droppedFile ->
+                DesktopLatAmSubtitleTranslator.cancelActive()
+                controller.setSubtitleUri(droppedFile.absolutePath)
+                controller.setSubtitleVisible(true)
+                DesktopSubtitleDropBus.notifyDropped(droppedFile.name)
+            }
+        } else {
+            null
+        }
+        onDispose { uninstallDrop?.invoke() }
+    }
+
     LaunchedEffect(
         controller,
         sourceAvailable,
@@ -328,13 +372,42 @@ private fun NativePlayerSurface(
         }
     }
 
+    LaunchedEffect(sourceUrl, playbackHeaders, sourceAvailable) {
+        if (!sourceAvailable ||
+            !(sourceUrl.startsWith("http://", ignoreCase = true) || sourceUrl.startsWith("https://", ignoreCase = true))
+        ) {
+            return@LaunchedEffect
+        }
+        if (isLocalLoopbackHttpUrl(sourceUrl)) {
+            withTimeoutOrNull(30_000L) {
+                localLoopbackStartupReady.await()
+            }
+            delay(1_200L)
+        } else {
+            delay(3_200L)
+        }
+        EmbeddedSubtitleTimelineLoader.prefetch(autoSyncScope, sourceUrl, playbackHeaders)
+    }
+
     LaunchedEffect(controller, resizeMode) {
         controller.setResizeMode(resizeMode)
     }
 
-    LaunchedEffect(controller, playerControlsState) {
-        controller.updateControls(playerControlsState)
-        DesktopPlayerPictureInPicture.setWindowTitle(playerControlsState.pipWindowTitle)
+    if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+        LaunchedEffect(
+            controller,
+            playerControlsState.controlsVisible,
+            playerControlsState.pipWindowTitle,
+        ) {
+            val latest = latestControlsState.value
+            controller.updateControls(latest)
+            DesktopPlayerPictureInPicture.setWindowTitle(latest.pipWindowTitle)
+        }
+    } else {
+        LaunchedEffect(controller, playerControlsState) {
+            controller.updateControls(playerControlsState)
+            DesktopPlayerPictureInPicture.setWindowTitle(playerControlsState.pipWindowTitle)
+        }
     }
 
     LaunchedEffect(controller) {
@@ -378,29 +451,42 @@ private fun NativePlayerSurface(
         }
     }
 
+    var firstVideoFrameDrawn by remember(sourceUrl) { mutableStateOf(false) }
     LaunchedEffect(controller) {
         while (true) {
+            var nextDelayMs = 250L
             if (!controller.isReleasing) {
-                if (mprisPlayer != null) {
-                    val (snapshot, paused) = withContext(Dispatchers.IO) {
+                val snapshot = if (mprisPlayer != null) {
+                    val (snap, paused) = withContext(Dispatchers.IO) {
                         controller.snapshot() to controller.isPausedForMediaControls()
                     }
-                    if (!snapshot.isLoading && (snapshot.positionMs > 0L || snapshot.videoWidth > 0 || snapshot.durationMs > 0L)) {
-                        latestLocalLoopbackStartupReady.value.complete(Unit)
-                    }
-                    onSnapshot(snapshot)
                     mprisPlayer.setPlaying(!paused)
+                    snap
                 } else {
-                    val snapshot = withContext(Dispatchers.IO) {
+                    withContext(Dispatchers.IO) {
                         controller.snapshot()
                     }
-                    if (!snapshot.isLoading && (snapshot.positionMs > 0L || snapshot.videoWidth > 0 || snapshot.durationMs > 0L)) {
-                        latestLocalLoopbackStartupReady.value.complete(Unit)
+                }
+                if (!snapshot.isLoading && (snapshot.positionMs > 0L || snapshot.videoWidth > 0 || snapshot.durationMs > 0L)) {
+                    latestLocalLoopbackStartupReady.value.complete(Unit)
+                    if (DesktopHostOs.current != DesktopHostOs.WINDOWS || !streamingFriendlyMode) {
+                        firstVideoFrameDrawn = true
                     }
-                    onSnapshot(snapshot)
+                }
+                onSnapshot(snapshot)
+                val controls = latestControlsState.value
+                nextDelayMs = if (
+                    snapshot.isLoading ||
+                    snapshot.isSeeking ||
+                    controls.controlsVisible ||
+                    controls.showOpeningOverlay
+                ) {
+                    200L
+                } else {
+                    500L
                 }
             }
-            delay(250L)
+            delay(nextDelayMs)
         }
     }
 
@@ -409,11 +495,32 @@ private fun NativePlayerSurface(
     val useComposeVideoSurface = DesktopHostOs.current == DesktopHostOs.WINDOWS &&
         streamingFriendlyMode &&
         !isInPip
+    val videoFirstFrameReady = if (useComposeVideoSurface) {
+        firstVideoFrameDrawn
+    } else {
+        !playerControlsState.showOpeningOverlay
+    }
+
+    var creditsExpandedByUser by remember(sourceUrl, playerControlsState.nextEpisodeVisible) {
+        mutableStateOf(false)
+    }
+    val endCreditsShrinkActive = useComposeVideoSurface &&
+        playerControlsState.nextEpisodeVisible &&
+        !isInPip &&
+        !playerControlsState.showOpeningOverlay &&
+        playerControlsState.playbackErrorMessage.isBlank() &&
+        !creditsExpandedByUser
+    val endCreditsShrinkProgress by animateFloatAsState(
+        targetValue = if (endCreditsShrinkActive) 1f else 0f,
+        animationSpec = tween(durationMillis = 460, easing = FastOutSlowInEasing),
+    )
+    var playerContainerSize by remember { mutableStateOf(IntSize.Zero) }
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black),
+            .onSizeChanged { playerContainerSize = it }
+            .background(if (endCreditsShrinkProgress > 0.02f) Color(0xFF0A0C10) else Color.Black),
         contentAlignment = Alignment.Center,
     ) {
         // SwingPanel keeps the stable AWT host. In streaming-friendly Compose video mode it
@@ -434,11 +541,50 @@ private fun NativePlayerSurface(
         }
 
         if (useComposeVideoSurface && !controller.isReleasing) {
+            val creditsTransform = computeEndCreditsVideoTransform(
+                progress = endCreditsShrinkProgress,
+                containerW = playerContainerSize.width.toFloat(),
+                containerH = playerContainerSize.height.toFloat(),
+            )
             DesktopComposeVideoSurface(
                 controller = controller,
                 sourceKey = sourceUrl,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = creditsTransform.scale
+                        scaleY = creditsTransform.scale
+                        translationX = creditsTransform.translationX
+                        translationY = creditsTransform.translationY
+                        if (endCreditsShrinkProgress > 0.01f) {
+                            clip = true
+                            shape = RoundedCornerShape(creditsTransform.cornerRadiusDp.dp)
+                        }
+                    },
+                onFirstFrameDrawn = { firstVideoFrameDrawn = true },
             )
+            if (endCreditsShrinkActive && endCreditsShrinkProgress > 0.7f && playerContainerSize.width > 0 && playerContainerSize.height > 0) {
+                val previewLeftPx = (playerContainerSize.width * 0.045f).roundToInt()
+                val previewTopPx = (playerContainerSize.height * 0.08f + playerContainerSize.height * 0.54f).roundToInt() + 8
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .offset { IntOffset(previewLeftPx, previewTopPx) }
+                        .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(999.dp))
+                        .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
+                        .clickable {
+                            creditsExpandedByUser = true
+                            latestOnPlayerControlsEvent.value("dismissNextEpisode", 0.0)
+                        }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = "Watch Credits",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
         }
 
         // Placeholder overlay shown when video has moved to PiP window
@@ -473,6 +619,7 @@ private fun NativePlayerSurface(
             DesktopInlinePlayerOverlay(
                 controller = controller,
                 state = playerControlsState,
+                videoFirstFrameReady = videoFirstFrameReady,
                 onScrubChange = { latestOnPlayerControlsScrubChange.value(it) },
                 onScrubFinished = { latestOnPlayerControlsScrubFinished.value(it) },
             )
@@ -485,6 +632,7 @@ private fun NativePlayerSurface(
                 controller = controller,
                 state = playerControlsState,
                 isInPip = isInPip,
+                videoFirstFrameReady = videoFirstFrameReady,
                 onScrubChange = { latestOnPlayerControlsScrubChange.value(it) },
                 onScrubFinished = { latestOnPlayerControlsScrubFinished.value(it) },
             )

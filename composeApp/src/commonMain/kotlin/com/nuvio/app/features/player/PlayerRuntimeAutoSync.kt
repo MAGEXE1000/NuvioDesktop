@@ -137,3 +137,24 @@ internal fun PlayerScreenRuntime.maybeAutoSyncPreferredSubtitleAtStart(
     controller.setSubtitleUriWithAutoSync(subtitle.url)
     return true
 }
+
+internal fun PlayerScreenRuntime.triggerOneClickAutoSync(): Boolean {
+    val controller = playerController as? AutoSyncPlayerController ?: return false
+    val target = selectedAddonSubtitle
+        ?: addonSubtitles.firstOrNull {
+            normalizeLanguageCode(it.language) == normalizeLanguageCode(playerSettingsUiState.preferredSubtitleLanguage)
+        }
+        ?: addonSubtitles.firstOrNull()
+        ?: return false
+    if (selectedAddonSubtitle == null) {
+        isUserExplicitSubtitleSelection = true
+        selectedAddonSubtitleId = target.selectionKey
+        selectedSubtitleIndex = -1
+        useCustomSubtitles = true
+        preferredSubtitleSelectionApplied = true
+        persistAddonSubtitlePreference(target)
+    }
+    subtitleAutoSyncState = SubtitleAutoSyncUiState()
+    controller.syncSubtitleOnDemand(target.url)
+    return true
+}

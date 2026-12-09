@@ -4,7 +4,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, Once, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::d3d_interop::D3d11WglInterop;
 
@@ -253,6 +253,20 @@ pub fn compute_capture_render_size(
     let rw = (((w * scale).round() as i32) & !1).clamp(MIN_CAPTURE_SIDE, max_w.max(MIN_CAPTURE_SIDE));
     let rh = (((h * scale).round() as i32) & !1).clamp(MIN_CAPTURE_SIDE, max_h.max(MIN_CAPTURE_SIDE));
     (rw, rh)
+}
+
+pub(crate) fn compute_source_bounded_capture_cap(
+    video_w: i32,
+    video_h: i32,
+    zero_copy: bool,
+) -> (i32, i32) {
+    if !zero_copy {
+        return (MAX_CAPTURE_WIDTH, MAX_CAPTURE_HEIGHT);
+    }
+    if video_w > 0 && video_h > 0 && video_w <= MAX_CAPTURE_WIDTH && video_h <= MAX_CAPTURE_HEIGHT {
+        return (MAX_CAPTURE_WIDTH, MAX_CAPTURE_HEIGHT);
+    }
+    (MAX_ZEROCOPY_CAPTURE_WIDTH, MAX_ZEROCOPY_CAPTURE_HEIGHT)
 }
 
 /// Shrinks the capture target rectangle to match the video's display aspect ratio when
@@ -1216,9 +1230,18 @@ impl CaptureRenderWorker {
         shared: Arc<CaptureRenderShared>,
         init_signal: Arc<(Mutex<Option<Result<(), String>>>, Condvar)>,
     ) {
+        struct MmcssGuard(*mut c_void);
+        impl Drop for MmcssGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    crate::win32::revert_mmcss_thread(self.0);
+                }
+            }
+        }
         unsafe {
             let _ = crate::win32::raise_current_thread_priority();
         }
+        let _mmcss_guard = MmcssGuard(unsafe { crate::win32::register_mmcss_playback_thread() });
         let notify_init = |result: Result<(), String>| {
             let (m, cv) = &*init_signal;
             if let Ok(mut g) = m.lock() {
@@ -1321,6 +1344,12 @@ impl CaptureRenderWorker {
 
         let mut back_pixels: Vec<u8> = Vec::new();
         let mut last_rendered_size: (i32, i32) = (0, 0);
+        let mut last_raw_size: (i32, i32) = (0, 0);
+        let mut cached_video_aspect: f64 = 0.0;
+        let mut cached_keep_aspect: bool = true;
+        let mut cached_panscan: f64 = 0.0;
+        let mut cached_video_src_size: (i32, i32) = (0, 0);
+        let mut last_aspect_query_at: Option<Instant> = None;
         let mut gl_consecutive_failures: u32 = 0;
         let mut was_zero_copy = false;
         let sw_fmt = CString::new("bgr0").expect("static");
@@ -1488,22 +1517,49 @@ impl CaptureRenderWorker {
             }
 
             let (raw_w, raw_h) = unpack_size(shared.desired_size.load(Ordering::SeqCst));
-            let (max_w, max_h) = if wants_zero_copy {
-                (MAX_ZEROCOPY_CAPTURE_WIDTH, MAX_ZEROCOPY_CAPTURE_HEIGHT)
-            } else {
-                (MAX_CAPTURE_WIDTH, MAX_CAPTURE_HEIGHT)
-            };
-            let (vp_w, vp_h) = compute_capture_render_size(raw_w, raw_h, max_w, max_h);
-            let video_aspect = {
+            let mode_changed = wants_zero_copy != was_zero_copy;
+            let raw_size_changed = (raw_w, raw_h) != last_raw_size;
+            let should_refresh_aspect = last_aspect_query_at
+                .map(|t| t.elapsed() >= Duration::from_millis(500))
+                .unwrap_or(true)
+                || cached_video_aspect <= 0.1
+                || cached_video_src_size.0 <= 0
+                || raw_size_changed
+                || mode_changed;
+            if should_refresh_aspect {
                 let out_a = get_property_f64(mpv, "video-out-params/aspect", 0.0);
-                if out_a.is_finite() && out_a > 0.1 {
+                cached_video_aspect = if out_a.is_finite() && out_a > 0.1 {
                     out_a
                 } else {
                     get_property_f64(mpv, "video-params/aspect", 0.0)
-                }
-            };
-            let keep_aspect = get_property_string(mpv, "keepaspect", "yes") != "no";
-            let panscan = get_property_f64(mpv, "panscan", 0.0).max(0.0);
+                };
+                cached_keep_aspect = get_property_string(mpv, "keepaspect", "yes") != "no";
+                cached_panscan = get_property_f64(mpv, "panscan", 0.0).max(0.0);
+                let src_dw = get_property_i64(mpv, "video-out-params/dw", 0) as i32;
+                let src_dh = get_property_i64(mpv, "video-out-params/dh", 0) as i32;
+                cached_video_src_size = if src_dw >= MIN_CAPTURE_SIDE && src_dh >= MIN_CAPTURE_SIDE {
+                    (src_dw, src_dh)
+                } else {
+                    let vw = get_property_i64(mpv, "video-params/w", 0) as i32;
+                    let vh = get_property_i64(mpv, "video-params/h", 0) as i32;
+                    if vw >= MIN_CAPTURE_SIDE && vh >= MIN_CAPTURE_SIDE {
+                        (vw, vh)
+                    } else {
+                        (0, 0)
+                    }
+                };
+                last_aspect_query_at = Some(Instant::now());
+                last_raw_size = (raw_w, raw_h);
+            }
+            let (max_w, max_h) = compute_source_bounded_capture_cap(
+                cached_video_src_size.0,
+                cached_video_src_size.1,
+                wants_zero_copy,
+            );
+            let (vp_w, vp_h) = compute_capture_render_size(raw_w, raw_h, max_w, max_h);
+            let video_aspect = cached_video_aspect;
+            let keep_aspect = cached_keep_aspect;
+            let panscan = cached_panscan;
             let (render_w, render_h) = compute_aspect_fitted_render_size(
                 vp_w,
                 vp_h,
@@ -1512,7 +1568,6 @@ impl CaptureRenderWorker {
                 panscan,
             );
             let size_changed = (render_w, render_h) != last_rendered_size;
-            let mode_changed = wants_zero_copy != was_zero_copy;
 
             if (update_flags & MPV_RENDER_UPDATE_FRAME) == 0 && !size_changed && !mode_changed {
                 let flushed = unsafe {
@@ -1549,7 +1604,6 @@ impl CaptureRenderWorker {
             unsafe {
                 match &mut backend {
                     RenderBackend::OpenGl(gl) => {
-                        let _ = (gl.wgl_make_current)(gl.dummy_dc, gl.hglrc);
                         if wants_zero_copy {
                             if gl.d3d_interop.is_none() {
                                 let proc_ctx_ptr: *mut c_void = (&mut *gl._proc_ctx as *mut GlProcCtx).cast();
@@ -1894,5 +1948,15 @@ mod tests {
             compute_aspect_fitted_render_size(1920, 1080, 1.5, false, 0.0),
             (1920, 1080),
         );
+    }
+
+    #[test]
+    fn bounds_zerocopy_capture_cap_for_1080p_and_4k_sources() {
+        assert_eq!(compute_source_bounded_capture_cap(1920, 1080, false), (1920, 1080));
+        assert_eq!(compute_source_bounded_capture_cap(3840, 2160, false), (1920, 1080));
+        assert_eq!(compute_source_bounded_capture_cap(1280, 720, true), (1920, 1080));
+        assert_eq!(compute_source_bounded_capture_cap(1920, 1080, true), (1920, 1080));
+        assert_eq!(compute_source_bounded_capture_cap(3840, 2160, true), (3840, 2160));
+        assert_eq!(compute_source_bounded_capture_cap(0, 0, true), (3840, 2160));
     }
 }

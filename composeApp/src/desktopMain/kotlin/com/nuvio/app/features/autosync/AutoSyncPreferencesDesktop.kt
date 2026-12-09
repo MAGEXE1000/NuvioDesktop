@@ -16,7 +16,7 @@ internal object AutoSyncPreferencesDesktop {
         if (initialized) return
         val store = DesktopStorage.store("nuvio_autosync_settings")
         AutoSyncPreferencesRepository.installPersistence(
-            load = { store.getBoolean(ProfileScopedKey.of(preferredSubtitleAutoSyncOnStartKey)) },
+            load = { store.getBoolean(ProfileScopedKey.of(preferredSubtitleAutoSyncOnStartKey)) ?: false },
             save = { store.putBoolean(ProfileScopedKey.of(preferredSubtitleAutoSyncOnStartKey), it) },
             loadAggressiveMode = { store.getBoolean(ProfileScopedKey.of(aggressiveModeKey)) },
             saveAggressiveMode = { store.putBoolean(ProfileScopedKey.of(aggressiveModeKey), it) },

@@ -1,5 +1,6 @@
 use std::ffi::{c_int, c_void, CString};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use crate::win32::{GetProcAddress, LoadLibraryA};
 
@@ -358,11 +359,46 @@ pub struct D3d11WglInterop {
     render_gl_dx_obj: Handle,
     render_gl_tex: u32,
     render_gl_fbo: u32,
+    render_target_cleared: bool,
     slots: [SharedSlot; INTEROP_SLOT_COUNT],
     width: i32,
     height: i32,
     generation: u64,
     write_idx: usize,
+}
+
+unsafe fn wait_d3d11_query_ready(ctx: *mut c_void, query: *mut c_void) {
+    if ctx.is_null() || query.is_null() {
+        return;
+    }
+    let spin_start = Instant::now();
+    let mut done: u32 = 0;
+    for _ in 0..8 {
+        let hr = d3d11_ctx_get_data(
+            ctx,
+            query,
+            (&mut done as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            0,
+        );
+        if hr == 0 && done != 0 {
+            return;
+        }
+        std::thread::yield_now();
+    }
+    while spin_start.elapsed() < Duration::from_millis(8) {
+        let hr = d3d11_ctx_get_data(
+            ctx,
+            query,
+            (&mut done as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            0,
+        );
+        if hr == 0 && done != 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 impl D3d11WglInterop {
@@ -553,6 +589,7 @@ impl D3d11WglInterop {
             render_gl_dx_obj: ptr::null_mut(),
             render_gl_tex: 0,
             render_gl_fbo: 0,
+            render_target_cleared: false,
             slots: [
                 SharedSlot::default(),
                 SharedSlot::default(),
@@ -601,6 +638,7 @@ impl D3d11WglInterop {
         }
         self.width = 0;
         self.height = 0;
+        self.render_target_cleared = false;
 
         // 1. Create one private non-shared D3D11 render target registered with WGL_NV_DX_interop2.
         // Rendering into this private target and GPU-copying via ID3D11DeviceContext::CopyResource
@@ -834,24 +872,7 @@ impl D3d11WglInterop {
         // Only synchronize against the query submitted 3 frames ago for this recycled slot
         // (virtually always already complete -> 0.0 ms stall while preventing GPU write races).
         if self.slots[slot_idx].query_pending && !self.slots[slot_idx].event_query.is_null() {
-            let mut done: u32 = 0;
-            for spin in 0..48 {
-                let hr = d3d11_ctx_get_data(
-                    self.d3d11_context,
-                    self.slots[slot_idx].event_query,
-                    (&mut done as *mut u32).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                    0,
-                );
-                if hr == 0 && done != 0 {
-                    break;
-                }
-                if spin < 8 {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(std::time::Duration::from_micros(250));
-                }
-            }
+            wait_d3d11_query_ready(self.d3d11_context, self.slots[slot_idx].event_query);
             self.slots[slot_idx].query_pending = false;
         }
 
@@ -869,10 +890,13 @@ impl D3d11WglInterop {
         if let Some(vp_fn) = self.procs.gl_viewport {
             vp_fn(0, 0, w, h);
         }
-        if let (Some(clear_col), Some(clear_fn)) = (self.procs.gl_clear_color, self.procs.gl_clear)
-        {
-            clear_col(0.0, 0.0, 0.0, 1.0);
-            clear_fn(GL_COLOR_BUFFER_BIT);
+        if !self.render_target_cleared {
+            if let (Some(clear_col), Some(clear_fn)) = (self.procs.gl_clear_color, self.procs.gl_clear)
+            {
+                clear_col(0.0, 0.0, 0.0, 1.0);
+                clear_fn(GL_COLOR_BUFFER_BIT);
+            }
+            self.render_target_cleared = true;
         }
         let ok = render_into_fbo(self.render_gl_fbo);
         if ok {
@@ -894,30 +918,15 @@ impl D3d11WglInterop {
         d3d11_ctx_end(self.d3d11_context, slot.event_query);
         d3d11_ctx_flush(self.d3d11_context);
 
-        // Wait synchronously for CopyResource completion (typically < 0.5 ms on GPU) so
-        // Skia D3D12 never samples the shared texture while Intel D3D11 is still resolving it.
-        if !slot.event_query.is_null() {
-            let mut done: u32 = 0;
-            for spin in 0..64 {
-                let hr = d3d11_ctx_get_data(
-                    self.d3d11_context,
-                    slot.event_query,
-                    (&mut done as *mut u32).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                    0,
-                );
-                if hr == 0 && done != 0 {
-                    break;
-                }
-                if spin < 16 {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(std::time::Duration::from_micros(100));
-                }
+        if slot.is_nt_handle {
+            // Wait only for NT-handle slots where cross-device visibility requires explicit sync;
+            // legacy D3D11_RESOURCE_MISC_SHARED slots synchronize 3 frames later on recycle.
+            if !slot.event_query.is_null() {
+                wait_d3d11_query_ready(self.d3d11_context, slot.event_query);
             }
             slot.query_pending = false;
         } else {
-            slot.query_pending = false;
+            slot.query_pending = !slot.event_query.is_null();
         }
 
         let nt_handle = slot.nt_handle as usize;

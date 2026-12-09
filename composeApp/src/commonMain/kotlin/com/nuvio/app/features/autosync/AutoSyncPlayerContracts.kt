@@ -20,6 +20,7 @@ internal interface AutoSyncPlayerController {
 
     /** A selection restored from an earlier episode: keep it if it fits, else search others. */
     fun setSubtitleUriWithRestoredAutoSync(url: String)
+    fun syncSubtitleOnDemand(url: String) = setSubtitleUriWithSelectedAutoSync(url)
     fun setAutoSyncAppliedListener(
         listener: ((subtitleUrl: String, delayMs: Int) -> Unit)?,
     )
