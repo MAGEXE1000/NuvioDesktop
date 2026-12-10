@@ -2992,6 +2992,8 @@ private fun OpeningOverlayRevealHost(
     val enterAlpha = remember { Animatable(if (visible) 1f else 0f) }
     val revealProgressState = remember { mutableFloatStateOf(0f) }
     val displayProgressState = remember { mutableFloatStateOf(0f) }
+    val shaderTimeState = remember { mutableFloatStateOf(0f) }
+    val readyBeatProgressState = remember { mutableFloatStateOf(0f) }
     var firstFrameFallbackElapsed by remember { mutableStateOf(false) }
     val latestOpeningProgress = rememberUpdatedState(state.openingProgress)
 
@@ -3014,6 +3016,24 @@ private fun OpeningOverlayRevealHost(
     }
 
     val curtainHeld = visible || (isMounted && !videoFirstFrameReady && !firstFrameFallbackElapsed)
+
+    // Continuous native-refresh clock for the background SKSL eclipse shader (zero work when unmounted)
+    LaunchedEffect(isMounted) {
+        if (!isMounted) return@LaunchedEffect
+        var prevNanos = 0L
+        while (true) {
+            withFrameNanos { nowNanos ->
+                if (prevNanos != 0L && nowNanos > prevNanos) {
+                    val deltaMs = (nowNanos - prevNanos) / 1_000_000f
+                    shaderTimeState.floatValue = advanceOpeningShaderTimeSeconds(
+                        currentTimeSeconds = shaderTimeState.floatValue,
+                        frameDeltaMs = deltaMs,
+                    )
+                }
+                prevNanos = nowNanos
+            }
+        }
+    }
 
     // Smooth 120Hz progress glide while loading (zero recompositions on bar fill)
     LaunchedEffect(isMounted, isExiting, curtainHeld) {
@@ -3042,6 +3062,7 @@ private fun OpeningOverlayRevealHost(
             }
             isExiting = false
             isReadyBeat = false
+            readyBeatProgressState.floatValue = 0f
             isMounted = true
             onRevealActiveChanged(true)
             revealProgressState.floatValue = 0f
@@ -3070,16 +3091,29 @@ private fun OpeningOverlayRevealHost(
                 }
             }
             displayProgressState.floatValue = 1f
-            // 2. "Ready" beat with subtle luminous glow while frame #1 is already settled underneath
+            // 2. Smooth 280ms "Ready" beat ramp while frame #1 settles underneath
             isReadyBeat = true
-            delay(280L)
-            // 3. Immersive 1040ms ripple + portal zoom-through reveal
+            var readyElapsedMs = 0f
+            var readyPrevNanos = 0L
+            val readyDurationMs = 280f
+            while (readyElapsedMs < readyDurationMs) {
+                withFrameNanos { nowNanos ->
+                    if (readyPrevNanos != 0L && nowNanos > readyPrevNanos) {
+                        val deltaMs = (nowNanos - readyPrevNanos) / 1_000_000f
+                        readyElapsedMs = advanceOpeningRevealClockMs(readyElapsedMs, deltaMs)
+                    }
+                    readyPrevNanos = nowNanos
+                    readyBeatProgressState.floatValue = (readyElapsedMs / readyDurationMs).coerceIn(0f, 1f)
+                }
+            }
+            readyBeatProgressState.floatValue = 1f
+            // 3. Immersive 1120ms radial halftone eclipse sweep + logo zoom-through reveal
             isExiting = true
             revealProgressState.floatValue = 0f
             repeat(2) { withFrameNanos { } }
             var elapsedMs = 0f
             var prevFrameNanos = 0L
-            val durationMs = 1040f
+            val durationMs = 1120f
             while (elapsedMs < durationMs) {
                 withFrameNanos { nowNanos ->
                     if (prevFrameNanos != 0L && nowNanos > prevFrameNanos) {
@@ -3096,6 +3130,7 @@ private fun OpeningOverlayRevealHost(
             isMounted = false
             isExiting = false
             isReadyBeat = false
+            readyBeatProgressState.floatValue = 0f
             onRevealActiveChanged(false)
             onRevealFinished()
         } else {
@@ -3116,7 +3151,9 @@ private fun OpeningOverlayRevealHost(
         isExiting = isExiting,
         isReadyBeat = isReadyBeat,
         displayProgress = { displayProgressState.floatValue },
+        readyBeatProgress = { readyBeatProgressState.floatValue },
         revealProgress = { revealProgressState.floatValue },
+        shaderTime = { shaderTimeState.floatValue },
         enterAlpha = { enterAlpha.value },
         onToggleFullscreen = onToggleFullscreen,
         onBack = onBack,
@@ -3131,55 +3168,38 @@ private fun OpeningOverlayView(
     isExiting: Boolean,
     isReadyBeat: Boolean,
     displayProgress: () -> Float,
+    readyBeatProgress: () -> Float,
     revealProgress: () -> Float,
+    shaderTime: () -> Float,
     enterAlpha: () -> Float,
     onToggleFullscreen: () -> Unit,
     onBack: () -> Unit,
 ) {
-    var frozenAmbientScale by remember { mutableFloatStateOf(1f) }
-    var frozenAmbientLogoScale by remember { mutableFloatStateOf(1f) }
-    val ambientScale: Float
-    val ambientLogoScale: Float
-    if (!isExiting) {
-        val ambientTransition = rememberInfiniteTransition(label = "opening_backdrop_breathe")
-        val animatedBackdropScale by ambientTransition.animateFloat(
-            initialValue = 1.0f,
-            targetValue = 1.045f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 7000, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "opening_backdrop_scale",
+    val eclipseRenderer = remember { OpeningEclipseRenderer() }
+    DisposableEffect(eclipseRenderer) {
+        onDispose { eclipseRenderer.close() }
+    }
+    var artworkSamples by remember(state.openingArtwork) { mutableStateOf<IntArray?>(null) }
+    var logoSamples by remember(state.openingLogo) { mutableStateOf<IntArray?>(null) }
+    val targetPalette = remember(artworkSamples, logoSamples, theme.accent) {
+        extractOpeningPaletteFromArgbPixels(
+            artworkArgb = artworkSamples,
+            logoArgb = logoSamples,
+            fallbackAccent = theme.accent,
         )
-        val animatedLogoScale by ambientTransition.animateFloat(
-            initialValue = 1.0f,
-            targetValue = 1.022f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 3600, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "opening_logo_breathe",
-        )
-        frozenAmbientScale = animatedBackdropScale
-        frozenAmbientLogoScale = animatedLogoScale
-        ambientScale = animatedBackdropScale
-        ambientLogoScale = animatedLogoScale
-    } else {
-        ambientScale = frozenAmbientScale
-        ambientLogoScale = frozenAmbientLogoScale
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Backdrop + dark veil (fades & zooms gently for 3D parallax revealing live video beneath)
+        // Subtle atmospheric movie backdrop (hands off cleanly into live video as the fluid wave opens)
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
                     val t = revealProgress()
                     val frame = evaluateOpeningRevealFrame(t)
-                    alpha = frame.backdropAlpha * enterAlpha()
-                    val breath = 1f + (ambientScale - 1f) * (1f - t.coerceIn(0f, 1f))
-                    val s = breath * frame.backdropScale
+                    alpha = evaluateOpeningEclipseBackdropAlpha(t) * enterAlpha()
+                    val breathe = 1f + 0.022f * (0.5f - 0.5f * kotlin.math.cos(shaderTime() * 0.85f)) * (1f - t.coerceIn(0f, 1f))
+                    val s = breathe * frame.backdropScale
                     scaleX = s
                     scaleY = s
                 }
@@ -3190,81 +3210,36 @@ private fun OpeningOverlayView(
                     model = state.openingArtwork,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
+                    onSuccess = { success ->
+                        artworkSamples = sampleArgbGridFromCoilImage(success.result.image)
+                    },
                     modifier = Modifier
                         .fillMaxSize()
-                        .alpha(0.48f),
+                        .alpha(0.34f),
                 )
             }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.56f)),
+                    .background(Color.Black.copy(alpha = 0.58f)),
             )
         }
 
-        // Radial cinema portal + dual luminous light ripples expanding from center (zero recompositions)
+        // Full-viewport fluid SKSL halftone aurora & radial sweep reveal (zero recompositions)
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val t = revealProgress()
-            if (t <= 0.001f) return@Canvas
-            val frame = evaluateOpeningRevealFrame(t)
-            val center = Offset(size.width * 0.5f, size.height * 0.5f)
-            val maxRadius = kotlin.math.hypot(size.width.toDouble(), size.height.toDouble()).toFloat() * 0.65f
-
-            if (frame.vignetteAlpha > 0.002f || frame.portalHaloAlpha > 0.002f) {
-                val radius = (maxRadius * (0.20f + 1.18f * frame.apertureProgress)).coerceAtLeast(1f)
-                val innerClearStop = (0.26f + 0.54f * frame.apertureProgress).coerceIn(0f, 0.86f)
-                val haloStop = (innerClearStop + 0.08f).coerceAtMost(0.95f)
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Transparent,
-                            innerClearStop to Color.Transparent,
-                            haloStop to theme.accent.copy(alpha = frame.portalHaloAlpha),
-                            1.0f to Color.Black.copy(alpha = frame.vignetteAlpha),
-                        ),
-                        center = center,
-                        radius = radius,
-                    ),
-                )
-            }
-
-            if (frame.ripple1Alpha > 0.002f && frame.ripple1RadiusFraction > 0.01f) {
-                val r1 = (maxRadius * frame.ripple1RadiusFraction).coerceAtLeast(1f)
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Transparent,
-                            0.72f to Color.Transparent,
-                            0.86f to theme.accent.copy(alpha = frame.ripple1Alpha),
-                            0.93f to Color.White.copy(alpha = frame.ripple1Alpha * 0.65f),
-                            1.0f to Color.Transparent,
-                        ),
-                        center = center,
-                        radius = r1,
-                    ),
-                    radius = r1,
-                    center = center,
-                )
-            }
-
-            if (frame.ripple2Alpha > 0.002f && frame.ripple2RadiusFraction > 0.01f) {
-                val r2 = (maxRadius * frame.ripple2RadiusFraction).coerceAtLeast(1f)
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Transparent,
-                            0.75f to Color.Transparent,
-                            0.89f to theme.accent.copy(alpha = frame.ripple2Alpha * 0.85f),
-                            0.95f to Color.White.copy(alpha = frame.ripple2Alpha * 0.5f),
-                            1.0f to Color.Transparent,
-                        ),
-                        center = center,
-                        radius = r2,
-                    ),
-                    radius = r2,
-                    center = center,
-                )
-            }
+            val timeSec = shaderTime()
+            val params = evaluateOpeningEclipseParams(
+                loadingProgress = displayProgress(),
+                readyBeatProgress = readyBeatProgress(),
+                revealProgress = revealProgress(),
+                enterAlpha = enterAlpha(),
+            )
+            eclipseRenderer.draw(
+                scope = this,
+                timeSeconds = timeSec,
+                params = params,
+                targetPalette = targetPalette,
+            )
         }
 
         // Top-right Fullscreen / Close buttons (glide away cleanly as the zoom begins)
@@ -3293,29 +3268,6 @@ private fun OpeningOverlayView(
             )
         }
 
-        // Radial glow bloom behind logo during takeoff
-        Box(
-            modifier = Modifier
-                .align(Alignment.Center)
-                .size(460.dp)
-                .graphicsLayer {
-                    val frame = evaluateOpeningRevealFrame(revealProgress())
-                    alpha = frame.glowAlpha * enterAlpha()
-                    val s = (0.85f + (frame.logoScale - 1f).coerceAtLeast(0f) * 0.42f)
-                    scaleX = s
-                    scaleY = s
-                }
-                .background(
-                    Brush.radialGradient(
-                        colors = listOf(
-                            theme.accent.copy(alpha = 0.55f),
-                            Color.White.copy(alpha = 0.16f),
-                            Color.Transparent,
-                        ),
-                    ),
-                ),
-        )
-
         // Centered Logo (seamless 1.0x -> 0.965x -> 5.2x GPU fly-through) + Loading Chrome underneath
         Column(
             modifier = Modifier
@@ -3335,8 +3287,8 @@ private fun OpeningOverlayView(
                     val ea = enterAlpha()
                     val frame = evaluateOpeningRevealFrame(t)
                     val enterGlide = 0.94f + 0.06f * ea
-                    val breath = 1f + (ambientLogoScale - 1f) * (1f - t.coerceIn(0f, 1f))
-                    val s = frame.logoScale * enterGlide * breath
+                    val logoBreathe = 1f + 0.011f * (0.5f - 0.5f * kotlin.math.cos(shaderTime() * 1.35f)) * (1f - t.coerceIn(0f, 1f))
+                    val s = frame.logoScale * enterGlide * logoBreathe
                     scaleX = s
                     scaleY = s
                     alpha = frame.logoAlpha * ea
@@ -3350,6 +3302,9 @@ private fun OpeningOverlayView(
                         desktopImageScaling = NuvioDesktopImageScaling.Auto,
                         filterQuality = FilterQuality.High,
                         contentScale = ContentScale.Fit,
+                        onSuccess = { success ->
+                            logoSamples = sampleArgbGridFromCoilImage(success.result.image, cols = 16, rows = 8)
+                        },
                         onError = { openingLogoError = true },
                         modifier = Modifier
                             .widthIn(max = 360.dp)

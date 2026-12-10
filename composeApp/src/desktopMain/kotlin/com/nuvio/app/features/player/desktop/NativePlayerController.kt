@@ -583,22 +583,31 @@ internal class NativePlayerController(
                             "attach created handle=$created source=${resolvedSource.toPlaybackLogKey()} " +
                                 "initialPositionMs=${pending.initialPositionMs}"
                         }
-                        applyRememberedVolume()
-                        updateControls(controlsState)
-                        setResizeMode(rememberedResizeMode)
-                        if (currentNowPlayingTitle.isNotEmpty() || currentArtworkUrl.isNotEmpty()) {
-                            setNowPlayingMetadata(currentNowPlayingTitle, currentNowPlayingSubtitle, currentArtworkUrl)
-                        }
-                        applyPendingSubtitleSettings()
-                        applyVideoPicture(DesktopPlayerPictureSettings.uiState.value)
-                        applyAudioEnhancement()
-                        val capW = requestedCaptureWidth
-                        val capH = requestedCaptureHeight
-                        if (capW >= 16 && capH >= 16) {
-                            runCatching { NativePlayerBridge.setCaptureTargetSize(created, capW, capH) }
-                        }
-                        pendingZeroCopyAdapterPtr?.let { adapterPtr ->
-                            runCatching { NativePlayerBridge.enableZeroCopyCapture(created, adapterPtr) }
+                        Thread({
+                            val stillActive = synchronized(lifecycleLock) {
+                                handle == created && !releaseRequested
+                            }
+                            if (!stillActive) return@Thread
+                            applyRememberedVolume()
+                            updateControls(controlsState)
+                            setResizeMode(rememberedResizeMode)
+                            if (currentNowPlayingTitle.isNotEmpty() || currentArtworkUrl.isNotEmpty()) {
+                                setNowPlayingMetadata(currentNowPlayingTitle, currentNowPlayingSubtitle, currentArtworkUrl)
+                            }
+                            applyPendingSubtitleSettings()
+                            applyVideoPicture(DesktopPlayerPictureSettings.uiState.value)
+                            applyAudioEnhancement()
+                            val capW = requestedCaptureWidth
+                            val capH = requestedCaptureHeight
+                            if (capW >= 16 && capH >= 16) {
+                                runCatching { NativePlayerBridge.setCaptureTargetSize(created, capW, capH) }
+                            }
+                            pendingZeroCopyAdapterPtr?.let { adapterPtr ->
+                                runCatching { NativePlayerBridge.enableZeroCopyCapture(created, adapterPtr) }
+                            }
+                        }, "nuvio-player-configure").apply {
+                            isDaemon = true
+                            start()
                         }
                     }
                 }.onFailure { error ->
@@ -673,7 +682,12 @@ internal class NativePlayerController(
     fun updateControls(state: PlayerControlsState) {
         if (lastControlsVisible != state.controlsVisible) {
             lastControlsVisible = state.controlsVisible
-            host.setControlsVisible(state.controlsVisible)
+            val visible = state.controlsVisible
+            if (SwingUtilities.isEventDispatchThread()) {
+                host.setControlsVisible(visible)
+            } else {
+                SwingUtilities.invokeLater { host.setControlsVisible(visible) }
+            }
         }
         val currentHandle = handle
         val current = currentHandle.takeIf { it != 0L } ?: run {

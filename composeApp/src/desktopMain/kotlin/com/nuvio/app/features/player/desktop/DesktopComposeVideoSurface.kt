@@ -656,7 +656,9 @@ internal fun DesktopComposeVideoSurface(
                 if (sentInitialTarget) {
                     delay(60L)
                 }
-                controller.setCaptureTargetSize(widthPx, heightPx)
+                withContext(Dispatchers.IO) {
+                    controller.setCaptureTargetSize(widthPx, heightPx)
+                }
                 sentInitialTarget = true
             }
         }
@@ -693,7 +695,12 @@ internal fun DesktopComposeVideoSurface(
                         d3d12HandlesRef.set(resolved)
                         handles = resolved
                         if (zeroCopyInitAttempted.compareAndSet(false, true)) {
-                            controller.enableZeroCopyCapture(resolved.adapterPtr)
+                            val adapterPtr = resolved.adapterPtr
+                            ZeroCopyDeferredReleaseExecutor.execute {
+                                if (!controller.isReleasing) {
+                                    controller.enableZeroCopyCapture(adapterPtr)
+                                }
+                            }
                         }
                     }
                 }

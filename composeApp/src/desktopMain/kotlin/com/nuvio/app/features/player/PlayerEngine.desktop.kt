@@ -62,6 +62,7 @@ import com.nuvio.app.features.player.desktop.NativePlayerHost
 import com.nuvio.app.features.player.desktop.computeEndCreditsVideoTransform
 import com.nuvio.app.features.player.desktop.desktopFullscreenChanges
 import com.nuvio.app.features.player.desktop.installDesktopSubtitleDropTarget
+import com.nuvio.app.features.player.desktop.prewarmOpeningEclipseShader
 import com.nuvio.app.features.audiosync.createDesktopAudioSyncFallback
 import com.nuvio.app.features.audiosync.createDesktopInstantAudioSyncFallback
 import com.nuvio.app.features.autosync.AutoSyncMpvCoordinator
@@ -162,9 +163,17 @@ private fun NativePlayerSurface(
     onError: (String?) -> Unit,
 ) {
     val platformDensity = LocalNuvioPlatformDensity.current
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.Default) {
+            prewarmOpeningEclipseShader()
+        }
+    }
     LaunchedEffect(sourceUrl) {
-        runCatching {
-            SingletonImageLoader.get(PlatformContext.INSTANCE).memoryCache?.clear()
+        delay(4_500L)
+        withContext(Dispatchers.IO) {
+            runCatching {
+                SingletonImageLoader.get(PlatformContext.INSTANCE).memoryCache?.clear()
+            }
         }
     }
     DisposableEffect(Unit) {
@@ -338,9 +347,11 @@ private fun NativePlayerSurface(
             return@LaunchedEffect
         }
         delay(16L)
-        runCatching {
-            NativePlayerBridge.ensureLoaded()
-            NativePlayerBridge.setStreamingFriendlyMode(streamingFriendlyMode)
+        withContext(Dispatchers.IO) {
+            runCatching {
+                NativePlayerBridge.ensureLoaded()
+                NativePlayerBridge.setStreamingFriendlyMode(streamingFriendlyMode)
+            }
         }
         val effectiveInitialPositionMs = controller.currentPositionMsForReattach(
             sourceUrl = sourceUrl,
@@ -365,10 +376,12 @@ private fun NativePlayerSurface(
 
     LaunchedEffect(controller, sourceAvailable, playWhenReady) {
         if (!sourceAvailable) return@LaunchedEffect
-        if (playWhenReady) {
-            controller.play()
-        } else {
-            controller.pause()
+        withContext(Dispatchers.IO) {
+            if (playWhenReady) {
+                controller.play()
+            } else {
+                controller.pause()
+            }
         }
     }
 
@@ -390,7 +403,9 @@ private fun NativePlayerSurface(
     }
 
     LaunchedEffect(controller, resizeMode) {
-        controller.setResizeMode(resizeMode)
+        withContext(Dispatchers.IO) {
+            controller.setResizeMode(resizeMode)
+        }
     }
 
     if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
@@ -400,12 +415,16 @@ private fun NativePlayerSurface(
             playerControlsState.pipWindowTitle,
         ) {
             val latest = latestControlsState.value
-            controller.updateControls(latest)
+            withContext(Dispatchers.IO) {
+                controller.updateControls(latest)
+            }
             DesktopPlayerPictureInPicture.setWindowTitle(latest.pipWindowTitle)
         }
     } else {
         LaunchedEffect(controller, playerControlsState) {
-            controller.updateControls(playerControlsState)
+            withContext(Dispatchers.IO) {
+                controller.updateControls(playerControlsState)
+            }
             DesktopPlayerPictureInPicture.setWindowTitle(playerControlsState.pipWindowTitle)
         }
     }
