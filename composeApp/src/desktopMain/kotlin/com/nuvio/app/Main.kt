@@ -6,6 +6,7 @@ import com.nuvio.app.features.autosync.AutoSyncPreferencesDesktop
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.awt.ComposeWindow
 import androidx.compose.ui.awt.SwingWindow
 import androidx.compose.ui.configureSwingGlobalsForCompose
 import androidx.compose.runtime.DisposableEffect
@@ -13,14 +14,19 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
+import co.touchlab.kermit.Logger
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.painterResource
+import org.jetbrains.compose.resources.stringResource
 import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
@@ -29,7 +35,10 @@ import androidx.compose.ui.unit.dp
 import com.nuvio.app.core.deeplink.handleAppUrl
 import com.nuvio.app.core.diagnostics.SentryInitializer
 import com.nuvio.app.core.nativeopt.WindowsRustCore
+import com.nuvio.app.core.storage.DesktopJnaBootstrap
 import com.nuvio.app.core.storage.DesktopStorage
+import com.nuvio.app.core.window.DesktopSystemTrayIcon
+import com.nuvio.app.core.window.shouldHideWindowToTray
 import com.nuvio.app.core.ui.NuvioTheme
 import com.nuvio.app.core.ui.ProvideDesktopWindowInsets
 import com.nuvio.app.core.ui.platformTouchScroll
@@ -60,20 +69,28 @@ import com.nuvio.app.features.settings.AppIconPlatform
 import com.nuvio.app.features.settings.AppIconRepository
 import com.nuvio.app.features.settings.DesktopPerformanceControl
 import com.nuvio.app.features.settings.DesktopPerformanceControlRegistry
+import com.nuvio.app.features.settings.DesktopTraySettings
 import com.nuvio.app.features.settings.WindowsAppShortcutIconUpdater
 import com.nuvio.app.features.settings.applyDesktopRendererPreference
 import com.nuvio.app.features.settings.transparentPreviewResource
 import java.awt.Desktop
 import java.awt.Frame
+import java.awt.Image
 import java.awt.Window
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.awt.Color as AwtColor
+import javax.imageio.ImageIO
 import javax.swing.JComponent
 import javax.swing.SwingUtilities
 import kotlin.system.exitProcess
+import nuvio.composeapp.generated.resources.Res
+import nuvio.composeapp.generated.resources.desktop_tray_open
+import nuvio.composeapp.generated.resources.desktop_tray_quit
 
 private val NuvioDesktopNativeBackground = AwtColor(0x0D, 0x0D, 0x0D)
 private const val MacosDarkAquaAppearance = "NSAppearanceNameDarkAqua"
+private val log = Logger.withTag("DesktopMain")
 
 @OptIn(ExperimentalComposeUiApi::class)
 fun main(args: Array<String>) {
@@ -86,6 +103,7 @@ fun main(args: Array<String>) {
         runCatching { NativePlayerBridge.initGtkEarly() }
     }
     applyDesktopRendererPreference()
+    DesktopJnaBootstrap.configure()
     ensureComposeSmoothScrollingDisabled()
     configureDesktopChrome()
     configureLinuxSwingGlobalsBeforeAwt()
@@ -123,6 +141,11 @@ fun main(args: Array<String>) {
 
     application {
         val appIconState by AppIconRepository.state.collectAsState()
+        val closeToTrayEnabled by DesktopTraySettings.closeToTray.collectAsState()
+        val trayController = remember { mutableStateOf<DesktopSystemTrayIcon?>(null) }
+        val mainWindow = remember { mutableStateOf<ComposeWindow?>(null) }
+        val trayOpenLabel = stringResource(Res.string.desktop_tray_open)
+        val trayQuitLabel = stringResource(Res.string.desktop_tray_quit)
         val smokePlayerUrl = (
             System.getProperty("nuvio.desktop.smokePlayerUrl")
                 ?: System.getenv("NUVIO_DESKTOP_SMOKE_PLAYER_URL")
@@ -178,8 +201,12 @@ fun main(args: Array<String>) {
         )
         val fullscreenController = remember { DesktopAppFullscreenController() }
         val closing = remember { AtomicBoolean(false) }
-        val closeApplication: () -> Unit = {
+        val quitApplication: () -> Unit = {
             if (closing.compareAndSet(false, true)) {
+                trayController.value?.let { controller ->
+                    runCatching { controller.remove() }
+                    trayController.value = null
+                }
                 Window.getWindows().forEach { openWindow ->
                     runCatching {
                         openWindow.isVisible = false
@@ -208,6 +235,20 @@ fun main(args: Array<String>) {
                 }
             }
         }
+        val closeApplication: () -> Unit = {
+            val window = mainWindow.value
+            if (
+                window != null &&
+                shouldHideWindowToTray(
+                    closeToTrayEnabled = closeToTrayEnabled,
+                    trayIconInstalled = trayController.value?.isInstalled == true,
+                )
+            ) {
+                window.isVisible = false
+            } else {
+                quitApplication()
+            }
+        }
 
         SwingWindow(
             onCloseRequest = closeApplication,
@@ -225,10 +266,75 @@ fun main(args: Array<String>) {
                 onMinimizeRequest = { windowState.isMinimized = true },
             )
             SideEffect {
+                mainWindow.value = window
                 window.background = NuvioDesktopNativeBackground
                 window.rootPane.background = NuvioDesktopNativeBackground
                 window.contentPane.background = NuvioDesktopNativeBackground
                 (window.contentPane as? JComponent)?.isOpaque = true
+            }
+            LaunchedEffect(
+                window,
+                appIconState.selected,
+                closeToTrayEnabled,
+                trayOpenLabel,
+                trayQuitLabel,
+            ) {
+                if (!closeToTrayEnabled || !DesktopTraySettings.isSupported) return@LaunchedEffect
+                val image = withContext(Dispatchers.IO) {
+                    loadDesktopTrayImage(appIconState.selected.key)
+                }
+                if (image == null) {
+                    DesktopTraySettings.setCloseToTray(false)
+                    return@LaunchedEffect
+                }
+                val controller = DesktopSystemTrayIcon(
+                    image = image,
+                    openLabel = trayOpenLabel,
+                    quitLabel = trayQuitLabel,
+                )
+                try {
+                    val installed = withContext(Dispatchers.Main) {
+                        controller.install(
+                            onOpen = {
+                                SwingUtilities.invokeLater {
+                                    windowState.isMinimized = false
+                                    (window as? Frame)?.let { frame ->
+                                        val state = frame.extendedState
+                                        if ((state and Frame.ICONIFIED) != 0) {
+                                            frame.extendedState = state and Frame.ICONIFIED.inv()
+                                        }
+                                    }
+                                    window.isVisible = true
+                                    if (DesktopHostOs.current == DesktopHostOs.WINDOWS && window.isDisplayable) {
+                                        runCatching {
+                                            val hwnd = AwtNativeViewResolver.resolveNativeViewPointer(window)
+                                            WindowsRustCore.bringWindowToFront(hwnd)
+                                        }
+                                    }
+                                    window.toFront()
+                                    window.requestFocus()
+                                }
+                            },
+                            onQuit = { SwingUtilities.invokeLater { quitApplication() } },
+                        )
+                    }
+                    if (installed) {
+                        trayController.value = controller
+                    } else {
+                        DesktopTraySettings.setCloseToTray(false)
+                        return@LaunchedEffect
+                    }
+                    awaitCancellation()
+                } finally {
+                    withContext(NonCancellable) {
+                        SwingUtilities.invokeLater {
+                            controller.remove()
+                            if (trayController.value === controller) {
+                                trayController.value = null
+                            }
+                        }
+                    }
+                }
             }
             LaunchedEffect(window, appIconState.selected) {
                 val selectedIcon = appIconState.selected
@@ -405,6 +511,28 @@ fun main(args: Array<String>) {
                 }
             }
         }
+    }
+}
+
+private fun loadDesktopTrayImage(iconKey: String): Image? {
+    val path = "icons/app-icon-$iconKey-transparent.png"
+    val stream = Thread.currentThread().contextClassLoader.getResourceAsStream(path)
+    if (stream == null) {
+        log.e { "Missing tray icon resource: $path" }
+        return null
+    }
+
+    return try {
+        val image = stream.use(ImageIO::read)
+        if (image == null || image.width <= 0 || image.height <= 0) {
+            log.e { "Invalid tray icon image: $path" }
+            null
+        } else {
+            image
+        }
+    } catch (error: IOException) {
+        log.e(error) { "Failed to read tray icon resource: $path" }
+        null
     }
 }
 

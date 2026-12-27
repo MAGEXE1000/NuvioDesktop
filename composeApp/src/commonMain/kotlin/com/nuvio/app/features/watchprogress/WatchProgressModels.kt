@@ -16,6 +16,7 @@ internal const val WatchProgressSourceTraktPlayback = "trakt_playback"
 internal const val WatchProgressSourceTraktHistory = "trakt_history"
 internal const val WatchProgressSourceTraktShowProgress = "trakt_show_progress"
 internal const val WatchProgressSourceSimklPlayback = "simkl_playback"
+internal const val WatchProgressSourceMdbListPlayback = "mdblist_playback"
 
 @Serializable
 enum class ContinueWatchingSectionStyle {
@@ -77,10 +78,17 @@ data class WatchProgressEntry(
     val normalizedProgressPercent: Float?
         get() = progressPercent?.coerceIn(0f, 100f)
 
+    /**
+     * Paused playback from MDBList stays resumable until the provider records the watch.
+     */
+    private val isProviderPlaybackPosition: Boolean
+        get() = source == WatchProgressSourceMdbListPlayback
+
     val isEffectivelyCompleted: Boolean
         get() = isCompleted ||
-            (normalizedProgressPercent?.let { it >= WatchProgressCompletionPercentThreshold } == true) ||
-            (durationMs > 0L && isWatchProgressComplete(lastPositionMs, durationMs, false))
+            (!isProviderPlaybackPosition &&
+                ((normalizedProgressPercent?.let { it >= WatchProgressCompletionPercentThreshold } == true) ||
+                    (durationMs > 0L && isWatchProgressComplete(lastPositionMs, durationMs, false))))
 
     val progressFraction: Float
         get() {

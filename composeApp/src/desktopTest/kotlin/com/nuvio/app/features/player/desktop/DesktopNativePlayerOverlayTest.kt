@@ -2,6 +2,7 @@ package com.nuvio.app.features.player.desktop
 
 import androidx.compose.ui.geometry.Offset
 import com.nuvio.app.features.player.PlayerControlsState
+import com.nuvio.app.features.player.formatPlayerControlsSeconds
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -190,5 +191,73 @@ class DesktopNativePlayerOverlayTest {
         } finally {
             DesktopFramePacingTracker.reset()
         }
+    }
+
+    @Test
+    fun `next episode card visual spec transitions to starting state and blocks double click`() {
+        val idle = resolveNextEpisodeCardVisualSpec(
+            playable = true,
+            triggered = false,
+            actionLabel = "Play",
+        )
+        assertEquals(NextEpisodeCardPhase.Idle, idle.phase)
+        assertTrue(idle.canTriggerPlay)
+        assertEquals("Play", idle.pillLabel)
+        assertFalse(idle.showShimmerBar)
+        assertFalse(idle.showSpinner)
+
+        val unplayable = resolveNextEpisodeCardVisualSpec(
+            playable = false,
+            triggered = false,
+            actionLabel = "Play",
+        )
+        assertEquals(NextEpisodeCardPhase.Idle, unplayable.phase)
+        assertFalse(unplayable.canTriggerPlay)
+        assertFalse(unplayable.showShimmerBar)
+
+        val starting = resolveNextEpisodeCardVisualSpec(
+            playable = true,
+            triggered = true,
+            actionLabel = "Play",
+        )
+        assertEquals(NextEpisodeCardPhase.Starting, starting.phase)
+        assertFalse(starting.canTriggerPlay)
+        assertEquals("Starting…", starting.pillLabel)
+        assertTrue(starting.showShimmerBar)
+        assertTrue(starting.showSpinner)
+    }
+
+    @Test
+    fun `introDB timestamp formatting keeps valid MM SS format past one hour`() {
+        assertEquals("00:00", formatPlayerControlsSeconds(-5.0))
+        assertEquals("00:00", formatPlayerControlsSeconds(Double.NaN))
+        assertEquals("01:05", formatPlayerControlsSeconds(65.0))
+        assertEquals("61:05", formatPlayerControlsSeconds(3_665.0))
+        assertEquals("120:00", formatPlayerControlsSeconds(7_200.0))
+    }
+
+    @Test
+    fun `stripReconnectStreamedLavfOption removes reconnect_streamed without touching other flags`() {
+        assertEquals(
+            "reconnect=1,reconnect_on_network_error=1,reconnect_on_http_error=%23%408,429,500,502,503,504,reconnect_delay_max=15",
+            stripReconnectStreamedLavfOption(
+                "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=%23%408,429,500,502,503,504,reconnect_delay_max=15",
+            ),
+        )
+        assertEquals(null, stripReconnectStreamedLavfOption("reconnect=1,reconnect_on_network_error=1"))
+        assertEquals(null, stripReconnectStreamedLavfOption(""))
+    }
+
+    @Test
+    fun `skip prompt visual spec confirms click and blocks double trigger`() {
+        val idle = resolveSkipPromptVisualSpec(triggered = false, promptLabel = "Skip Intro")
+        assertTrue(idle.canTrigger)
+        assertEquals("Skip Intro", idle.label)
+        assertFalse(idle.showCheckIcon)
+
+        val skipped = resolveSkipPromptVisualSpec(triggered = true, promptLabel = "Skip Intro")
+        assertFalse(skipped.canTrigger)
+        assertEquals("Skipped", skipped.label)
+        assertTrue(skipped.showCheckIcon)
     }
 }

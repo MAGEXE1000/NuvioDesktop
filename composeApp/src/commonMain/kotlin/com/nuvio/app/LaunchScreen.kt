@@ -49,9 +49,12 @@ import com.nuvio.app.core.ui.themePalette
 import com.nuvio.app.features.profiles.NuvioProfile
 import com.nuvio.app.features.profiles.ProfileBackgroundBackdrop
 import com.nuvio.app.features.settings.AppBrandWordmark
+import com.nuvio.app.features.settings.AppIconOption
 import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.app_brand_name
 import org.jetbrains.compose.resources.stringResource
+
+internal val launchWordmarkIcon = if (isIos) AppIconOption.ORIGINAL else null
 
 private val LaunchEaseOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 private val LaunchGlideEase = CubicBezierEasing(0.4f, 0f, 0.2f, 1f)
@@ -62,6 +65,8 @@ internal fun LaunchScreen(
     profile: NuvioProfile?,
     backdropVisible: Boolean,
     showProfiles: Boolean,
+    playIntro: Boolean = false,
+    onIntroFinished: () -> Unit = {},
     onLoadingShown: () -> Unit,
     modifier: Modifier = Modifier,
     backdropColor: Color? = null,
@@ -101,14 +106,18 @@ internal fun LaunchScreen(
             if (profilesVisible) {
                 profiles()
             } else {
-                LoadingContent()
+                LoadingContent(playIntro = playIntro, onIntroFinished = onIntroFinished)
             }
         }
     }
 }
 
 @Composable
-private fun LoadingContent() {
+private fun LoadingContent(
+    playIntro: Boolean,
+    onIntroFinished: () -> Unit,
+) {
+    val initialLaunch = remember { playIntro }
     var entered by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         entered = true
@@ -158,48 +167,58 @@ private fun LoadingContent() {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.graphicsLayer {
-                alpha = enterAlpha
-                scaleX = enterScale
-                scaleY = enterScale
-                translationY = enterTranslation.toPx()
+                alpha = if (initialLaunch) 1f else enterAlpha
+                scaleX = if (initialLaunch) 1f else enterScale
+                scaleY = if (initialLaunch) 1f else enterScale
+                translationY = if (initialLaunch) 0f else enterTranslation.toPx()
             },
         ) {
-            AppBrandWordmark(
-                contentDescription = stringResource(Res.string.app_brand_name),
-                modifier = Modifier.height(44.dp),
-            )
-            Spacer(modifier = Modifier.height(22.dp))
-            Canvas(
-                modifier = Modifier
-                    .width(120.dp)
-                    .height(2.5.dp)
-                    .graphicsLayer { alpha = barAlpha },
-            ) {
-                val radius = CornerRadius(size.height / 2f, size.height / 2f)
-                drawRoundRect(
-                    color = Color.White.copy(alpha = 0.12f),
-                    cornerRadius = radius,
+            if (initialLaunch) {
+                LaunchAnimation(onFinished = onIntroFinished)
+            } else {
+                AppBrandWordmark(
+                    icon = launchWordmarkIcon,
+                    contentDescription = stringResource(Res.string.app_brand_name),
+                    modifier = Modifier.height(44.dp),
                 )
-                val head = LaunchGlideEase.transform((phase / 0.68f).coerceIn(0f, 1f))
-                val tail = LaunchGlideEase.transform(((phase - 0.24f) / 0.76f).coerceIn(0f, 1f))
-                val leftFrac = lerp(-0.12f, 1.0f, tail).coerceIn(0f, 1f)
-                val rightFrac = lerp(0.0f, 1.12f, head).coerceIn(0f, 1f)
-                val segWidth = ((rightFrac - leftFrac) * size.width).coerceAtLeast(0f)
-                if (segWidth > 0.5f) {
-                    val startX = leftFrac * size.width
+            }
+            Spacer(modifier = Modifier.height(22.dp))
+            AnimatedVisibility(
+                visible = !playIntro,
+                enter = fadeIn(tween(durationMillis = 220, easing = LaunchEaseOut)),
+            ) {
+                Canvas(
+                    modifier = Modifier
+                        .width(120.dp)
+                        .height(2.5.dp)
+                        .graphicsLayer { alpha = barAlpha },
+                ) {
+                    val radius = CornerRadius(size.height / 2f, size.height / 2f)
                     drawRoundRect(
-                        brush = Brush.horizontalGradient(
-                            colors = listOf(
-                                accentColor.copy(alpha = 0.85f),
-                                Color.White.copy(alpha = 0.96f),
-                            ),
-                            startX = startX,
-                            endX = startX + segWidth,
-                        ),
-                        topLeft = Offset(startX, 0f),
-                        size = Size(width = segWidth, height = size.height),
+                        color = Color.White.copy(alpha = 0.12f),
                         cornerRadius = radius,
                     )
+                    val head = LaunchGlideEase.transform((phase / 0.68f).coerceIn(0f, 1f))
+                    val tail = LaunchGlideEase.transform(((phase - 0.24f) / 0.76f).coerceIn(0f, 1f))
+                    val leftFrac = lerp(-0.12f, 1.0f, tail).coerceIn(0f, 1f)
+                    val rightFrac = lerp(0.0f, 1.12f, head).coerceIn(0f, 1f)
+                    val segWidth = ((rightFrac - leftFrac) * size.width).coerceAtLeast(0f)
+                    if (segWidth > 0.5f) {
+                        val startX = leftFrac * size.width
+                        drawRoundRect(
+                            brush = Brush.horizontalGradient(
+                                colors = listOf(
+                                    accentColor.copy(alpha = 0.85f),
+                                    Color.White.copy(alpha = 0.96f),
+                                ),
+                                startX = startX,
+                                endX = startX + segWidth,
+                            ),
+                            topLeft = Offset(startX, 0f),
+                            size = Size(width = segWidth, height = size.height),
+                            cornerRadius = radius,
+                        )
+                    }
                 }
             }
         }

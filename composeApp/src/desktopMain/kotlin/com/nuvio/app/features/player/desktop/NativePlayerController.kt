@@ -583,11 +583,19 @@ internal class NativePlayerController(
                             "attach created handle=$created source=${resolvedSource.toPlaybackLogKey()} " +
                                 "initialPositionMs=${pending.initialPositionMs}"
                         }
+                        DesktopPlayerPictureInPicture.onSurfaceCreated(this)
                         Thread({
                             val stillActive = synchronized(lifecycleLock) {
                                 handle == created && !releaseRequested
                             }
                             if (!stillActive) return@Thread
+                            runCatching {
+                                val currentLavf = NativePlayerBridge.stringProperty(created, "stream-lavf-o")
+                                val updatedLavf = stripReconnectStreamedLavfOption(currentLavf)
+                                if (updatedLavf != null) {
+                                    NativePlayerBridge.setStringProperty(created, "stream-lavf-o", updatedLavf)
+                                }
+                            }
                             applyRememberedVolume()
                             updateControls(controlsState)
                             setResizeMode(rememberedResizeMode)
@@ -1860,7 +1868,7 @@ internal class NativePlayerController(
         NativePlayerBridge.setSubtitleAppearance(
             handle = handle,
             font = SubtitleFontResolver.mpvFontName(style.appearance.fontId),
-            fontsDir = SubtitleFontResolver.fontsDir(),
+            fontsDir = SubtitleFontResolver.fontsDir(style.appearance.fontId),
             shadowColor = shadow.color,
             shadowOffset = shadow.offset,
             shadowBlur = shadow.blur,
@@ -1873,6 +1881,16 @@ internal class NativePlayerController(
             json.decodeFromString<List<NativeMpvTrack>>(readJson(current))
         }.getOrDefault(emptyList())
     }
+}
+
+internal fun stripReconnectStreamedLavfOption(raw: String): String? {
+    if (raw.isBlank() || !raw.contains("reconnect_streamed=1")) return null
+    val cleaned = raw
+        .replace(",reconnect_streamed=1", "")
+        .replace("reconnect_streamed=1,", "")
+        .replace("reconnect_streamed=1", "")
+        .trim(',')
+    return cleaned.takeIf { it != raw }
 }
 
 private fun String.toPlaybackLogKey(): String {

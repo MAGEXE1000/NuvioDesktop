@@ -2,6 +2,9 @@ package com.nuvio.app.features.streams
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
@@ -11,6 +14,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,6 +47,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -51,12 +60,12 @@ import com.nuvio.app.core.ui.nuvioFocusBorder
 import com.nuvio.app.core.ui.secondaryClickAt
 import com.nuvio.app.core.ui.nuvioDesktopDragScroll
 import com.nuvio.app.core.ui.SkeletonBlock
-import com.nuvio.app.core.ui.nuvioFocusBorder
 import com.nuvio.app.features.debrid.DebridProviders
 import com.nuvio.app.features.preload.PreloadItem
 import com.nuvio.app.features.preload.StreamCardPreloadAction
 import com.nuvio.app.isDesktop
 import com.nuvio.app.features.usenet.isLabelBadge
+import kotlinx.coroutines.delay
 
 internal val LocalStreamHighlight = staticCompositionLocalOf<(StreamItem) -> String?> { { null } }
 
@@ -96,10 +105,53 @@ internal fun StreamCard(
         parseStreamLanguages(stream = stream, originalLanguage = originalLanguage)
     }
     var cardPositionInRoot by remember { mutableStateOf(Offset.Zero) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
+    val pressed by interactionSource.collectIsPressedAsState()
+    var selectedFlash by remember(stream) { mutableStateOf(false) }
+
+    LaunchedEffect(selectedFlash) {
+        if (selectedFlash) {
+            delay(420L)
+            selectedFlash = false
+        }
+    }
+
+    val cardScale by animateFloatAsState(
+        targetValue = when {
+            !enabled -> 1f
+            pressed -> 0.985f
+            hovered && isDesktop -> 1.006f
+            else -> 1f
+        },
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMediumLow,
+        ),
+        label = "stream_card_scale",
+    )
+
+    val backgroundColor = when {
+        selectedFlash -> MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+        isCurrent -> MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+        hovered && isDesktop -> Color.White.copy(alpha = 0.09f)
+        else -> Color.White.copy(alpha = 0.05f)
+    }
+    val borderColor = when {
+        selectedFlash -> MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+        isCurrent || outlined -> MaterialTheme.colorScheme.primary.copy(alpha = 0.52f)
+        hovered && isDesktop -> Color.White.copy(alpha = 0.16f)
+        else -> null
+    }
+
     Row(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 68.dp)
+            .graphicsLayer {
+                scaleX = cardScale
+                scaleY = cardScale
+            }
             .shadow(
                 elevation = 2.dp,
                 shape = cardShape,
@@ -107,18 +159,12 @@ internal fun StreamCard(
                 spotColor = Color.Black.copy(alpha = 0.04f),
             )
             .clip(cardShape)
-            .background(
-                if (isCurrent) {
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                } else {
-                    Color.White.copy(alpha = 0.05f)
-                },
-            )
+            .background(backgroundColor)
             .then(
-                if (isCurrent || outlined) {
+                if (borderColor != null) {
                     Modifier.border(
                         width = 1.dp,
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.52f),
+                        color = borderColor,
                         shape = cardShape,
                     )
                 } else {
@@ -135,10 +181,15 @@ internal fun StreamCard(
                     Modifier
                 },
             )
-            .nuvioFocusBorder(cardShape)
+            .hoverable(interactionSource)
             .combinedClickable(
                 enabled = enabled,
-                onClick = onClick,
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = {
+                    selectedFlash = true
+                    onClick()
+                },
                 onLongClick = if (isDesktop) null else onLongClick,
             )
             .secondaryClickAt(

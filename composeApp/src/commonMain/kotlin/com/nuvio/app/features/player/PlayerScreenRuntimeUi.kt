@@ -28,6 +28,7 @@ import com.nuvio.app.features.debrid.DebridSettingsRepository
 import com.nuvio.app.features.debrid.DirectDebridPlaybackResolver
 import com.nuvio.app.features.details.MetaDetailsRepository
 import com.nuvio.app.features.details.MetaVideo
+import com.nuvio.app.features.details.numberedEpisodesInViewingOrder
 import com.nuvio.app.features.p2p.P2pSettingsRepository
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -508,7 +509,7 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
         showVideoSettings = isIos,
         showSources = activeVideoId != null,
         showEpisodes = isSeries,
-        showExternalPlayer = args.onOpenInExternalPlayer != null,
+        showExternalPlayer = if (isDesktop) canOpenExternalPlayer() else args.onOpenInExternalPlayer != null,
         durationMs = playbackSnapshot.durationMs,
         positionMs = displayedPositionMs,
         bufferedPositionMs = playbackSnapshot.bufferedPositionMs.coerceAtLeast(0L),
@@ -682,6 +683,8 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
         if (renderPlayerSurface) {
             val surfaceSource = currentPlayerSurfaceSource
             val sourceAvailable = surfaceSource != null
+            // Resume and track effects identify a torrent by its logical URL, even after it resolves to HTTP.
+            val controllerSourceUrl = activeSourceUrl.takeIf { sourceAvailable }
             PlatformPlayerSurface(
                 sourceUrl = surfaceSource?.sourceUrl.orEmpty(),
                 sourceAvailable = sourceAvailable,
@@ -716,7 +719,7 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                 onControllerReady = { controller ->
                     playerController = controller.takeIf { sourceAvailable }
                     playerLifecycleController = controller
-                    playerControllerSourceUrl = surfaceSource?.sourceUrl
+                    playerControllerSourceUrl = controllerSourceUrl
                 },
                 onSnapshot = { snapshot ->
                     if (!updatePlaybackSnapshot(snapshot)) return@PlatformPlayerSurface
@@ -1624,7 +1627,7 @@ private fun skipPromptLabel(type: String?): String =
         else -> stringResource(Res.string.player_skip)
     }
 
-private fun formatPlayerControlsSeconds(seconds: Double): String {
+internal fun formatPlayerControlsSeconds(seconds: Double): String {
     val totalSeconds = seconds
         .takeIf { it.isFinite() && it >= 0.0 }
         ?.toLong()
@@ -1662,30 +1665,60 @@ private fun String.shouldLogPlayerControlsEvent(): Boolean {
         normalized == "toggle"
 }
 
+private fun PlayerScreenRuntime.canOpenExternalPlayer(): Boolean =
+    args.onOpenInExternalPlayer != null &&
+        !ServerStreams.isServerSourceId(activeProviderAddonId) &&
+        activeStream?.behaviorHints?.clearKeys == null &&
+        (!isDesktop || (
+            !isPartySynced && activeTorrentInfoHash == null && activeSourceAudioUrl.isNullOrBlank() &&
+                activeStream?.serverTarget == null && playerSettingsUiState.canOpenExternally(activeSourceHeaders)
+            ))
+
 private fun PlayerScreenRuntime.openInExternalPlayer() {
     val openExternal = args.onOpenInExternalPlayer ?: return
-    val loadedSubtitles = addonSubtitles
-        .takeIf { it.isNotEmpty() }
-        ?.map { sub ->
-            SubtitleInput(
-                url = sub.url,
-                name = buildString {
-                    if (!sub.addonName.isNullOrBlank()) append("[${sub.addonName}] ")
-                    append(sub.display)
-                },
-                lang = sub.language,
-            )
+    if (!canOpenExternalPlayer() || externalLaunchJob?.isActive == true) return
+    val subtitles = when {
+        !isDesktop -> addonSubtitles
+        !playerSettingsUiState.externalPlayerForwardSubtitles -> emptyList()
+        selectedAddonSubtitle != null -> listOfNotNull(selectedAddonSubtitle)
+        else -> addonSubtitles.filter { subtitle ->
+            preferredSubtitleTargetsForSettings(playerSettingsUiState).any { language ->
+                languageMatchesPreference(subtitle.language, language)
+            }
         }
-    openExternal(
-        ExternalPlayerPlaybackRequest(
-            sourceUrl = activeSourceUrl,
-            title = title,
-            streamTitle = activeStreamTitle,
-            sourceHeaders = activeSourceHeaders,
-            resumePositionMs = playbackSnapshot.positionMs,
-            subtitles = loadedSubtitles,
-        ),
+    }.map { sub ->
+        SubtitleInput(
+            url = sub.url,
+            name = buildString {
+                if (!sub.addonName.isNullOrBlank()) append("[${sub.addonName}] ")
+                append(sub.display)
+            },
+            lang = sub.language,
+        )
+    }.ifEmpty { null }
+    val request = ExternalPlayerPlaybackRequest(
+        sourceUrl = activeSourceUrl,
+        title = title,
+        streamTitle = activeStreamTitle,
+        sourceHeaders = activeSourceHeaders,
+        resumePositionMs = playbackSnapshot.positionMs,
+        durationMs = playbackSnapshot.durationMs.takeIf { it > 0L },
+        playbackSession = playbackSession,
+        subtitles = subtitles,
+        season = activeSeasonNumber,
+        episode = activeEpisodeNumber,
+        episodeTitle = activeEpisodeTitle,
     )
+    if (!isDesktop) {
+        openExternal(request)
+        return
+    }
+    externalLaunchJob = scope.launch {
+        val cached = subtitles?.let { SubtitleCacheProvider.cacheForExternalPlayer(it) }
+        if (activeSourceUrl != request.sourceUrl || !canOpenExternalPlayer()) return@launch
+        val current = request.copy(subtitles = cached, resumePositionMs = playbackSnapshot.positionMs)
+        if (openExternal(current)) requestBack()
+    }
 }
 
 private fun PlayerScreenRuntime.buildPlayerControlFilters(
@@ -2128,8 +2161,9 @@ private fun PlayerScreenRuntime.buildPlayerControlEpisodeItems(): List<PlayerCon
         val items = mutableListOf<PlayerControlEpisodeItem>()
         // byVideoId is a computed property that regroups every progress entry, so read it once.
         val progressByVideoId = watchProgressUiState.byVideoId
-        for ((index, video) in playerMetaVideos.withIndex()) {
-            if (video.season == null && video.episode == null) continue
+        // Addons can send a season's episodes out of order, so list them in viewing order. Each item
+        // keeps its index in playerMetaVideos, which "selectEpisode" uses to find the episode.
+        for ((index, video) in playerMetaVideos.numberedEpisodesInViewingOrder()) {
             val episodeVideoId = buildPlaybackVideoId(
                 parentMetaId = parentMetaId,
                 seasonNumber = video.season,

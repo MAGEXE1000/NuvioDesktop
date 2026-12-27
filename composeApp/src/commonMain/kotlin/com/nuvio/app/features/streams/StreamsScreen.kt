@@ -428,7 +428,8 @@ fun StreamsScreen(
         StreamActionsHost(
             target = streamActionsTarget,
             useDesktopContextMenu = isDesktop,
-            externalPlayerSupported = AppFeaturePolicy.externalPlayerSupported,
+            externalPlayerSupported = AppFeaturePolicy.externalPlayerSupported &&
+                playerSettings.canOpenExternally(streamActionsTarget?.stream?.behaviorHints?.proxyHeaders?.request),
             externalPlayerEnabled = AppFeaturePolicy.externalPlayerSupported && playerSettings.externalPlayerEnabled,
             showDownloadAction = AppFeaturePolicy.downloadsEnabled,
             showPreloadAction = preloadController != null &&
@@ -1397,7 +1398,9 @@ private fun DesktopStreamActionsMenu(
                 ),
             )
         }
-        if (externalPlayerSupported) {
+        if (externalPlayerSupported && stream.behaviorHints.clearKeys == null && stream.serverTarget == null &&
+            !stream.shouldOpenExternally && !(stream.needsLocalDebridResolve && stream.p2pInfoHash != null)
+        ) {
             add(
                 DesktopStreamAction(
                     icon = Icons.AutoMirrored.Rounded.OpenInNew,

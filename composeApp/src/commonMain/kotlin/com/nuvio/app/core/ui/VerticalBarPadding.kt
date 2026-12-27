@@ -10,6 +10,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 val LocalVerticalBarPadding = compositionLocalOf { PaddingValues() }
+val LocalVerticalBarWidth = compositionLocalOf { 0.dp }
 
 @Composable
 fun PaddingValues.withVerticalBar(): PaddingValues {
@@ -38,6 +39,8 @@ fun centeredVerticalBarPadding(minimum: Dp = 0.dp): PaddingValues {
 
 @Composable
 fun verticalBarWidth(): Dp {
+    val providedWidth = LocalVerticalBarWidth.current
+    if (providedWidth > 0.dp) return providedWidth
     val verticalBar = LocalVerticalBarPadding.current
     val layoutDirection = LocalLayoutDirection.current
     return verticalBar.calculateStartPadding(layoutDirection) + verticalBar.calculateEndPadding(layoutDirection)

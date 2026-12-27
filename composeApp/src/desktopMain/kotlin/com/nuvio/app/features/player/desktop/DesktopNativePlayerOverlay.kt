@@ -5,6 +5,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -90,6 +91,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asComposeImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.ColorAlphaType
@@ -1447,6 +1449,14 @@ private fun DesktopNativePlayerOverlayContent(
                             onClick = { controller.dispatchOverlayAction(PlayerControlsAction.VideoSettings) },
                         )
                     }
+                    if (state.showExternalPlayer) {
+                        OverlayCircleIconButton(
+                            icon = DesktopPlayerIcons.ExternalPlayer,
+                            contentDescription = state.externalPlayerLabel,
+                            hoverColor = theme.selectedSurface,
+                            onClick = { controller.dispatchOverlayAction(PlayerControlsAction.OpenExternalPlayer) },
+                        )
+                    }
                 } else {
                     OverlayCircleIconButton(
                         icon = DesktopPlayerIcons.Lock,
@@ -1514,6 +1524,7 @@ private fun DesktopNativePlayerOverlayContent(
         ) {
             SkipPromptPill(
                 state = state,
+                theme = theme,
                 positionMs = displayedPositionMs,
                 isInPip = isInPip,
                 onClick = { controller.dispatchOverlayEvent("skipInterval", 0.0) },
@@ -1538,6 +1549,7 @@ private fun DesktopNativePlayerOverlayContent(
         ) {
             NextEpisodeFloatingCard(
                 state = state,
+                theme = theme,
                 onPlay = { controller.dispatchOverlayEvent("playNextEpisode", 0.0) },
                 onDismiss = { controller.dispatchOverlayEvent("dismissNextEpisode", 0.0) },
             )
@@ -2835,9 +2847,35 @@ private fun PauseMetadataView(
     }
 }
 
+internal data class SkipPromptVisualSpec(
+    val canTrigger: Boolean,
+    val label: String,
+    val showCheckIcon: Boolean,
+)
+
+internal fun resolveSkipPromptVisualSpec(
+    triggered: Boolean,
+    promptLabel: String,
+    skippedLabel: String = "Skipped",
+): SkipPromptVisualSpec =
+    if (triggered) {
+        SkipPromptVisualSpec(
+            canTrigger = false,
+            label = skippedLabel,
+            showCheckIcon = true,
+        )
+    } else {
+        SkipPromptVisualSpec(
+            canTrigger = true,
+            label = promptLabel,
+            showCheckIcon = false,
+        )
+    }
+
 @Composable
 private fun SkipPromptPill(
     state: PlayerControlsState,
+    theme: DesktopPlayerThemeColors,
     positionMs: Long,
     isInPip: Boolean,
     modifier: Modifier = Modifier,
@@ -2845,12 +2883,65 @@ private fun SkipPromptPill(
 ) {
     val span = (state.skipPromptEndMs - state.skipPromptStartMs).coerceAtLeast(1L)
     val fraction = ((positionMs - state.skipPromptStartMs).toFloat() / span).coerceIn(0f, 1f)
+    val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
+    val pressed by interactionSource.collectIsPressedAsState()
+    var triggered by remember(state.skipPromptStartMs, state.skipPromptLabel) { mutableStateOf(false) }
+    val clickFlash = remember(state.skipPromptStartMs, state.skipPromptLabel) { Animatable(0f) }
+
+    LaunchedEffect(triggered) {
+        if (triggered) {
+            clickFlash.snapTo(1f)
+            clickFlash.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 320, easing = PlayerEaseOut),
+            )
+            delay(130L)
+            triggered = false
+        }
+    }
+
+    val scale by animateFloatAsState(
+        targetValue = when {
+            pressed -> 0.945f
+            triggered -> 0.97f
+            hovered -> 1.025f
+            else -> 1f
+        },
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMediumLow,
+        ),
+        label = "skip_prompt_scale",
+    )
+    val spec = resolveSkipPromptVisualSpec(triggered = triggered, promptLabel = state.skipPromptLabel)
+    val flash = clickFlash.value
+    val borderColor = when {
+        flash > 0.05f || triggered -> theme.accent.copy(alpha = 0.55f + 0.30f * flash)
+        pressed -> theme.accent.copy(alpha = 0.85f)
+        hovered -> Color.White.copy(alpha = 0.34f)
+        else -> Color.White.copy(alpha = 0.14f)
+    }
+
     Column(
         modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(RoundedCornerShape(16.dp))
-            .background(Color(0xFF1E1E1E).copy(alpha = 0.85f))
+            .background(Color(0xFF1E1E1E).copy(alpha = if (hovered || triggered) 0.94f else 0.85f))
+            .border(1.dp, borderColor, RoundedCornerShape(16.dp))
+            .hoverable(interactionSource)
             .pointerHoverIcon(PointerIcon.Hand)
-            .clickable(onClick = onClick),
+            .clickable(
+                enabled = spec.canTrigger,
+                interactionSource = interactionSource,
+                indication = null,
+            ) {
+                triggered = true
+                onClick()
+            },
     ) {
         Row(
             modifier = Modifier.padding(
@@ -2861,13 +2952,13 @@ private fun SkipPromptPill(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Icon(
-                imageVector = DesktopPlayerIcons.SkipNext,
+                imageVector = if (spec.showCheckIcon) DesktopPlayerIcons.Check else DesktopPlayerIcons.SkipNext,
                 contentDescription = null,
-                tint = Color.White,
+                tint = if (spec.showCheckIcon) theme.accent else Color.White,
                 modifier = Modifier.size(18.dp),
             )
             Text(
-                text = state.skipPromptLabel,
+                text = spec.label,
                 color = Color.White,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
@@ -2883,92 +2974,416 @@ private fun SkipPromptPill(
                 modifier = Modifier
                     .fillMaxHeight()
                     .fillMaxWidth(fraction)
-                    .background(Color.White),
+                    .background(if (triggered) theme.accent else Color.White),
             )
         }
     }
 }
 
+internal enum class NextEpisodeCardPhase {
+    Idle,
+    Starting,
+}
+
+internal data class NextEpisodeCardVisualSpec(
+    val phase: NextEpisodeCardPhase,
+    val canTriggerPlay: Boolean,
+    val pillLabel: String,
+    val showShimmerBar: Boolean,
+    val showSpinner: Boolean,
+)
+
+internal fun resolveNextEpisodeCardVisualSpec(
+    playable: Boolean,
+    triggered: Boolean,
+    actionLabel: String,
+    startingLabel: String = "Starting…",
+): NextEpisodeCardVisualSpec =
+    if (triggered) {
+        NextEpisodeCardVisualSpec(
+            phase = NextEpisodeCardPhase.Starting,
+            canTriggerPlay = false,
+            pillLabel = startingLabel,
+            showShimmerBar = true,
+            showSpinner = true,
+        )
+    } else {
+        NextEpisodeCardVisualSpec(
+            phase = NextEpisodeCardPhase.Idle,
+            canTriggerPlay = playable,
+            pillLabel = actionLabel,
+            showShimmerBar = false,
+            showSpinner = false,
+        )
+    }
+
 @Composable
 private fun NextEpisodeFloatingCard(
     state: PlayerControlsState,
+    theme: DesktopPlayerThemeColors,
     modifier: Modifier = Modifier,
     onPlay: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    var triggered by remember(state.nextEpisodeTitle) { mutableStateOf(false) }
+    var showCheckFlash by remember(state.nextEpisodeTitle) { mutableStateOf(false) }
+    val borderPulse = remember(state.nextEpisodeTitle) { Animatable(0f) }
+
+    LaunchedEffect(triggered) {
+        if (triggered) {
+            showCheckFlash = true
+            borderPulse.snapTo(1f)
+            launch {
+                borderPulse.animateTo(
+                    targetValue = 0.35f,
+                    animationSpec = tween(durationMillis = 650, easing = PlayerEaseOut),
+                )
+            }
+            delay(260L)
+            showCheckFlash = false
+        } else {
+            showCheckFlash = false
+            borderPulse.snapTo(0f)
+        }
+    }
+
+    val visualSpec = resolveNextEpisodeCardVisualSpec(
+        playable = state.nextEpisodePlayable,
+        triggered = triggered,
+        actionLabel = state.nextEpisodeActionLabel,
+    )
+
+    val cardInteraction = remember { MutableInteractionSource() }
+    val cardPressed by cardInteraction.collectIsPressedAsState()
+    val cardHovered by cardInteraction.collectIsHoveredAsState()
+
+    val playInteraction = remember { MutableInteractionSource() }
+    val playPressed by playInteraction.collectIsPressedAsState()
+    val playHovered by playInteraction.collectIsHoveredAsState()
+
+    val dismissInteraction = remember { MutableInteractionSource() }
+    val dismissPressed by dismissInteraction.collectIsPressedAsState()
+    val dismissHovered by dismissInteraction.collectIsHoveredAsState()
+
+    val tactileSpring = remember {
+        spring<Float>(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMediumLow,
+        )
+    }
+
+    val cardScale by animateFloatAsState(
+        targetValue = when {
+            cardPressed && !playPressed && !dismissPressed && visualSpec.canTriggerPlay -> 0.96f
+            cardHovered && visualSpec.canTriggerPlay -> 1.012f
+            else -> 1f
+        },
+        animationSpec = tactileSpring,
+        label = "nextEpisodeCardScale",
+    )
+    val cardElevationShiftPx by animateFloatAsState(
+        targetValue = when {
+            cardPressed && !playPressed && !dismissPressed && visualSpec.canTriggerPlay -> 1.5f
+            cardHovered && visualSpec.canTriggerPlay -> -2f
+            else -> 0f
+        },
+        animationSpec = tactileSpring,
+        label = "nextEpisodeCardLift",
+    )
+    val playPillScale by animateFloatAsState(
+        targetValue = when {
+            playPressed && visualSpec.canTriggerPlay -> 0.96f
+            playHovered && visualSpec.canTriggerPlay -> 1.04f
+            else -> 1f
+        },
+        animationSpec = tactileSpring,
+        label = "nextEpisodePlayPillScale",
+    )
+    val dismissScale by animateFloatAsState(
+        targetValue = when {
+            dismissPressed -> 0.90f
+            dismissHovered -> 1.08f
+            else -> 1f
+        },
+        animationSpec = tactileSpring,
+        label = "nextEpisodeDismissScale",
+    )
+
+    val triggerPlay: () -> Unit = {
+        if (visualSpec.canTriggerPlay) {
+            triggered = true
+            onPlay()
+        }
+    }
+
+    val luminousBorderColor = lerp(theme.accent, Color.White, 0.48f)
+    val cardBorderColor by animateColorAsState(
+        targetValue = when {
+            triggered -> luminousBorderColor.copy(alpha = (0.45f + 0.55f * borderPulse.value).coerceIn(0f, 1f))
+            cardHovered && visualSpec.canTriggerPlay -> Color.White.copy(alpha = 0.30f)
+            else -> Color.White.copy(alpha = 0.14f)
+        },
+        animationSpec = tween(durationMillis = 180, easing = PlayerEaseOut),
+        label = "nextEpisodeCardBorder",
+    )
+    val cardBgColor by animateColorAsState(
+        targetValue = when {
+            triggered -> lerp(Color(0xFF191919), theme.accent, 0.10f).copy(alpha = 0.94f)
+            cardHovered && visualSpec.canTriggerPlay -> Color(0xFF202024).copy(alpha = 0.94f)
+            else -> Color(0xFF191919).copy(alpha = 0.90f)
+        },
+        animationSpec = tween(durationMillis = 180, easing = PlayerEaseOut),
+        label = "nextEpisodeCardBg",
+    )
+    val playPillBgColor by animateColorAsState(
+        targetValue = when {
+            triggered -> theme.accent.copy(alpha = 0.28f)
+            playPressed && visualSpec.canTriggerPlay -> Color.White.copy(alpha = 0.24f)
+            playHovered && visualSpec.canTriggerPlay -> Color.White.copy(alpha = 0.16f)
+            else -> Color.White.copy(alpha = 0.08f)
+        },
+        animationSpec = tween(durationMillis = 150, easing = PlayerEaseOut),
+        label = "nextEpisodePillBg",
+    )
+    val playPillBorderColor by animateColorAsState(
+        targetValue = when {
+            triggered -> luminousBorderColor.copy(alpha = 0.85f)
+            playHovered && visualSpec.canTriggerPlay -> Color.White.copy(alpha = 0.52f)
+            else -> Color.White.copy(alpha = 0.24f)
+        },
+        animationSpec = tween(durationMillis = 150, easing = PlayerEaseOut),
+        label = "nextEpisodePillBorder",
+    )
+    val dismissBgColor by animateColorAsState(
+        targetValue = when {
+            dismissPressed -> Color.White.copy(alpha = 0.24f)
+            dismissHovered -> Color.White.copy(alpha = 0.18f)
+            else -> Color.White.copy(alpha = 0.08f)
+        },
+        animationSpec = tween(durationMillis = 140, easing = PlayerEaseOut),
+        label = "nextEpisodeDismissBg",
+    )
+    val dismissBorderColor by animateColorAsState(
+        targetValue = if (dismissHovered) Color.White.copy(alpha = 0.34f) else Color.Transparent,
+        animationSpec = tween(durationMillis = 140, easing = PlayerEaseOut),
+        label = "nextEpisodeDismissBorder",
+    )
+
+    val cardShape = RoundedCornerShape(18.dp)
     Surface(
         modifier = modifier
             .width(380.dp)
-            .clickable(enabled = state.nextEpisodePlayable, onClick = onPlay),
-        shape = RoundedCornerShape(18.dp),
-        color = Color(0xFF191919).copy(alpha = 0.90f),
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+            .graphicsLayer {
+                scaleX = cardScale
+                scaleY = cardScale
+                translationY = cardElevationShiftPx
+            }
+            .hoverable(cardInteraction)
+            .then(
+                if (visualSpec.canTriggerPlay) {
+                    Modifier.pointerHoverIcon(PointerIcon.Hand)
+                } else {
+                    Modifier
+                },
+            )
+            .clickable(
+                interactionSource = cardInteraction,
+                indication = null,
+                enabled = visualSpec.canTriggerPlay,
+                onClick = triggerPlay,
+            ),
+        shape = cardShape,
+        color = cardBgColor,
+        border = BorderStroke(if (triggered) 1.35.dp else 1.dp, cardBorderColor),
     ) {
-        Row(
-            modifier = Modifier.padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (state.nextEpisodeThumbnail.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .width(108.dp)
-                        .height(62.dp)
-                        .clip(RoundedCornerShape(10.dp)),
-                    contentAlignment = Alignment.Center,
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (state.nextEpisodeThumbnail.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .width(108.dp)
+                            .height(62.dp)
+                            .clip(RoundedCornerShape(10.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AsyncImage(
+                            model = state.nextEpisodeThumbnail,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.matchParentSize(),
+                        )
+                        if (state.nextEpisodeThumbnailBlurred) {
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .background(Color(0xD8101218)),
+                            )
+                        }
+                    }
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    AsyncImage(
-                        model = state.nextEpisodeThumbnail,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.matchParentSize(),
+                    Text(state.nextEpisodeHeaderLabel, color = Color.White.copy(alpha = 0.78f), fontSize = 11.sp)
+                    Text(
+                        state.nextEpisodeTitle,
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    if (state.nextEpisodeThumbnailBlurred) {
-                        Box(
-                            modifier = Modifier
-                                .matchParentSize()
-                                .background(Color(0xD8101218)),
+                    if (state.nextEpisodeStatus.isNotBlank()) {
+                        Text(
+                            state.nextEpisodeStatus,
+                            color = Color.White.copy(alpha = 0.74f),
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
-            }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(state.nextEpisodeHeaderLabel, color = Color.White.copy(alpha = 0.78f), fontSize = 11.sp)
-                Text(state.nextEpisodeTitle, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (state.nextEpisodeStatus.isNotBlank()) {
-                    Text(state.nextEpisodeStatus, color = Color.White.copy(alpha = 0.74f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (state.nextEpisodePlayable) {
-                    Row(
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (state.nextEpisodePlayable || triggered) {
+                        Row(
+                            modifier = Modifier
+                                .graphicsLayer {
+                                    scaleX = playPillScale
+                                    scaleY = playPillScale
+                                }
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(playPillBgColor)
+                                .border(1.dp, playPillBorderColor, RoundedCornerShape(999.dp))
+                                .hoverable(playInteraction)
+                                .then(
+                                    if (visualSpec.canTriggerPlay) {
+                                        Modifier.pointerHoverIcon(PointerIcon.Hand)
+                                    } else {
+                                        Modifier
+                                    },
+                                )
+                                .clickable(
+                                    interactionSource = playInteraction,
+                                    indication = null,
+                                    enabled = visualSpec.canTriggerPlay,
+                                    onClick = triggerPlay,
+                                )
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            when {
+                                triggered && showCheckFlash -> {
+                                    Icon(
+                                        DesktopPlayerIcons.Check,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                }
+                                visualSpec.showSpinner -> {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(12.dp),
+                                        strokeWidth = 1.75.dp,
+                                        color = Color.White,
+                                        trackColor = Color.White.copy(alpha = 0.22f),
+                                    )
+                                }
+                                else -> {
+                                    Icon(
+                                        DesktopPlayerIcons.Play,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = visualSpec.pillLabel,
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = if (triggered) FontWeight.SemiBold else FontWeight.Medium,
+                            )
+                        }
+                    }
+                    Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
-                            .clickable(onClick = onPlay)
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            .graphicsLayer {
+                                scaleX = dismissScale
+                                scaleY = dismissScale
+                            }
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(dismissBgColor)
+                            .border(1.dp, dismissBorderColor, CircleShape)
+                            .hoverable(dismissInteraction)
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable(
+                                interactionSource = dismissInteraction,
+                                indication = null,
+                                onClick = onDismiss,
+                            ),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Icon(DesktopPlayerIcons.Play, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
-                        Text(state.nextEpisodeActionLabel, color = Color.White, fontSize = 12.sp)
+                        Icon(DesktopPlayerIcons.Close, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
                     }
                 }
-                Box(
+            }
+            if (visualSpec.showShimmerBar) {
+                NextEpisodeShimmerProgressBar(
+                    accentColor = theme.accent,
                     modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.08f))
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(DesktopPlayerIcons.Close, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
-                }
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(2.5.dp),
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun NextEpisodeShimmerProgressBar(
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val transition = rememberInfiniteTransition(label = "nextEpisodeShimmer")
+    val progress by transition.animateFloat(
+        initialValue = -0.45f,
+        targetValue = 1.45f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1050, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "nextEpisodeShimmerSweep",
+    )
+    val luminousHighlight = remember(accentColor) { lerp(accentColor, Color.White, 0.55f) }
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        drawRect(color = accentColor.copy(alpha = 0.24f))
+        val beamWidth = w * 0.45f
+        val startX = progress * w - beamWidth * 0.5f
+        val endX = startX + beamWidth
+        drawRect(
+            brush = Brush.horizontalGradient(
+                colorStops = arrayOf(
+                    0f to Color.Transparent,
+                    0.35f to accentColor.copy(alpha = 0.85f),
+                    0.5f to luminousHighlight,
+                    0.65f to accentColor.copy(alpha = 0.85f),
+                    1f to Color.Transparent,
+                ),
+                startX = startX,
+                endX = endX,
+            ),
+        )
     }
 }
 

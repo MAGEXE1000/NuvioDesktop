@@ -367,4 +367,13 @@ internal object DesktopPlayerIcons {
             "M19 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z",
         )
     }
+
+    val ExternalPlayer: ImageVector by lazy {
+        filled(
+            "PlayerExternal",
+            24f,
+            PathFillType.NonZero,
+            "M14 3h7v7h-2V6.4l-9.3 9.3-1.4-1.4L17.6 5H14V3ZM5 5h6v2H5v12h12v-6h2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z",
+        )
+    }
 }

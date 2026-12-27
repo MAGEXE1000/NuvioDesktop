@@ -17,6 +17,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nuvio.app.controller.audio.ControllerSoundSettings
+import com.nuvio.app.controller.controllerInputEnabled
 import com.nuvio.app.core.ui.DialogButton
 import com.nuvio.app.core.ui.DialogButtons
 import com.nuvio.app.core.ui.DialogButtonStyle
@@ -27,12 +28,17 @@ import com.nuvio.app.core.ui.nuvio
 import com.nuvio.app.features.profiles.ProfileRepository
 import com.nuvio.app.features.watchprogress.ContinueWatchingEnrichmentCache
 import com.nuvio.app.features.watchprogress.WatchProgressRepository
+import com.nuvio.app.isDesktop
 import kotlinx.coroutines.launch
 import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.action_cancel
 import nuvio.composeapp.generated.resources.settings_advanced_clear_cw_cache
 import nuvio.composeapp.generated.resources.settings_advanced_clear_cw_cache_done
 import nuvio.composeapp.generated.resources.settings_advanced_clear_cw_cache_subtitle
+import nuvio.composeapp.generated.resources.settings_advanced_close_to_tray
+import nuvio.composeapp.generated.resources.settings_advanced_close_to_tray_description
+import nuvio.composeapp.generated.resources.settings_advanced_controller_input
+import nuvio.composeapp.generated.resources.settings_advanced_controller_input_description
 import nuvio.composeapp.generated.resources.settings_advanced_discord_rich_presence
 import nuvio.composeapp.generated.resources.settings_advanced_discord_rich_presence_description
 import nuvio.composeapp.generated.resources.settings_advanced_opengl_renderer
@@ -45,6 +51,7 @@ import nuvio.composeapp.generated.resources.settings_advanced_section_diagnostic
 import nuvio.composeapp.generated.resources.settings_advanced_section_discord
 import nuvio.composeapp.generated.resources.settings_advanced_section_controller
 import nuvio.composeapp.generated.resources.settings_advanced_section_startup
+import nuvio.composeapp.generated.resources.settings_advanced_section_window_behavior
 import nuvio.composeapp.generated.resources.settings_advanced_section_windows_graphics
 import nuvio.composeapp.generated.resources.settings_advanced_controller_sounds
 import nuvio.composeapp.generated.resources.settings_advanced_controller_sounds_description
@@ -74,6 +81,26 @@ internal fun LazyListScope.advancedSettingsContent(
     isTablet: Boolean,
     rememberLastProfileEnabled: Boolean,
 ) {
+    if (DesktopTraySettings.isSupported) {
+        item {
+            val closeToTray by DesktopTraySettings.closeToTray.collectAsStateWithLifecycle()
+
+            SettingsSection(
+                title = stringResource(Res.string.settings_advanced_section_window_behavior),
+                isTablet = isTablet,
+            ) {
+                SettingsGroup(isTablet = isTablet) {
+                    SettingsSwitchRow(
+                        title = stringResource(Res.string.settings_advanced_close_to_tray),
+                        description = stringResource(Res.string.settings_advanced_close_to_tray_description),
+                        checked = closeToTray,
+                        isTablet = isTablet,
+                        onCheckedChange = DesktopTraySettings::setCloseToTray,
+                    )
+                }
+            }
+        }
+    }
     item {
         SettingsSection(
             title = stringResource(Res.string.settings_advanced_section_startup),
@@ -188,8 +215,9 @@ internal fun LazyListScope.advancedSettingsContent(
             }
         }
     }
-    if (ControllerSoundSettings.isSupported) {
+    if (isDesktop || ControllerSoundSettings.isSupported) {
         item {
+            var inputEnabled by remember { mutableStateOf(controllerInputEnabled) }
             val soundsEnabledFlow = remember {
                 ControllerSoundSettings.ensureLoaded()
                 ControllerSoundSettings.enabled
@@ -201,13 +229,30 @@ internal fun LazyListScope.advancedSettingsContent(
                 isTablet = isTablet,
             ) {
                 SettingsGroup(isTablet = isTablet) {
-                    SettingsSwitchRow(
-                        title = stringResource(Res.string.settings_advanced_controller_sounds),
-                        description = stringResource(Res.string.settings_advanced_controller_sounds_description),
-                        checked = soundsEnabled,
-                        isTablet = isTablet,
-                        onCheckedChange = ControllerSoundSettings::setEnabled,
-                    )
+                    if (isDesktop) {
+                        SettingsSwitchRow(
+                            title = stringResource(Res.string.settings_advanced_controller_input),
+                            description = stringResource(Res.string.settings_advanced_controller_input_description),
+                            checked = inputEnabled,
+                            isTablet = isTablet,
+                            onCheckedChange = { enabled ->
+                                controllerInputEnabled = enabled
+                                inputEnabled = enabled
+                            },
+                        )
+                    }
+                    if (isDesktop && ControllerSoundSettings.isSupported) {
+                        SettingsGroupDivider(isTablet = isTablet)
+                    }
+                    if (ControllerSoundSettings.isSupported) {
+                        SettingsSwitchRow(
+                            title = stringResource(Res.string.settings_advanced_controller_sounds),
+                            description = stringResource(Res.string.settings_advanced_controller_sounds_description),
+                            checked = soundsEnabled,
+                            isTablet = isTablet,
+                            onCheckedChange = ControllerSoundSettings::setEnabled,
+                        )
+                    }
                 }
             }
         }
