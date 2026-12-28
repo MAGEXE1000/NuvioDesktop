@@ -38,7 +38,7 @@ internal val LocalLaunchAnimationLoading = staticCompositionLocalOf<((Boolean) -
 
 internal val LocalLaunchIcon = staticCompositionLocalOf<AppIconOption?> { null }
 
-private const val SplashDurationMillis = 900
+private const val SplashDurationMillis = 520
 private val SplashEaseOut = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
 private val SplashBackOut = CubicBezierEasing(0.34f, 1.38f, 0.64f, 1f)
 

@@ -399,11 +399,15 @@ object PlayerSettingsRepository {
         externalPlayerId = PlayerSettingsStorage.loadExternalPlayerId()
             ?: ExternalPlayerPlatform.defaultPlayerId()
         if (isDesktop) {
-            val installed = ExternalPlayerPlatform.availablePlayers()
-            val selected = installed.firstOrNull { it.id == externalPlayerId }
-            if (selected == null) externalPlayerEnabled = false
-            externalPlayerApp = selected ?: installed.firstOrNull()
-            externalPlayerId = externalPlayerApp?.id
+            if (externalPlayerEnabled) {
+                val installed = ExternalPlayerPlatform.availablePlayers()
+                val selected = installed.firstOrNull { it.id == externalPlayerId }
+                if (selected == null) externalPlayerEnabled = false
+                externalPlayerApp = selected ?: installed.firstOrNull()
+                externalPlayerId = externalPlayerApp?.id
+            } else {
+                externalPlayerApp = null
+            }
         }
         preferredAudioLanguage =
             normalizeLanguageCode(PlayerSettingsStorage.loadPreferredAudioLanguage())
@@ -657,6 +661,19 @@ object PlayerSettingsRepository {
         touchGesturesEnabled = enabled
         publish()
         PlayerSettingsStorage.saveTouchGesturesEnabled(enabled)
+    }
+
+    fun refreshDesktopExternalPlayer() {
+        if (!isDesktop) return
+        ensureLoaded()
+        if (externalPlayerApp != null) return
+        val installed = ExternalPlayerPlatform.availablePlayers()
+        val selected = installed.firstOrNull { it.id == externalPlayerId } ?: installed.firstOrNull() ?: return
+        externalPlayerApp = selected
+        if (externalPlayerId.isNullOrBlank()) {
+            externalPlayerId = selected.id
+        }
+        publish()
     }
 
     fun setExternalPlayerEnabled(enabled: Boolean) {

@@ -18,7 +18,9 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.CacheDrawScope
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -27,6 +29,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.nuvio.app.isDesktop
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.compose.LocalPlatformContext
@@ -108,6 +113,43 @@ internal fun ArtworkBackdrop(
 }
 
 internal const val ArtworkFadeStart = 0.58f
+
+/**
+ * Hides unwatched episode spoilers while keeping desktop scrolling locked at 120 Hz.
+ * Mobile uses live `Modifier.blur(radius)`; Desktop paints a single GPU-cheap opaque-frosted
+ * gradient veil instead of running a per-card Skia D3D12 Gaussian RenderEffect every frame.
+ */
+internal fun Modifier.nuvioSpoilerBlur(
+    enabled: Boolean,
+    radius: Dp = 18.dp,
+): Modifier {
+    if (!enabled) return this
+    if (!isDesktop) return blur(radius)
+    return drawWithCache {
+        val baseVeil = Brush.linearGradient(
+            colorStops = arrayOf(
+                0.0f to Color(0xFF151821).copy(alpha = 0.94f),
+                0.5f to Color(0xFF0E1016).copy(alpha = 0.96f),
+                1.0f to Color(0xFF0A0C11).copy(alpha = 0.97f),
+            ),
+            start = Offset.Zero,
+            end = Offset(size.width, size.height),
+        )
+        val softSheen = Brush.radialGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.08f),
+                Color.Transparent,
+            ),
+            center = Offset(size.width * 0.32f, size.height * 0.28f),
+            radius = (maxOf(size.width, size.height) * 0.72f).coerceAtLeast(1f),
+        )
+        onDrawWithContent {
+            drawContent()
+            drawRect(brush = baseVeil)
+            drawRect(brush = softSheen)
+        }
+    }
+}
 
 internal fun Modifier.featherArtwork(
     opacity: () -> Float = { 1f },

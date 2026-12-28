@@ -134,8 +134,8 @@ class OpeningRevealMotionTest {
             revealProgress = 0f,
             enterAlpha = 1f,
         )
-        assertTrue(loading.intensity in 0.35f..0.52f, "loading intensity must stay subtle (got ${loading.intensity})")
-        assertTrue(loading.veilAlpha > 0.65f)
+        assertTrue(loading.intensity in 0.28f..0.36f, "loading intensity must stay subtle (got ${loading.intensity})")
+        assertTrue(loading.veilAlpha in 0.46f..0.54f, "loading veilAlpha must stay translucent (got ${loading.veilAlpha})")
         assertEquals(0f, loading.revealExpansion, 0.0001f)
         assertEquals(0f, loading.revealActive, 0.0001f)
         assertEquals(1f, loading.globalAlpha, 0.0001f)
@@ -146,7 +146,7 @@ class OpeningRevealMotionTest {
             revealProgress = 0f,
             enterAlpha = 1f,
         )
-        assertTrue(ready.intensity > loading.intensity && ready.intensity <= 0.62f, "ready beat glow must stay dark-room subtle (got ${ready.intensity})")
+        assertTrue(ready.intensity > loading.intensity && ready.intensity <= 0.48f, "ready beat glow must stay translucent and capped <=0.48 (got ${ready.intensity})")
 
         val midReveal = evaluateOpeningEclipseParams(
             loadingProgress = 1f,
@@ -157,14 +157,14 @@ class OpeningRevealMotionTest {
         assertEquals(0f, evaluateOpeningEclipseBackdropAlpha(0.45f), 0.0001f)
         assertTrue(midReveal.revealExpansion in 0.15f..0.85f)
         assertTrue(midReveal.revealActive > 0.85f)
-        assertTrue(midReveal.intensity > 0.25f && midReveal.intensity <= 0.62f)
+        assertTrue(midReveal.intensity > 0.16f && midReveal.intensity <= 0.48f)
 
         var prevExpansion = 0f
         for (step in 1..20) {
             val rev = step / 20f
             val p = evaluateOpeningEclipseParams(1f, 1f, rev, 1f)
             assertTrue(p.revealExpansion >= prevExpansion, "revealExpansion must expand monotonically at rev=$rev")
-            assertTrue(p.intensity <= 0.62f, "intensity must remain capped at <=0.62 at rev=$rev")
+            assertTrue(p.intensity <= 0.48f, "intensity must remain capped at <=0.48 at rev=$rev")
             prevExpansion = p.revealExpansion
         }
 

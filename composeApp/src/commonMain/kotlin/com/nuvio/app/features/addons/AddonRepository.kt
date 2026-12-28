@@ -193,7 +193,10 @@ object AddonRepository {
         return installOrUpdateManifest(manifest.transportUrl, manifest)
     }
 
-    suspend fun addAddon(rawUrl: String): AddAddonResult {
+    suspend fun addAddon(
+        rawUrl: String,
+        replacingManifestUrl: String? = null,
+    ): AddAddonResult {
         if (isUsingPrimaryAddonsFromSecondaryProfile()) {
             return AddAddonResult.Error(getString(Res.string.profile_primary_addons_required))
         }
@@ -236,22 +239,32 @@ object AddonRepository {
         if (manifest.isTrackingAddon) {
             return AddAddonResult.TrackingConsentRequired(manifest)
         }
-        return installOrUpdateManifest(resolvedManifestUrl, manifest)
+        return installOrUpdateManifest(
+            manifestUrl = resolvedManifestUrl,
+            manifest = manifest,
+            replacingManifestUrl = replacingManifestUrl,
+        )
     }
 
-    private fun installOrUpdateManifest(manifestUrl: String, manifest: AddonManifest): AddAddonResult {
+    private fun installOrUpdateManifest(
+        manifestUrl: String,
+        manifest: AddonManifest,
+        replacingManifestUrl: String? = null,
+    ): AddAddonResult {
         var wasUpdated = false
         _uiState.update { current ->
             val (nextAddons, updated) = upsertOrReconfigureAddon(
                 addons = current.addons,
                 manifestUrl = manifestUrl,
                 manifest = manifest,
+                replacingManifestUrl = replacingManifestUrl,
             )
             wasUpdated = updated
             current.copy(addons = nextAddons)
         }
         persist()
         pushToServer()
+        AddonConfiguratorHostState.onExternalAddonInstalled(manifestUrl)
         return AddAddonResult.Success(manifest = manifest, updated = wasUpdated)
     }
 
@@ -519,9 +532,15 @@ internal fun upsertOrReconfigureAddon(
     addons: List<ManagedAddon>,
     manifestUrl: String,
     manifest: AddonManifest,
+    replacingManifestUrl: String? = null,
 ): Pair<List<ManagedAddon>, Boolean> {
     val existingIndex = addons.indexOfFirst { it.manifestUrl.equals(manifestUrl, ignoreCase = true) }
         .takeIf { it >= 0 }
+        ?: replacingManifestUrl?.trim()?.takeIf(String::isNotEmpty)?.let { targetUrl ->
+            addons.indexOfFirst { installed ->
+                installed.manifestUrl.equals(targetUrl, ignoreCase = true)
+            }.takeIf { it >= 0 }
+        }
         ?: manifest.id.trim().takeIf(String::isNotEmpty)?.let { id ->
             addons.indexOfFirst { installed ->
                 installed.manifest?.id?.trim()?.equals(id, ignoreCase = true) == true

@@ -1,9 +1,11 @@
 package com.nuvio.app.features.addons
 
 /**
- * Windows addon configuration opens in the user's system browser via Nuvio's registered
- * `stremio://` / `nuvio://` protocol handler and clipboard detector with zero Edge WebView2
- * runtime or native DLL overhead.
+ * Windows addon configuration runs directly inside Nuvio's native Compose
+ * [AddonConfiguratorOverlayHost] (with built-in manifest/HTML form editing,
+ * clipboard auto-capture, and external browser companion via Nuvio's registered
+ * `stremio://` / `nuvio://` protocol handler) with zero Edge WebView2 runtime
+ * or native DLL overhead.
  */
 @Suppress("UNUSED_PARAMETER")
 internal object WindowsAddonConfigurator {

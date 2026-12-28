@@ -44,6 +44,32 @@ class DesktopUsenetEngineHostTest {
         assertFalse(host.isRunning())
     }
 
+    @Test
+    fun restartAndStopAllTerminateRunningSidecar() {
+        DesktopUsenetEngineHost.stopAll()
+        if (System.getProperty("nuvio.usenet.engine") == null) return
+        val host = DesktopUsenetEngineHost()
+        val token = "b".repeat(48)
+        val bootstrap = buildJsonObject {
+            put("token", token)
+            putJsonArray("certificates") {}
+            put("memoryMiB", 128)
+            put("nzbCacheDir", Files.createTempDirectory("usenet-nzb").toString())
+        }
+        try {
+            val first = Json.parseToJsonElement(host.start(bootstrap.toString()) {}).jsonObject
+            assertTrue(host.isRunning())
+            val second = Json.parseToJsonElement(host.start(bootstrap.toString()) {}).jsonObject
+            assertTrue(host.isRunning())
+            assertEquals(1, first.getValue("protocol").jsonPrimitive.int)
+            assertEquals(1, second.getValue("protocol").jsonPrimitive.int)
+            DesktopUsenetEngineHost.stopAll()
+            assertFalse(host.isRunning())
+        } finally {
+            DesktopUsenetEngineHost.stopAll()
+        }
+    }
+
     private fun health(port: Int, token: String?): Int {
         val connection = URI("http://127.0.0.1:$port/health").toURL().openConnection() as HttpURLConnection
         token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }

@@ -18,6 +18,7 @@ import com.nuvio.app.controller.audio.DesktopControllerSound
 import com.nuvio.app.controller.rememberIsControllerNavigationActive
 import com.nuvio.app.features.player.PlayerCommand
 import com.nuvio.app.features.player.PlayerControllerBridge
+import com.nuvio.app.features.player.desktop.DesktopPlayerOverlayCommandBridge
 import java.awt.AWTEvent
 import java.awt.Component
 import java.awt.Cursor
@@ -268,9 +269,20 @@ actual fun PlatformKeyboardNavigationHost() {
             val isPlayerActive = ControllerManager.screenContext.value.screenType ==
                 ControllerScreenType.Player
 
-            // Inside the player the arrows are playback controls, not focus movement.
+            // Inside the player the arrows & Space are playback controls, not focus movement.
             if (isPlayerActive) {
+                // While a desktop player modal is open or modifiers (Shift+Arrow ±5s, Alt+Up/Down
+                // subtitle offset) are held, let Compose / DesktopNativePlayerOverlay handle them.
+                if (DesktopPlayerOverlayCommandBridge.isModalOpen) {
+                    return@KeyEventDispatcher false
+                }
+                if (event.isShiftDown || event.isAltDown || event.isControlDown) {
+                    return@KeyEventDispatcher false
+                }
                 if (event.keyCode == KeyEvent.VK_SPACE || event.keyCode == KeyEvent.VK_ENTER) {
+                    if (DesktopPlayerOverlayCommandBridge.dispatch(PlayerCommand.TogglePlayback)) {
+                        return@KeyEventDispatcher true
+                    }
                     if (PlayerControllerBridge.dispatch(PlayerCommand.TogglePlayback)) {
                         return@KeyEventDispatcher true
                     }
@@ -323,9 +335,10 @@ actual fun PlatformKeyboardNavigationHost() {
                     ControllerDirection.Up -> PlayerCommand.VolumeUp
                     ControllerDirection.Down -> PlayerCommand.VolumeDown
                 }
+                if (DesktopPlayerOverlayCommandBridge.dispatch(command)) {
+                    return@KeyEventDispatcher true
+                }
                 if (PlayerControllerBridge.dispatch(command)) {
-                    ControllerManager.notifyNavigationInput()
-                    ControllerSoundPlayer.playNavigate()
                     return@KeyEventDispatcher true
                 }
             }

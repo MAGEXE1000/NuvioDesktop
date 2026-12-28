@@ -521,7 +521,7 @@ fun NuvioPosterZoomActionOverlay(
                                 contentDescription = title,
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .then(if (blurred) Modifier.blur(NuvioTokens.Space.s18) else Modifier),
+                                    .nuvioSpoilerBlur(blurred, radius = NuvioTokens.Space.s18),
                                 contentScale = ContentScale.Crop,
                             )
                         } else {

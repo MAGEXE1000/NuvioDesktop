@@ -335,15 +335,15 @@ internal fun evaluateOpeningEclipseParams(
     val revExpansion = eclipseSmoothstep(0.04f, 0.98f, rev)
     val revealActive = eclipseSmoothstep(0.01f, 0.14f, rev) * (1f - eclipseSmoothstep(0.84f, 1.0f, rev))
 
-    // Kept dark-room subtle: ~0.44..0.52 while loading so sculpted liquid plumes read clearly without glare.
-    val loadIntensity = 0.44f + 0.08f * load
-    val readyBoost = 0.07f * readyEase * (1f - eclipseSmoothstep(0.45f, 0.92f, rev))
-    val sweepBoost = 0.06f * eclipseSmoothstep(0.04f, 0.28f, rev) * (1f - eclipseSmoothstep(0.58f, 0.98f, rev))
+    // Kept softly translucent so the dimmed movie backdrop shines gently through the flowing halftone liquid.
+    val loadIntensity = 0.28f + 0.07f * load
+    val readyBoost = 0.05f * readyEase * (1f - eclipseSmoothstep(0.45f, 0.92f, rev))
+    val sweepBoost = 0.05f * eclipseSmoothstep(0.04f, 0.28f, rev) * (1f - eclipseSmoothstep(0.58f, 0.98f, rev))
     val revealFade = 1f - eclipseSmoothstep(0.74f, 1.0f, rev)
-    val intensity = ((loadIntensity + readyBoost + sweepBoost) * revealFade).coerceIn(0f, 0.62f)
+    val intensity = ((loadIntensity + readyBoost + sweepBoost) * revealFade).coerceIn(0f, 0.48f)
 
-    // Atmospheric dark obsidian veil behind the full-screen fluid halftone; clears inside the reveal wave.
-    val veilBase = 0.72f + 0.16f * eclipseSmoothstep(0.02f, 0.16f, rev)
+    // Translucent dark obsidian veil behind the full-screen fluid halftone; clears inside the reveal wave.
+    val veilBase = 0.48f + 0.06f * eclipseSmoothstep(0.02f, 0.16f, rev)
     val veilAlpha = (veilBase * (1f - eclipseSmoothstep(0.86f, 1.0f, rev))).coerceIn(0f, 1f)
 
     val globalAlpha = (enter * (1f - eclipseSmoothstep(0.92f, 1.0f, rev))).coerceIn(0f, 1f)

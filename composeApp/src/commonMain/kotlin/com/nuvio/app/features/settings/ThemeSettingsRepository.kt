@@ -32,6 +32,9 @@ object ThemeSettingsRepository {
     private val _amoledEnabled = MutableStateFlow(false)
     val amoledEnabled: StateFlow<Boolean> = _amoledEnabled.asStateFlow()
 
+    private val _adaptiveShowAccentEnabled = MutableStateFlow(true)
+    val adaptiveShowAccentEnabled: StateFlow<Boolean> = _adaptiveShowAccentEnabled.asStateFlow()
+
     private val _liquidGlassNativeTabBarEnabled = MutableStateFlow(false)
     val liquidGlassNativeTabBarEnabled: StateFlow<Boolean> = _liquidGlassNativeTabBarEnabled.asStateFlow()
 
@@ -67,6 +70,7 @@ object ThemeSettingsRepository {
         _customThemePreference.value = CustomThemeColors.Default
         _customThemeColors.value = CustomThemeColors.solid(CustomThemeColors.Default.second)
         _amoledEnabled.value = false
+        _adaptiveShowAccentEnabled.value = true
         _liquidGlassNativeTabBarEnabled.value = false
         _desktopNavigationLayout.value = DesktopNavigationLayout.Default
         NativeTabBridge.publishAccentColor(ThemeColors.White.nativeAccentHex)
@@ -87,6 +91,7 @@ object ThemeSettingsRepository {
         hasLoaded = true
         applyProfileTheme(ProfileRepository.activeProfileId)
         _amoledEnabled.value = ThemeSettingsStorage.loadAmoledEnabled() ?: false
+        _adaptiveShowAccentEnabled.value = ThemeSettingsStorage.loadAdaptiveShowAccentEnabled() ?: true
         val liquidGlassEnabled = ThemeSettingsStorage.loadLiquidGlassNativeTabBarEnabled() ?: false
         _liquidGlassNativeTabBarEnabled.value = liquidGlassEnabled
         NativeTabBridge.publishLiquidGlassEnabled(liquidGlassEnabled)
@@ -126,6 +131,13 @@ object ThemeSettingsRepository {
         if (_amoledEnabled.value == enabled) return
         _amoledEnabled.value = enabled
         ThemeSettingsStorage.saveAmoledEnabled(enabled)
+    }
+
+    fun setAdaptiveShowAccentEnabled(enabled: Boolean) {
+        ensureLoaded()
+        if (_adaptiveShowAccentEnabled.value == enabled) return
+        _adaptiveShowAccentEnabled.value = enabled
+        ThemeSettingsStorage.saveAdaptiveShowAccentEnabled(enabled)
     }
 
     fun setLiquidGlassNativeTabBar(enabled: Boolean) {

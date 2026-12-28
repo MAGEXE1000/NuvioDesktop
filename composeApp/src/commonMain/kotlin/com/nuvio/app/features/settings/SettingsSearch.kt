@@ -421,6 +421,14 @@ internal fun settingsSearchEntries(
         pageLabel = appearancePage,
         section = stringResource(Res.string.settings_appearance_section_display),
     )
+    addRow(
+        page = SettingsPage.Appearance,
+        key = "adaptive-show-accent",
+        title = stringResource(Res.string.settings_appearance_adaptive_show_accent),
+        description = stringResource(Res.string.settings_appearance_adaptive_show_accent_description),
+        pageLabel = appearancePage,
+        section = stringResource(Res.string.settings_appearance_section_display),
+    )
     if (liquidGlassNativeTabBarSupported) {
         addRow(
             page = SettingsPage.Layout,

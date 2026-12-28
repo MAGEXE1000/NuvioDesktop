@@ -16,7 +16,35 @@ data class AddonManifest(
     val idPrefixes: List<String> = emptyList(),
     val catalogs: List<AddonCatalog> = emptyList(),
     val behaviorHints: AddonBehaviorHints = AddonBehaviorHints(),
+    val config: List<AddonConfigField> = emptyList(),
     val transportUrl: String,
+)
+
+val AddonManifest.isConfigurable: Boolean
+    get() = behaviorHints.configurable || behaviorHints.configurationRequired || config.isNotEmpty()
+
+enum class AddonConfigFieldType {
+    Text,
+    Number,
+    Password,
+    Checkbox,
+    Select,
+}
+
+data class AddonConfigOption(
+    val value: String,
+    val label: String = value,
+)
+
+data class AddonConfigField(
+    val key: String,
+    val type: AddonConfigFieldType = AddonConfigFieldType.Text,
+    val title: String,
+    val defaultValue: String? = null,
+    val options: List<AddonConfigOption> = emptyList(),
+    val required: Boolean = false,
+    val placeholder: String? = null,
+    val description: String? = null,
 )
 
 data class AddonResource(

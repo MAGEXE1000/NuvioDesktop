@@ -55,6 +55,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -63,7 +64,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -92,6 +92,8 @@ import com.nuvio.app.core.i18n.localizedSeasonEpisodeCode
 import com.nuvio.app.core.ui.ArtworkBackdrop
 import com.nuvio.app.core.ui.LocalOnBackdrop
 import com.nuvio.app.core.ui.NuvioBackButton
+import com.nuvio.app.core.ui.deriveAdaptiveShowAccent
+import com.nuvio.app.core.ui.resolveAdaptiveShowAccent
 import com.nuvio.app.core.ui.NuvioDesktopVerticalScrollbar
 import com.nuvio.app.core.ui.LocalVerticalBarPadding
 import com.nuvio.app.core.ui.verticalBarWidth
@@ -156,6 +158,7 @@ import com.nuvio.app.features.shuffle.ShuffleSurface
 import com.nuvio.app.features.shuffle.rememberShuffleSave
 import com.nuvio.app.features.shuffle.shufflePrimaryAction
 import com.nuvio.app.features.profiles.ProfileRepository
+import com.nuvio.app.features.settings.ThemeSettingsRepository
 import com.nuvio.app.features.streams.rememberPlaybackAvailability
 import com.nuvio.app.features.streams.StreamAutoPlayPolicy
 import com.nuvio.app.features.tmdb.TmdbSettingsRepository
@@ -284,6 +287,10 @@ fun MetaDetailsScreen(
     val playerSettingsUiState by remember {
         PlayerSettingsRepository.ensureLoaded()
         PlayerSettingsRepository.uiState
+    }.collectAsStateWithLifecycle()
+    val adaptiveShowAccentEnabled by remember {
+        ThemeSettingsRepository.ensureLoaded()
+        ThemeSettingsRepository.adaptiveShowAccentEnabled
     }.collectAsStateWithLifecycle()
     val networkStatusUiState by NetworkStatusRepository.uiState.collectAsStateWithLifecycle()
     var autoLoadAttempted by remember(type, id) { mutableStateOf(false) }
@@ -1113,21 +1120,32 @@ fun MetaDetailsScreen(
                     val adaptiveScrollbarColorEnabled = useDesktopDetailLayout &&
                         deferredMetaWorkAllowed &&
                         !backdropUrl.isNullOrBlank()
-                    val backdropColorExtractionEnabled = !desktopCinematic && (dominantColorEnabled || adaptiveScrollbarColorEnabled)
+                    val adaptiveShowAccentExtractionEnabled = adaptiveShowAccentEnabled &&
+                        deferredMetaWorkAllowed &&
+                        !backdropUrl.isNullOrBlank()
+                    val backdropColorExtractionEnabled = !desktopCinematic && (
+                        dominantColorEnabled ||
+                            adaptiveScrollbarColorEnabled ||
+                            adaptiveShowAccentExtractionEnabled
+                        )
                     var dominantBackdropPainter by remember(meta.id, backdropUrl) {
                         mutableStateOf<Painter?>(null)
                     }
                     var dominantBackdropImageBitmap by remember(meta.id, backdropUrl) {
                         mutableStateOf<ImageBitmap?>(null)
                     }
-                    val dominantImageBitmapColorState = rememberDominantColorState(
-                        defaultColor = colorScheme.background,
-                        defaultOnColor = colorScheme.onBackground,
-                    )
-                    val dominantPainterColorState = rememberPainterDominantColorState(
-                        defaultColor = colorScheme.background,
-                        defaultOnColor = colorScheme.onBackground,
-                    )
+                    val dominantImageBitmapColorState = key(meta.id, backdropUrl) {
+                        rememberDominantColorState(
+                            defaultColor = colorScheme.background,
+                            defaultOnColor = colorScheme.onBackground,
+                        )
+                    }
+                    val dominantPainterColorState = key(meta.id, backdropUrl) {
+                        rememberPainterDominantColorState(
+                            defaultColor = colorScheme.background,
+                            defaultOnColor = colorScheme.onBackground,
+                        )
+                    }
                     LaunchedEffect(backdropColorExtractionEnabled, dominantBackdropImageBitmap, dominantBackdropPainter) {
                         val imageBitmap = dominantBackdropImageBitmap
                         val painter = dominantBackdropPainter
@@ -1142,13 +1160,61 @@ fun MetaDetailsScreen(
                             }
                         }
                     }
-                    val extractedDominantColor = if (desktopCinematic) {
-                        cinematicColor ?: colorScheme.background
-                    } else if (dominantBackdropImageBitmap != null) {
-                        dominantImageBitmapColorState.color
-                    } else {
-                        dominantPainterColorState.color
+                    val extractedDominantColor = when {
+                        desktopCinematic -> cinematicColor ?: colorScheme.background
+                        dominantBackdropImageBitmap != null -> dominantImageBitmapColorState.color
+                        dominantBackdropPainter != null -> dominantPainterColorState.color
+                        else -> colorScheme.background
                     }
+                    val rawAdaptiveDominantColor = if (desktopCinematic) {
+                        cinematicColor
+                    } else {
+                        extractedDominantColor.takeUnless { it == colorScheme.background }
+                    }
+                    val rawAdaptiveShowAccent = remember(rawAdaptiveDominantColor, colorScheme.primary) {
+                        deriveAdaptiveShowAccent(
+                            dominantColor = rawAdaptiveDominantColor,
+                            fallbackAccent = colorScheme.primary,
+                        )
+                    }
+                    val targetAdaptiveShowAccent = remember(
+                        adaptiveShowAccentEnabled,
+                        rawAdaptiveShowAccent,
+                        colorScheme.primary,
+                    ) {
+                        resolveAdaptiveShowAccent(
+                            enabled = adaptiveShowAccentEnabled,
+                            derived = rawAdaptiveShowAccent,
+                            fallbackAccent = colorScheme.primary,
+                        )
+                    }
+                    val animatedShowAccent by animateColorAsState(
+                        targetValue = targetAdaptiveShowAccent.accent,
+                        animationSpec = tween(
+                            durationMillis = 420,
+                            easing = LinearOutSlowInEasing,
+                        ),
+                        label = "detail_adaptive_show_accent",
+                    )
+                    val animatedShowVignetteTint by animateColorAsState(
+                        targetValue = targetAdaptiveShowAccent.vignetteTint,
+                        animationSpec = tween(
+                            durationMillis = 420,
+                            easing = LinearOutSlowInEasing,
+                        ),
+                        label = "detail_adaptive_show_vignette_tint",
+                    )
+                    val animatedShowGlowColor by animateColorAsState(
+                        targetValue = targetAdaptiveShowAccent.glowColor,
+                        animationSpec = tween(
+                            durationMillis = 420,
+                            easing = LinearOutSlowInEasing,
+                        ),
+                        label = "detail_adaptive_show_glow_color",
+                    )
+                    val showAdaptiveBackdropTint = adaptiveShowAccentEnabled && rawAdaptiveDominantColor != null
+                    val detailAdaptiveAccentColor = animatedShowAccent.takeIf { showAdaptiveBackdropTint }
+                    val detailAdaptiveGlowColor = animatedShowGlowColor.takeIf { showAdaptiveBackdropTint }
                     val dominantBackdropTargetColor = if (dominantColorEnabled) {
                         dominantBackdropBlendColor(extractedDominantColor, colorScheme.background)
                     } else {
@@ -1181,6 +1247,8 @@ fun MetaDetailsScreen(
                                 heroTrailerPlayWhenReady = { heroTrailerPlayWhenReady },
                                 heroTrailerMuted = heroTrailerMuted,
                                 heroGradientColor = dominantBackdropColor.takeIf { dominantColorEnabled },
+                                adaptiveVignetteTint = animatedShowVignetteTint.takeIf { showAdaptiveBackdropTint },
+                                adaptiveGlowColor = animatedShowGlowColor.takeIf { showAdaptiveBackdropTint },
                                 onBackdropLoaded = { painter, imageBitmap ->
                                     dominantBackdropPainter = painter
                                     dominantBackdropImageBitmap = imageBitmap
@@ -1220,6 +1288,8 @@ fun MetaDetailsScreen(
                                 listState = listState,
                                 stretchPx = { heroStretchState.stretchPx },
                                 heroGradientColor = dominantBackdropColor.takeIf { dominantColorEnabled },
+                                adaptiveVignetteTint = animatedShowVignetteTint.takeIf { showAdaptiveBackdropTint },
+                                adaptiveGlowColor = animatedShowGlowColor.takeIf { showAdaptiveBackdropTint },
                                 onBackdropLoaded = { dominantBackdropPainter = it },
                                 onCinematicColor = { cinematicColor = it },
                                 onHeroTrailerReady = {
@@ -1294,6 +1364,8 @@ fun MetaDetailsScreen(
                                             onSaveClick = toggleSaved,
                                             onSaveLongClick = openLibraryListPicker,
                                             stretchPx = { heroStretchState.stretchPx },
+                                            adaptiveAccentColor = detailAdaptiveAccentColor,
+                                            adaptiveGlowColor = detailAdaptiveGlowColor,
                                         )
                                     }
                                     configuredMetaSectionItems(
@@ -1311,6 +1383,8 @@ fun MetaDetailsScreen(
                                         isPrimaryPlayEnabled = isPrimaryPlayEnabled,
                                         isSaved = isSaved,
                                         isWatched = isWatched,
+                                        adaptiveAccentColor = detailAdaptiveAccentColor,
+                                        adaptiveGlowColor = detailAdaptiveGlowColor,
                                         onPrimaryPlayClick = onPrimaryPlayClick,
                                         onShuffleClick = if (showShuffleButton) ({
                                             if (shuffleSettings.enabled) saveShuffle(shuffleSettings.copy(enabled = false)) else showShuffle = true
@@ -1421,6 +1495,8 @@ fun MetaDetailsScreen(
                                                             onWatchedClick = toggleWatched,
                                                             onSaveClick = toggleSaved,
                                                             onSaveLongClick = openLibraryListPicker,
+                                                            accentColor = detailAdaptiveAccentColor,
+                                                            glowColor = detailAdaptiveGlowColor,
                                                         )
                                                     }
                                                 } else {
@@ -1443,6 +1519,8 @@ fun MetaDetailsScreen(
                                             heroTrailerMuted = heroTrailerMuted,
                                             cinematicBackground = desktopCinematic,
                                             heroGradientColor = dominantBackdropColor.takeIf { dominantColorEnabled },
+                                            adaptiveVignetteTint = animatedShowVignetteTint.takeIf { showAdaptiveBackdropTint },
+                                            adaptiveGlowColor = animatedShowGlowColor.takeIf { showAdaptiveBackdropTint },
                                             onBackdropLoaded = { painter, imageBitmap ->
                                                 dominantBackdropPainter = painter
                                                 dominantBackdropImageBitmap = imageBitmap
@@ -1484,6 +1562,8 @@ fun MetaDetailsScreen(
                                         isPrimaryPlayEnabled = isPrimaryPlayEnabled,
                                         isSaved = isSaved,
                                         isWatched = isWatched,
+                                        adaptiveAccentColor = detailAdaptiveAccentColor,
+                                        adaptiveGlowColor = detailAdaptiveGlowColor,
                                         onShuffleClick = if (showShuffleButton) ({
                                             if (shuffleSettings.enabled) saveShuffle(shuffleSettings.copy(enabled = false)) else showShuffle = true
                                         }) else null,
@@ -2212,6 +2292,8 @@ private fun LazyListScope.configuredMetaSectionItems(
     isPrimaryPlayEnabled: Boolean,
     isSaved: Boolean,
     isWatched: Boolean,
+    adaptiveAccentColor: Color? = null,
+    adaptiveGlowColor: Color? = null,
     onPrimaryPlayClick: () -> Unit,
     onShuffleClick: (() -> Unit)?,
     shuffleEnabled: Boolean,
@@ -2297,6 +2379,8 @@ private fun LazyListScope.configuredMetaSectionItems(
                     isPrimaryPlayEnabled = isPrimaryPlayEnabled,
                     isSaved = isSaved,
                     isWatched = isWatched,
+                    adaptiveAccentColor = adaptiveAccentColor,
+                    adaptiveGlowColor = adaptiveGlowColor,
                     onPrimaryPlayClick = onPrimaryPlayClick,
                     onShuffleClick = onShuffleClick,
                     shuffleEnabled = shuffleEnabled,
@@ -2364,6 +2448,7 @@ private fun LazyListScope.configuredMetaSectionItems(
                     horizontalScrollPadding = contentHorizontalPadding,
                     onSeasonSelect = onEpisodeListSeasonSelect,
                     onSeasonLongPress = onSeasonLongPress,
+                    accentColor = adaptiveAccentColor,
                 )
             }
         }
@@ -2389,6 +2474,7 @@ private fun LazyListScope.configuredMetaSectionItems(
                     blurUnwatchedEpisodes = blurUnwatchedEpisodes,
                     onEpisodeClick = onEpisodeClick,
                     onEpisodeLongPress = onEpisodeLongPress,
+                    accentColor = adaptiveAccentColor,
                 )
             }
         }
@@ -2526,6 +2612,8 @@ private fun ConfiguredMetaSections(
     isPrimaryPlayEnabled: Boolean,
     isSaved: Boolean,
     isWatched: Boolean,
+    adaptiveAccentColor: Color? = null,
+    adaptiveGlowColor: Color? = null,
     onPrimaryPlayClick: () -> Unit,
     onShuffleClick: (() -> Unit)?,
     shuffleEnabled: Boolean,
@@ -2602,6 +2690,8 @@ private fun ConfiguredMetaSections(
                     onWatchedClick = onWatchedClick,
                     onSaveClick = onSaveClick,
                     onSaveLongClick = onSaveLongClick,
+                    accentColor = adaptiveAccentColor,
+                    glowColor = adaptiveGlowColor,
                 )
             }
             MetaScreenSectionKey.OVERVIEW -> {
@@ -2667,6 +2757,7 @@ private fun ConfiguredMetaSections(
                         episodeRatings = episodeImdbRatings,
                         episodeRatingsVisibility = settings.episodeRatingsVisibility,
                         blurUnwatchedEpisodes = blurUnwatchedEpisodes,
+                        accentColor = adaptiveAccentColor,
                         onEpisodeClick = onEpisodeClick,
                         onEpisodeLongPress = onEpisodeLongPress,
                         onSeasonLongPress = onSeasonLongPress,

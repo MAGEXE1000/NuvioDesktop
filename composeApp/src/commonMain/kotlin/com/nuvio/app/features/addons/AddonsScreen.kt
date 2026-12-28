@@ -57,7 +57,6 @@ import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -602,7 +601,6 @@ private fun MarketplaceAddonCard(
 ) {
     val addonsState by AddonRepository.uiState.collectAsStateWithLifecycle()
     val marketplaceState by AddonMarketplaceRepository.uiState.collectAsStateWithLifecycle()
-    val uriHandler = LocalUriHandler.current
     val coroutineScope = rememberCoroutineScope()
 
     val itemUrlKey = remember(item.manifestUrl) { canonicalMarketplaceUrlKey(item.manifestUrl) }
@@ -739,10 +737,13 @@ private fun MarketplaceAddonCard(
                     onClick = {
                         launchAddonConfigurator(
                             configureUrl = configUrl,
+                            manifestUrl = installedAddon?.manifestUrl ?: item.manifestUrl,
+                            existingManifest = installedAddon?.manifest,
                             addonName = item.name,
                             logoUrl = item.logoUrl,
+                            isReconfiguring = installedAddon != null,
+                            replacingManifestUrl = installedAddon?.manifestUrl,
                             coroutineScope = coroutineScope,
-                            uriHandler = uriHandler,
                             onModalState = { modalState = it },
                             onTrackingConsent = { trackingConsentManifest = it },
                         )
@@ -842,13 +843,12 @@ private fun InstalledAddonRow(
     modifier: Modifier = Modifier,
     compact: Boolean = false,
 ) {
-    val uriHandler = LocalUriHandler.current
     val coroutineScope = rememberCoroutineScope()
     var confirmDeletion by rememberSaveable(addon.manifestUrl) { mutableStateOf(false) }
     var modalState by remember(addon.manifestUrl) { mutableStateOf<AddonInstallModalState?>(null) }
     var trackingConsentManifest by remember(addon.manifestUrl) { mutableStateOf<AddonManifest?>(null) }
-    val behaviorHints = addon.manifest?.behaviorHints
-    val showConfigureAction = behaviorHints?.configurable == true || behaviorHints?.configurationRequired == true
+    val showConfigureAction = addon.manifest?.isConfigurable == true ||
+        decodeAddonConfigFromUrl(addon.manifestUrl).hasConfigSegment
     val configureUrl = addon.manifestUrl.toConfigureUrl()
     InstalledAddonCard(
         addon = addon,
@@ -864,14 +864,17 @@ private fun InstalledAddonRow(
         onEnabledChange = { enabled ->
             AddonRepository.setAddonEnabled(addon.manifestUrl, enabled)
         },
-        onConfigureClick = if (showConfigureAction && !configureUrl.isNullOrBlank()) {
+        onConfigureClick = if (showConfigureAction && configureUrl.isNotBlank()) {
             {
                 launchAddonConfigurator(
                     configureUrl = configureUrl,
+                    manifestUrl = addon.manifestUrl,
+                    existingManifest = addon.manifest,
                     addonName = addon.manifest?.name ?: addon.manifestUrl,
                     logoUrl = addon.manifest?.logoUrl,
+                    isReconfiguring = true,
+                    replacingManifestUrl = addon.manifestUrl,
                     coroutineScope = coroutineScope,
-                    uriHandler = uriHandler,
                     onModalState = { modalState = it },
                     onTrackingConsent = { trackingConsentManifest = it },
                 )
@@ -909,20 +912,26 @@ private fun InstalledAddonRow(
 
 private fun launchAddonConfigurator(
     configureUrl: String,
+    manifestUrl: String? = null,
+    existingManifest: AddonManifest? = null,
     addonName: String,
     logoUrl: String? = null,
+    isReconfiguring: Boolean = false,
+    replacingManifestUrl: String? = null,
     coroutineScope: kotlinx.coroutines.CoroutineScope,
-    uriHandler: androidx.compose.ui.platform.UriHandler,
     onModalState: (AddonInstallModalState?) -> Unit,
     onTrackingConsent: (AddonManifest?) -> Unit,
 ) {
     val handleCapturedUrl: (String) -> Unit = { capturedUrl ->
         coroutineScope.launch {
             onModalState(AddonInstallModalState.Checking)
-            val result = AddonRepository.addAddon(capturedUrl)
+            val result = AddonRepository.addAddon(
+                rawUrl = capturedUrl,
+                replacingManifestUrl = replacingManifestUrl,
+            )
             when (result) {
                 is AddAddonResult.Success -> {
-                    onModalState(AddonInstallModalState.Success(result.manifest.name))
+                    onModalState(AddonInstallModalState.Success(result.manifest.name, updated = result.updated))
                 }
                 is AddAddonResult.TrackingConsentRequired -> {
                     onTrackingConsent(result.manifest)
@@ -935,27 +944,27 @@ private fun launchAddonConfigurator(
         }
     }
 
-    if (isEmbeddedAddonConfiguratorSupported()) {
-        AddonConfiguratorHostState.open(
-            AddonConfiguratorSession(
-                url = configureUrl,
-                addonName = addonName,
-                logoUrl = logoUrl,
-                onInstallUrlCaptured = handleCapturedUrl,
-            ),
-        )
-        return
-    }
-
-    val title = "Configure ${addonName.ifBlank { "Addon" }} — Nuvio (Click Install or Copy Link to apply)"
-    val openedInApp = openAddonConfigurator(
-        url = configureUrl,
-        title = title,
-        onInstallUrlCaptured = handleCapturedUrl,
+    AddonConfiguratorHostState.open(
+        AddonConfiguratorSession(
+            url = configureUrl,
+            manifestUrl = manifestUrl,
+            existingManifest = existingManifest,
+            addonName = addonName,
+            logoUrl = logoUrl,
+            isReconfiguring = isReconfiguring,
+            replacingManifestUrl = replacingManifestUrl,
+            onInstallUrlCaptured = handleCapturedUrl,
+            onApplyManifestUrl = { targetUrl ->
+                AddonRepository.addAddon(
+                    rawUrl = targetUrl,
+                    replacingManifestUrl = replacingManifestUrl,
+                )
+            },
+            onTrackingConsentRequired = { manifest ->
+                onTrackingConsent(manifest)
+            },
+        ),
     )
-    if (!openedInApp) {
-        runCatching { uriHandler.openUri(configureUrl) }
-    }
 }
 
 @Composable
@@ -1355,7 +1364,7 @@ private fun InstalledAddonCard(
                 manifest?.let {
                     NuvioInfoBadge(text = stringResource(Res.string.addons_badge_resources, it.resources.size))
                     NuvioInfoBadge(text = stringResource(Res.string.addons_badge_catalogs, it.catalogs.size))
-                    if (it.behaviorHints.configurable) {
+                    if (it.isConfigurable) {
                         NuvioInfoBadge(text = stringResource(Res.string.addons_badge_configurable))
                     }
                 }

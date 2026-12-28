@@ -69,4 +69,30 @@ class DesktopExternalPlayerSettingsTest {
             PlayerSettingsRepository.onProfileChanged()
         }
     }
+
+    @Test
+    fun deferredExternalPlayerRefreshRestoresOpenInExternalWhenDisabledAtBoot() {
+        val store = DesktopStorage.store("nuvio_player_settings")
+        val keys = listOf("desktop_external_player_enabled", "desktop_external_player_id").map { ProfileScopedKey.of(it) }
+        val original = keys.associateWith(store::getString)
+        try {
+            PlayerSettingsStorage.saveExternalPlayerEnabled(false)
+            PlayerSettingsStorage.saveExternalPlayerId(null)
+            PlayerSettingsRepository.onProfileChanged()
+            assertFalse(PlayerSettingsRepository.uiState.value.externalPlayerEnabled)
+            assertEquals(null, PlayerSettingsRepository.uiState.value.externalPlayerApp)
+
+            val installed = ExternalPlayerPlatform.availablePlayers()
+            PlayerSettingsRepository.refreshDesktopExternalPlayer()
+            if (installed.isNotEmpty()) {
+                assertTrue(PlayerSettingsRepository.uiState.value.externalPlayerApp != null)
+                assertFalse(PlayerSettingsRepository.uiState.value.externalPlayerEnabled)
+            } else {
+                assertEquals(null, PlayerSettingsRepository.uiState.value.externalPlayerApp)
+            }
+        } finally {
+            original.forEach { (key, value) -> store.putString(key, value) }
+            PlayerSettingsRepository.onProfileChanged()
+        }
+    }
 }

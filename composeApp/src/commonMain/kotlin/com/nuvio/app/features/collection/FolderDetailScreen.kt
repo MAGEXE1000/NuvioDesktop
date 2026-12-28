@@ -2,6 +2,7 @@ package com.nuvio.app.features.collection
 
 import androidx.compose.foundation.gestures.Orientation
 import com.nuvio.app.core.ui.nuvioDesktopDragScroll
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Arrangement
@@ -59,6 +60,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import com.nuvio.app.core.ui.NuvioAsyncImage as AsyncImage
 import com.nuvio.app.core.ui.NuvioDesktopVerticalScrollbar
+import com.nuvio.app.core.ui.rememberArtworkBackdrop
+import com.nuvio.app.isDesktop
 import com.nuvio.app.controller.ControllerFocusZone
 import com.nuvio.app.controller.RegisterControllerVerticalScroll
 import com.nuvio.app.controller.controllerFocusable
@@ -129,19 +132,37 @@ fun FolderDetailScreen(
             .background(MaterialTheme.colorScheme.background),
     ) {
         if (coverImageUrl != null) {
-            AsyncImage(
-                model = coverImageUrl,
-                contentDescription = null,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        scaleX = 1.06f
-                        scaleY = 1.06f
-                    }
-                    .blur(28.dp),
-                contentScale = ContentScale.Crop,
-                alpha = 0.72f,
-            )
+            if (isDesktop) {
+                val desktopBlurredBackdrop = rememberArtworkBackdrop(coverImageUrl, enabled = true)
+                if (desktopBlurredBackdrop != null) {
+                    Image(
+                        bitmap = desktopBlurredBackdrop,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = 1.06f
+                                scaleY = 1.06f
+                            },
+                        contentScale = ContentScale.Crop,
+                        alpha = 0.72f,
+                    )
+                }
+            } else {
+                AsyncImage(
+                    model = coverImageUrl,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = 1.06f
+                            scaleY = 1.06f
+                        }
+                        .blur(28.dp),
+                    contentScale = ContentScale.Crop,
+                    alpha = 0.72f,
+                )
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()

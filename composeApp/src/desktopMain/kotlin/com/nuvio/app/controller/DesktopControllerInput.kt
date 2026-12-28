@@ -65,6 +65,9 @@ internal object DesktopControllerInput {
         worker = Thread(
             {
                 runCatching {
+                    // Let Skiko/AWT finish frame-1 DLL loads before initializing JNA/XInput.
+                    Thread.sleep(600L)
+                    com.nuvio.app.core.storage.DesktopJnaBootstrap.configure()
                     when (DesktopHostOs.current) {
                         DesktopHostOs.WINDOWS -> runXInputLoop()
                         DesktopHostOs.LINUX, DesktopHostOs.MACOS -> runSdlLoop()

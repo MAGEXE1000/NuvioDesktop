@@ -37,6 +37,7 @@ internal object AddonManifestParser {
             idPrefixes = defaultPrefixes,
             catalogs = root.catalogs(),
             behaviorHints = root.behaviorHints(),
+            config = root.configFields(),
             transportUrl = manifestUrl,
         )
     }
@@ -99,6 +100,71 @@ internal object AddonManifestParser {
             adult = hints.boolean("adult"),
             p2p = hints.boolean("p2p"),
         )
+    }
+
+    private fun JsonObject.configFields(): List<AddonConfigField> =
+        array("config").mapNotNull { element ->
+            val obj = element as? JsonObject ?: return@mapNotNull null
+            val key = obj.optionalString("key")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val rawType = obj.optionalString("type")?.trim()?.lowercase().orEmpty()
+            val options = obj.configOptions()
+            val type = when (rawType) {
+                "number" -> AddonConfigFieldType.Number
+                "password" -> AddonConfigFieldType.Password
+                "checkbox" -> AddonConfigFieldType.Checkbox
+                "select" -> AddonConfigFieldType.Select
+                "text" -> AddonConfigFieldType.Text
+                else -> if (options.isNotEmpty()) AddonConfigFieldType.Select else AddonConfigFieldType.Text
+            }
+            val title = obj.optionalString("title")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: formatConfigKeyAsTitle(key)
+            val defaultValue = obj.anyPrimitiveContent("default")
+            val required = obj.boolean("required") || obj.boolean("isRequired")
+            val placeholder = obj.optionalString("placeholder")?.trim()?.takeIf { it.isNotEmpty() }
+            val description = obj.optionalString("description")?.trim()?.takeIf { it.isNotEmpty() }
+            AddonConfigField(
+                key = key,
+                type = type,
+                title = title,
+                defaultValue = defaultValue,
+                options = options,
+                required = required,
+                placeholder = placeholder,
+                description = description,
+            )
+        }
+
+    private fun JsonObject.configOptions(): List<AddonConfigOption> =
+        when (val raw = this["options"]) {
+            is JsonArray -> raw.mapNotNull { entry ->
+                when (entry) {
+                    is JsonPrimitive -> entry.contentOrNull?.let { AddonConfigOption(value = it, label = it) }
+                    is JsonObject -> {
+                        val value = entry.anyPrimitiveContent("value") ?: entry.anyPrimitiveContent("id")
+                            ?: return@mapNotNull null
+                        val label = entry.optionalString("label")
+                            ?: entry.optionalString("title")
+                            ?: entry.optionalString("name")
+                            ?: value
+                        AddonConfigOption(value = value, label = label)
+                    }
+                    else -> null
+                }
+            }
+            is JsonObject -> raw.entries.mapNotNull { (k, v) ->
+                val label = (v as? JsonPrimitive)?.contentOrNull ?: k
+                AddonConfigOption(value = k, label = label)
+            }
+            else -> emptyList()
+        }
+
+    private fun JsonObject.anyPrimitiveContent(name: String): String? {
+        val primitive = this[name] as? JsonPrimitive ?: return null
+        return if (primitive.isString) {
+            primitive.content
+        } else {
+            primitive.booleanOrNull?.toString() ?: primitive.contentOrNull
+        }
     }
 
     private fun JsonObject.requiredString(name: String): String =

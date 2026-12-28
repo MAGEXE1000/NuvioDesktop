@@ -10,6 +10,7 @@ import com.nuvio.app.features.player.SubtitleRepository
 import com.nuvio.app.features.player.SubtitleSyncCue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -217,6 +218,10 @@ internal fun pickTranslationSourceSubtitle(
     return chosen.url to chosen.language
 }
 
+internal fun shouldResetTranslationStateOnCancel(phase: DesktopSubtitleTranslationPhase): Boolean =
+    phase == DesktopSubtitleTranslationPhase.TRANSLATING ||
+        phase == DesktopSubtitleTranslationPhase.PRIORITY_READY
+
 internal object DesktopLatAmSubtitleTranslator {
     private val log = Logger.withTag("DesktopLatAmSubTranslator")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -252,7 +257,7 @@ Reglas estrictas:
     fun cancelActive() {
         activeJob?.cancel()
         activeJob = null
-        if (_state.value.phase == DesktopSubtitleTranslationPhase.TRANSLATING) {
+        if (shouldResetTranslationStateOnCancel(_state.value.phase)) {
             _state.value = DesktopSubtitleTranslationState()
         }
     }
@@ -302,7 +307,8 @@ Reglas estrictas:
             sourceKey = sourceUrl,
         )
 
-        activeJob = scope.launch {
+        val launched = scope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
             try {
                 val rawSubtitle = loadSourceSubtitleText(sourceUrl, languageHint)
                 if (rawSubtitle.isNullOrBlank()) {
@@ -327,18 +333,24 @@ Reglas estrictas:
                 }
 
                 val translated = arrayOfNulls<String>(cues.size)
+                val writeLock = Any()
                 val batchSize = if (provider == SubtitleAiProvider.FREE_NATURAL) 22 else 28
                 val batches = planTranslationBatches(cues, currentPositionMs, batchSize)
                 if (batches.isEmpty()) return@launch
 
                 // 1. Priority batch right around the user's current playback timestamp
                 val firstBatch = batches.first()
-                translateRange(cues, firstBatch, translated, provider, apiKey)
-                writeSrtAtomic(liveTempFile, LatAmMexicanSubtitleNaturalizer.serializeSrt(cues, translated))
+                translateRange(cues, firstBatch, translated, provider, apiKey, writeLock)
+                val firstSrt = synchronized(writeLock) {
+                    LatAmMexicanSubtitleNaturalizer.serializeSrt(cues, translated)
+                }
+                writeSrtAtomic(liveTempFile, firstSrt)
                 val livePathStr = liveTempFile.toAbsolutePath().toString()
                 SwingUtilities.invokeLater {
-                    controller.setSubtitleUri(livePathStr)
-                    controller.setSubtitleVisible(true)
+                    if (!controller.isReleasing && activeJob === currentJob) {
+                        controller.setSubtitleUri(livePathStr)
+                        controller.setSubtitleVisible(true)
+                    }
                 }
 
                 val doneCount = AtomicInteger(firstBatch.count())
@@ -359,13 +371,12 @@ Reglas estrictas:
                 val remaining = batches.drop(1)
                 if (remaining.isNotEmpty()) {
                     val sem = Semaphore(2)
-                    val writeLock = Any()
                     val batchesCompleted = AtomicInteger(0)
                     coroutineScope {
                         remaining.map { range ->
                             async {
                                 sem.withPermit {
-                                    translateRange(cues, range, translated, provider, apiKey)
+                                    translateRange(cues, range, translated, provider, apiKey, writeLock)
                                     val completedCues = doneCount.addAndGet(range.count())
                                     val batchNum = batchesCompleted.incrementAndGet()
                                     val pct = ((completedCues * 100) / cues.size).coerceIn(10, 99)
@@ -374,12 +385,14 @@ Reglas estrictas:
                                         message = "Español (MX) listo — traduciendo resto ($pct%)...",
                                     )
                                     if (batchNum % 4 == 0) {
-                                        val srtText = LatAmMexicanSubtitleNaturalizer.serializeSrt(cues, translated)
                                         synchronized(writeLock) {
+                                            val srtText = LatAmMexicanSubtitleNaturalizer.serializeSrt(cues, translated)
                                             writeSrtAtomic(liveTempFile, srtText)
                                         }
                                         SwingUtilities.invokeLater {
-                                            controller.setSubtitleUri(livePathStr)
+                                            if (!controller.isReleasing && activeJob === currentJob) {
+                                                controller.setSubtitleUri(livePathStr)
+                                            }
                                         }
                                     }
                                 }
@@ -388,13 +401,17 @@ Reglas estrictas:
                     }
                 }
 
-                val completedSrt = LatAmMexicanSubtitleNaturalizer.serializeSrt(cues, translated)
+                val completedSrt = synchronized(writeLock) {
+                    LatAmMexicanSubtitleNaturalizer.serializeSrt(cues, translated)
+                }
                 writeSrtAtomic(finalCacheFile, completedSrt)
                 runCatching { Files.deleteIfExists(liveTempFile) }
                 val finalPathStr = finalCacheFile.toAbsolutePath().toString()
                 SwingUtilities.invokeLater {
-                    controller.setSubtitleUri(finalPathStr)
-                    controller.setSubtitleVisible(true)
+                    if (!controller.isReleasing && activeJob === currentJob) {
+                        controller.setSubtitleUri(finalPathStr)
+                        controller.setSubtitleVisible(true)
+                    }
                 }
                 _state.value = DesktopSubtitleTranslationState(
                     phase = DesktopSubtitleTranslationPhase.COMPLETED,
@@ -415,6 +432,8 @@ Reglas estrictas:
                 )
             }
         }
+        activeJob = launched
+        launched.start()
     }
 
     private suspend fun loadSourceSubtitleText(url: String, languageHint: String?): String? {
@@ -442,6 +461,7 @@ Reglas estrictas:
         out: Array<String?>,
         provider: SubtitleAiProvider,
         apiKey: String,
+        writeLock: Any,
     ) {
         val slice = cues.subList(range.first, range.last + 1)
         val originals = slice.map { it.text.trim() }
@@ -453,13 +473,18 @@ Reglas estrictas:
         }
 
         val results = aiTranslated ?: translateFreeWithNaturalizer(originals)
-        for (offset in slice.indices) {
+        val naturalized = Array(slice.size) { offset ->
             val raw = results.getOrNull(offset)
             val orig = originals[offset]
-            out[range.first + offset] = if (!raw.isNullOrBlank()) {
+            if (!raw.isNullOrBlank()) {
                 LatAmMexicanSubtitleNaturalizer.naturalize(orig, raw)
             } else {
                 orig
+            }
+        }
+        synchronized(writeLock) {
+            for (offset in naturalized.indices) {
+                out[range.first + offset] = naturalized[offset]
             }
         }
     }

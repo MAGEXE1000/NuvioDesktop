@@ -190,6 +190,7 @@ fun SettingsScreen(
             ThemeSettingsRepository.selectedTheme
         }.collectAsStateWithLifecycle()
         val amoledEnabled by remember { ThemeSettingsRepository.amoledEnabled }.collectAsStateWithLifecycle()
+        val adaptiveShowAccentEnabled by remember { ThemeSettingsRepository.adaptiveShowAccentEnabled }.collectAsStateWithLifecycle()
         val useNativeNavigation = LocalUseNativeNavigation.current
         val liquidGlassNativeTabBarSupported = remember(useNativeNavigation) {
             !useNativeNavigation && isLiquidGlassNativeTabBarSupported()
@@ -449,6 +450,8 @@ fun SettingsScreen(
                         onThemeSelected = ThemeSettingsRepository::setTheme,
                         amoledEnabled = amoledEnabled,
                         onAmoledToggle = ThemeSettingsRepository::setAmoled,
+                        adaptiveShowAccentEnabled = adaptiveShowAccentEnabled,
+                        onAdaptiveShowAccentToggle = ThemeSettingsRepository::setAdaptiveShowAccentEnabled,
                         liquidGlassNativeTabBarSupported = liquidGlassNativeTabBarSupported,
                         appIconState = appIconState,
                         onAppIconSelected = onAppIconSelected,
@@ -499,6 +502,8 @@ fun SettingsScreen(
                         onThemeSelected = ThemeSettingsRepository::setTheme,
                         amoledEnabled = amoledEnabled,
                         onAmoledToggle = ThemeSettingsRepository::setAmoled,
+                        adaptiveShowAccentEnabled = adaptiveShowAccentEnabled,
+                        onAdaptiveShowAccentToggle = ThemeSettingsRepository::setAdaptiveShowAccentEnabled,
                         liquidGlassNativeTabBarSupported = liquidGlassNativeTabBarSupported,
                         appIconState = appIconState,
                         onAppIconSelected = onAppIconSelected,
@@ -561,6 +566,8 @@ private fun MobileSettingsScreen(
     onThemeSelected: (AppTheme) -> Unit,
     amoledEnabled: Boolean,
     onAmoledToggle: (Boolean) -> Unit,
+    adaptiveShowAccentEnabled: Boolean,
+    onAdaptiveShowAccentToggle: (Boolean) -> Unit,
     liquidGlassNativeTabBarSupported: Boolean,
     appIconState: AppIconSettingsState,
     onAppIconSelected: (AppIconOption) -> Unit,
@@ -753,6 +760,8 @@ private fun MobileSettingsScreen(
                     onThemeSelected = onThemeSelected,
                     amoledEnabled = amoledEnabled,
                     onAmoledToggle = onAmoledToggle,
+                    adaptiveShowAccentEnabled = adaptiveShowAccentEnabled,
+                    onAdaptiveShowAccentToggle = onAdaptiveShowAccentToggle,
                     appIconState = appIconState,
                     onAppIconSelected = onAppIconSelected,
                     onAppIconFailureDismissed = onAppIconFailureDismissed,
@@ -936,6 +945,8 @@ private fun TabletSettingsScreen(
     onThemeSelected: (AppTheme) -> Unit,
     amoledEnabled: Boolean,
     onAmoledToggle: (Boolean) -> Unit,
+    adaptiveShowAccentEnabled: Boolean,
+    onAdaptiveShowAccentToggle: (Boolean) -> Unit,
     liquidGlassNativeTabBarSupported: Boolean,
     appIconState: AppIconSettingsState,
     onAppIconSelected: (AppIconOption) -> Unit,
@@ -1201,6 +1212,8 @@ private fun TabletSettingsScreen(
                             onThemeSelected = onThemeSelected,
                             amoledEnabled = amoledEnabled,
                             onAmoledToggle = onAmoledToggle,
+                            adaptiveShowAccentEnabled = adaptiveShowAccentEnabled,
+                            onAdaptiveShowAccentToggle = onAdaptiveShowAccentToggle,
                             appIconState = appIconState,
                             onAppIconSelected = onAppIconSelected,
                             onAppIconFailureDismissed = onAppIconFailureDismissed,

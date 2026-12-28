@@ -34,6 +34,8 @@ import com.nuvio.app.isIos
 import kotlinx.coroutines.launch
 import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.cd_selected
+import nuvio.composeapp.generated.resources.settings_appearance_adaptive_show_accent
+import nuvio.composeapp.generated.resources.settings_appearance_adaptive_show_accent_description
 import nuvio.composeapp.generated.resources.settings_appearance_amoled_black
 import nuvio.composeapp.generated.resources.settings_appearance_amoled_description
 import nuvio.composeapp.generated.resources.settings_appearance_app_icon
@@ -52,6 +54,8 @@ internal fun LazyListScope.appearanceSettingsContent(
     onThemeSelected: (AppTheme) -> Unit,
     amoledEnabled: Boolean,
     onAmoledToggle: (Boolean) -> Unit,
+    adaptiveShowAccentEnabled: Boolean,
+    onAdaptiveShowAccentToggle: (Boolean) -> Unit,
     appIconState: AppIconSettingsState,
     onAppIconSelected: (AppIconOption) -> Unit,
     onAppIconFailureDismissed: () -> Unit,
@@ -88,6 +92,14 @@ internal fun LazyListScope.appearanceSettingsContent(
                     checked = amoledEnabled,
                     isTablet = isTablet,
                     onCheckedChange = onAmoledToggle,
+                )
+                SettingsGroupDivider(isTablet = isTablet)
+                SettingsSwitchRow(
+                    title = stringResource(Res.string.settings_appearance_adaptive_show_accent),
+                    description = stringResource(Res.string.settings_appearance_adaptive_show_accent_description),
+                    checked = adaptiveShowAccentEnabled,
+                    isTablet = isTablet,
+                    onCheckedChange = onAdaptiveShowAccentToggle,
                 )
                 if (AppIconPlatform.isSupported) {
                     SettingsGroupDivider(isTablet = isTablet)

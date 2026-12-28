@@ -53,6 +53,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nuvio.app.core.ui.nuvioSpoilerBlur
 import androidx.compose.ui.unit.sp
 import com.nuvio.app.core.ui.NuvioAsyncImage as AsyncImage
 import com.nuvio.app.core.ui.PlatformBackHandler
@@ -162,7 +163,7 @@ fun NextEpisodeCard(
                     contentDescription = stringResource(Res.string.player_next_episode_thumbnail),
                     modifier = Modifier
                         .fillMaxSize()
-                        .then(if (blurred) Modifier.blur(18.dp) else Modifier),
+                        .nuvioSpoilerBlur(blurred),
                     contentScale = ContentScale.Crop,
                 )
                 Box(

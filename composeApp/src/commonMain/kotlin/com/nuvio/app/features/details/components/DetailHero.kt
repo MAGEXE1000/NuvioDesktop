@@ -40,9 +40,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.platform.LocalDensity
@@ -78,6 +81,8 @@ fun DetailHero(
     heroTrailerPlayWhenReady: () -> Boolean = { false },
     heroTrailerMuted: Boolean = true,
     heroGradientColor: Color? = null,
+    adaptiveVignetteTint: Color? = null,
+    adaptiveGlowColor: Color? = null,
     cinematicBackground: Boolean = false,
     onBackdropLoaded: (Painter, ImageBitmap?) -> Unit = { _, _ -> },
     onHeroTrailerMuteToggle: () -> Unit = {},
@@ -257,8 +262,8 @@ fun DetailHero(
                             .fillMaxWidth()
                             .height(if (isTablet) 360.dp else 320.dp)
                             .align(Alignment.BottomCenter)
-                            .background(
-                                Brush.verticalGradient(
+                            .drawWithCache {
+                                val baseGradient = Brush.verticalGradient(
                                     colorStops = arrayOf(
                                         0.00f to Color.Transparent,
                                         0.16f to bottomGradientColor.copy(alpha = 0.04f),
@@ -268,8 +273,30 @@ fun DetailHero(
                                         0.84f to bottomGradientColor.copy(alpha = 0.84f),
                                         1.00f to bottomGradientColor,
                                     ),
-                                ),
-                            ),
+                                )
+                                val adaptiveWash = if (adaptiveVignetteTint != null || adaptiveGlowColor != null) {
+                                    val vignette = (adaptiveVignetteTint ?: adaptiveGlowColor!!).copy(alpha = 1f)
+                                    val glow = (adaptiveGlowColor ?: vignette).copy(alpha = 1f)
+                                    val ambientTint = lerp(vignette, glow, 0.20f)
+                                    val washRadius = minOf(size.width * 0.68f, size.height * 0.86f).coerceAtLeast(1f)
+                                    Brush.radialGradient(
+                                        colorStops = arrayOf(
+                                            0.00f to ambientTint.copy(alpha = 0.24f),
+                                            0.34f to ambientTint.copy(alpha = 0.13f),
+                                            0.68f to ambientTint.copy(alpha = 0.035f),
+                                            1.00f to Color.Transparent,
+                                        ),
+                                        center = Offset(size.width * 0.5f, size.height * 0.90f),
+                                        radius = washRadius,
+                                    )
+                                } else {
+                                    null
+                                }
+                                onDrawBehind {
+                                    if (adaptiveWash != null) drawRect(adaptiveWash)
+                                    drawRect(baseGradient)
+                                }
+                            },
                     )
                 }
 

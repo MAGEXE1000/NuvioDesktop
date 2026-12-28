@@ -1,9 +1,17 @@
 package com.nuvio.app.features.details.components
 
+import com.nuvio.app.core.ui.nuvioSpoilerBlur
 import com.nuvio.app.core.ui.rememberAnimatedArtworkAnimation
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -15,8 +23,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import com.nuvio.app.core.ui.rememberPosterCardStyleUiState
@@ -29,6 +42,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -36,39 +50,62 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.nuvio.app.core.ui.NuvioAsyncImage as AsyncImage
+import androidx.compose.ui.zIndex
+import com.nuvio.app.controller.rememberIsControllerNavigationActive
+import com.nuvio.app.core.ui.AppIconResource
+import com.nuvio.app.core.ui.NuvioFadeInAsyncImage
+import com.nuvio.app.core.ui.appIconPainter
+import com.nuvio.app.core.ui.nuvioDesktopDragScroll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import co.touchlab.kermit.Logger
 import com.nuvio.app.core.build.AppFeaturePolicy
 import com.nuvio.app.core.format.formatCompactReleaseDate
 import com.nuvio.app.core.format.formatReleaseDateForDisplay
 import com.nuvio.app.core.i18n.localizedSeasonEpisodeCode
-import com.nuvio.app.core.ui.NuvioAnimatedWatchedBadge
 import com.nuvio.app.core.ui.NuvioCardDepthSurface
-import com.nuvio.app.core.ui.NuvioProgressBar
 import com.nuvio.app.core.ui.backdropControlColor
 import com.nuvio.app.core.ui.nuvioCardDepth
 import com.nuvio.app.core.ui.ShelfRow
@@ -119,6 +156,7 @@ fun DetailSeriesContent(
     episodeRatings: Map<Pair<Int, Int>, Double> = emptyMap(),
     episodeRatingsVisibility: EpisodeRatingsVisibility = EpisodeRatingsVisibility.SHOW_ALL,
     blurUnwatchedEpisodes: Boolean = false,
+    accentColor: Color? = null,
     onEpisodeClick: ((MetaVideo) -> Unit)? = null,
     onEpisodeLongPress: ((MetaVideo) -> Unit)? = null,
     onSeasonLongPress: ((Int) -> Unit)? = null,
@@ -196,6 +234,7 @@ fun DetailSeriesContent(
                 currentSeason = currentSeason,
                 sizing = sizing,
                 horizontalScrollPadding = horizontalScrollPadding,
+                accentColor = accentColor,
                 onSelect = { selectedSeasonOverride = it },
                 onLongPress = onSeasonLongPress,
             )
@@ -274,6 +313,7 @@ fun DetailSeriesContent(
                             episodeRatings = episodeRatings,
                             episodeRatingsVisibility = episodeRatingsVisibility,
                             blurUnwatchedEpisodes = blurUnwatchedEpisodes,
+                            accentColor = accentColor,
                             preferredEpisodeNumber = preferredEpisodeNumberForSeason(
                                 displayedSeasonNumber = seasonForContent,
                                 preferredSeasonNumber = preferredSeasonNumber,
@@ -308,6 +348,7 @@ fun DetailSeriesContent(
                                     episodeRatingsVisibility = episodeRatingsVisibility,
                                     blurUnwatchedEpisodes = blurUnwatchedEpisodes,
                                     sizing = sizing,
+                                    accentColor = accentColor,
                                     onClick = { onEpisodeClick?.invoke(episode) },
                                     onLongPress = { onEpisodeLongPress?.invoke(episode) },
                                 )
@@ -330,6 +371,7 @@ internal fun DetailSeriesListHeader(
     onSeasonSelect: (Int) -> Unit,
     onSeasonLongPress: ((Int) -> Unit)?,
     modifier: Modifier = Modifier,
+    accentColor: Color? = null,
 ) {
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
         val sizing = seriesContentSizing(maxWidth.value)
@@ -341,6 +383,7 @@ internal fun DetailSeriesListHeader(
                 currentSeason = currentSeason,
                 sizing = sizing,
                 horizontalScrollPadding = horizontalScrollPadding,
+                accentColor = accentColor,
                 onSelect = onSeasonSelect,
                 onLongPress = onSeasonLongPress,
             )
@@ -369,6 +412,7 @@ internal fun DetailSeriesListEpisode(
     onEpisodeClick: ((MetaVideo) -> Unit)?,
     onEpisodeLongPress: ((MetaVideo) -> Unit)?,
     modifier: Modifier = Modifier,
+    accentColor: Color? = null,
 ) {
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
         val sizing = seriesContentSizing(maxWidth.value)
@@ -393,6 +437,7 @@ internal fun DetailSeriesListEpisode(
             episodeRatingsVisibility = episodeRatingsVisibility,
             blurUnwatchedEpisodes = blurUnwatchedEpisodes,
             sizing = sizing,
+            accentColor = accentColor,
             onClick = { onEpisodeClick?.invoke(episode) },
             onLongPress = { onEpisodeLongPress?.invoke(episode) },
         )
@@ -407,6 +452,7 @@ private fun SeriesSeasonSelector(
     currentSeason: Int,
     sizing: SeriesContentSizing,
     horizontalScrollPadding: Dp,
+    accentColor: Color?,
     onSelect: (Int) -> Unit,
     onLongPress: ((Int) -> Unit)?,
 ) {
@@ -478,6 +524,7 @@ private fun SeriesSeasonSelector(
                         currentSeason = currentSeason,
                         sizing = sizing,
                         horizontalScrollPadding = horizontalScrollPadding,
+                        accentColor = accentColor,
                         onSelect = onSelect,
                         onLongPress = onLongPress,
                     )
@@ -489,6 +536,7 @@ private fun SeriesSeasonSelector(
                 currentSeason = currentSeason,
                 sizing = sizing,
                 horizontalScrollPadding = horizontalScrollPadding,
+                accentColor = accentColor,
                 onSelect = onSelect,
                 onLongPress = onLongPress,
             )
@@ -531,6 +579,12 @@ private fun SeasonViewModeToggle(
     }
 }
 
+private data class SeasonChipBounds(
+    val leftPx: Float,
+    val widthPx: Float,
+    val heightPx: Float,
+)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SeasonTextChipScrollRow(
@@ -538,71 +592,176 @@ private fun SeasonTextChipScrollRow(
     currentSeason: Int,
     sizing: SeriesContentSizing,
     horizontalScrollPadding: Dp,
+    accentColor: Color?,
     onSelect: (Int) -> Unit,
     onLongPress: ((Int) -> Unit)?,
 ) {
-    val seasonListState = rememberLazyListState()
-    var hasPositionedSeasonRow by remember(seasons) { mutableStateOf(false) }
+    val scrollState = rememberScrollState()
+    val density = LocalDensity.current
+    val horizontalPaddingPx = with(density) { horizontalScrollPadding.toPx() }
+    val chipBounds = remember(seasons) { mutableStateMapOf<Int, SeasonChipBounds>() }
+    var viewportWidthPx by remember { mutableIntStateOf(0) }
+    val pillOffsetX = remember(seasons) { Animatable(0f) }
+    val pillWidth = remember(seasons) { Animatable(0f) }
+    val pillHeight = remember(seasons) { Animatable(0f) }
+    var hasPositionedPill by remember(seasons) { mutableStateOf(false) }
+    var hasPositionedScroll by remember(seasons) { mutableStateOf(false) }
 
-    LaunchedEffect(seasons, currentSeason) {
-        val currentIndex = seasons.indexOf(currentSeason)
-        if (currentIndex >= 0) {
-            if (hasPositionedSeasonRow) {
-                seasonListState.animateScrollToItem(currentIndex)
-            } else {
-                seasonListState.scrollToItem(currentIndex)
-                hasPositionedSeasonRow = true
+    val selectedBounds = chipBounds[currentSeason]
+    LaunchedEffect(seasons, currentSeason, selectedBounds) {
+        val target = selectedBounds ?: return@LaunchedEffect
+        if (!hasPositionedPill) {
+            pillOffsetX.snapTo(target.leftPx)
+            pillWidth.snapTo(target.widthPx)
+            pillHeight.snapTo(target.heightPx)
+            hasPositionedPill = true
+        } else {
+            val glideSpec = spring<Float>(
+                dampingRatio = Spring.DampingRatioLowBouncy,
+                stiffness = Spring.StiffnessMediumLow,
+            )
+            coroutineScope {
+                launch { pillOffsetX.animateTo(target.leftPx, glideSpec) }
+                launch { pillWidth.animateTo(target.widthPx, glideSpec) }
+                launch { pillHeight.animateTo(target.heightPx, glideSpec) }
             }
         }
     }
 
-    ShelfRow(
-        state = seasonListState,
+    LaunchedEffect(seasons, currentSeason, selectedBounds, viewportWidthPx) {
+        val target = selectedBounds ?: return@LaunchedEffect
+        if (viewportWidthPx <= 0) return@LaunchedEffect
+        val chipCenterInScroller = horizontalPaddingPx + target.leftPx + target.widthPx * 0.5f
+        val desiredScroll = (chipCenterInScroller - viewportWidthPx * 0.5f)
+            .roundToInt()
+            .coerceIn(0, scrollState.maxValue)
+        if (!hasPositionedScroll) {
+            scrollState.scrollTo(desiredScroll)
+            hasPositionedScroll = true
+        } else {
+            scrollState.animateScrollTo(
+                value = desiredScroll,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+            )
+        }
+    }
+
+    val pillFillColor = backdropControlColor(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.68f))
+    val pillBorderColor = accentColor?.copy(alpha = 0.42f) ?: Color.White.copy(alpha = 0.22f)
+    val pillTopSheenColor = Color.White.copy(alpha = 0.14f)
+
+    Box(
         modifier = Modifier
             .nuvioHorizontalScrollBleed(horizontalScrollPadding)
             .fillMaxWidth()
-            .let { if (isDesktop) it.padding(bottom = 4.dp) else it },
-        contentPadding = PaddingValues(horizontal = horizontalScrollPadding),
-        horizontalArrangement = Arrangement.spacedBy(sizing.seasonChipGap),
+            .onSizeChanged { viewportWidthPx = it.width }
+            .let { if (isDesktop) it.padding(bottom = 4.dp) else it }
+            .nuvioDesktopDragScroll(scrollState, Orientation.Horizontal)
+            .horizontalScroll(scrollState)
+            .padding(horizontal = horizontalScrollPadding),
     ) {
-        items(seasons, key = { season -> season }) { season ->
-            val isSelected = season == currentSeason
-            val onSecondaryClick = onLongPress?.let { handler -> { handler(season) } }
-            val chipShape = RoundedCornerShape(sizing.seasonChipRadius)
-            Box(
-                modifier = Modifier
-                    .clip(chipShape)
-                    .background(
-                        if (isSelected) {
-                            backdropControlColor(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
-                        } else {
-                            Color.Transparent
-                        },
+        Box(
+            modifier = Modifier.drawBehind {
+                val width = pillWidth.value
+                val height = pillHeight.value.takeIf { it > 0f } ?: size.height
+                if (hasPositionedPill && width > 1f && height > 1f) {
+                    val left = pillOffsetX.value
+                    val radiusPx = sizing.seasonChipRadius.toPx().coerceAtMost(height * 0.5f)
+                    val corner = CornerRadius(radiusPx, radiusPx)
+                    val pillSize = Size(width, height)
+                    val topLeft = Offset(left, 0f)
+                    drawRoundRect(
+                        color = pillFillColor,
+                        topLeft = topLeft,
+                        size = pillSize,
+                        cornerRadius = corner,
                     )
-                    .nuvioFocusBorder(chipShape)
-                    .combinedClickable(
-                        onClick = { onSelect(season) },
-                        onLongClick = onSecondaryClick,
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0f to pillTopSheenColor,
+                                0.5f to Color.Transparent,
+                            ),
+                            startY = 0f,
+                            endY = height,
+                        ),
+                        topLeft = topLeft,
+                        size = pillSize,
+                        cornerRadius = corner,
                     )
-                    .secondaryClick(onSecondaryClick)
-                    .padding(
-                        horizontal = sizing.seasonChipHorizontalPadding,
-                        vertical = sizing.seasonChipVerticalPadding,
-                    ),
-                contentAlignment = Alignment.Center,
+                    val strokePx = 1.dp.toPx()
+                    val halfStroke = strokePx * 0.5f
+                    drawRoundRect(
+                        color = pillBorderColor,
+                        topLeft = Offset(left + halfStroke, halfStroke),
+                        size = Size(
+                            (width - strokePx).coerceAtLeast(0f),
+                            (height - strokePx).coerceAtLeast(0f),
+                        ),
+                        cornerRadius = CornerRadius(
+                            (radiusPx - halfStroke).coerceAtLeast(0f),
+                            (radiusPx - halfStroke).coerceAtLeast(0f),
+                        ),
+                        style = Stroke(width = strokePx),
+                    )
+                }
+            },
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(sizing.seasonChipGap),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = season.label(),
-                    style = MaterialTheme.typography.bodyLarge.copy(
-                        fontSize = sizing.seasonChipTextSize,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                    ),
-                    color = if (isSelected) {
-                        MaterialTheme.colorScheme.onBackground
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
+                seasons.forEach { season ->
+                    val isSelected = season == currentSeason
+                    val onSecondaryClick = onLongPress?.let { handler -> { handler(season) } }
+                    val chipShape = RoundedCornerShape(sizing.seasonChipRadius)
+                    val textColor by animateColorAsState(
+                        targetValue = if (isSelected) {
+                            MaterialTheme.colorScheme.onBackground
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        animationSpec = tween(durationMillis = 180),
+                        label = "season_chip_text_color_$season",
+                    )
+                    Box(
+                        modifier = Modifier
+                            .onGloballyPositioned { coords ->
+                                val bounds = SeasonChipBounds(
+                                    leftPx = coords.positionInParent().x,
+                                    widthPx = coords.size.width.toFloat(),
+                                    heightPx = coords.size.height.toFloat(),
+                                )
+                                if (chipBounds[season] != bounds) {
+                                    chipBounds[season] = bounds
+                                }
+                            }
+                            .clip(chipShape)
+                            .nuvioFocusBorder(chipShape)
+                            .combinedClickable(
+                                onClick = { onSelect(season) },
+                                onLongClick = onSecondaryClick,
+                            )
+                            .secondaryClick(onSecondaryClick)
+                            .padding(
+                                horizontal = sizing.seasonChipHorizontalPadding,
+                                vertical = sizing.seasonChipVerticalPadding,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = season.label(),
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                fontSize = sizing.seasonChipTextSize,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                            ),
+                            color = textColor,
+                        )
+                    }
+                }
             }
         }
     }
@@ -707,8 +866,9 @@ private fun SeasonPosterButton(
                 .nuvioFocusBorder(RoundedCornerShape(sizing.seasonPosterRadius), focused),
         ) {
             if (imageUrl != null) {
-                AsyncImage(
+                NuvioFadeInAsyncImage(
                     model = imageUrl,
+                    fadeKey = imageUrl,
                     contentDescription = label,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
@@ -765,6 +925,7 @@ private fun EpisodeHorizontalRow(
     episodeRatings: Map<Pair<Int, Int>, Double>,
     episodeRatingsVisibility: EpisodeRatingsVisibility,
     blurUnwatchedEpisodes: Boolean,
+    accentColor: Color? = null,
     preferredEpisodeNumber: Int? = null,
     onEpisodeClick: ((MetaVideo) -> Unit)?,
     onEpisodeLongPress: ((MetaVideo) -> Unit)?,
@@ -826,11 +987,187 @@ private fun EpisodeHorizontalRow(
                 episodeRatingsVisibility = episodeRatingsVisibility,
                 blurUnwatchedEpisodes = blurUnwatchedEpisodes,
                 metrics = rowMetrics,
+                accentColor = accentColor,
                 onClick = { onEpisodeClick?.invoke(episode) },
                 onLongPress = { onEpisodeLongPress?.invoke(episode) },
             )
         }
     }
+}
+
+internal const val EpisodeCardDesktopHoverScale = 1.02f
+internal const val EpisodeCardPressScale = 0.985f
+
+@Composable
+private fun EpisodeHoverPlayOverlay(
+    visible: Boolean,
+    circleSize: Dp,
+    iconSize: Dp,
+    accentColor: Color?,
+    modifier: Modifier = Modifier,
+) {
+    var everVisible by remember { mutableStateOf(false) }
+    if (visible) everVisible = true
+    if (!everVisible) return
+
+    val revealProgress = animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium,
+        ),
+        label = "episode_hover_play_overlay",
+    )
+    val playPainter = appIconPainter(AppIconResource.PlayerPlay)
+    val borderHighlight = accentColor?.copy(alpha = 0.45f) ?: Color.White.copy(alpha = 0.32f)
+
+    Box(
+        modifier = modifier
+            .size(circleSize)
+            .graphicsLayer {
+                val p = revealProgress.value.coerceIn(0f, 1.15f)
+                alpha = p.coerceIn(0f, 1f)
+                val s = 0.78f + 0.22f * p
+                scaleX = s
+                scaleY = s
+            }
+            .drawWithCache {
+                val radius = size.minDimension * 0.5f
+                val center = Offset(size.width * 0.5f, size.height * 0.5f)
+                val ambientHalo = Brush.radialGradient(
+                    colorStops = arrayOf(
+                        0.0f to Color.Black.copy(alpha = 0.46f),
+                        0.68f to Color.Black.copy(alpha = 0.18f),
+                        1.0f to Color.Transparent,
+                    ),
+                    center = center,
+                    radius = radius * 1.45f,
+                )
+                val glassFill = Brush.radialGradient(
+                    colorStops = arrayOf(
+                        0.0f to Color(0xD820242E),
+                        0.55f to Color(0xC90E1016),
+                        1.0f to Color(0xDE08090D),
+                    ),
+                    center = Offset(size.width * 0.34f, size.height * 0.26f),
+                    radius = radius * 1.2f,
+                )
+                val topSheen = Brush.verticalGradient(
+                    colorStops = arrayOf(
+                        0.0f to Color.White.copy(alpha = 0.24f),
+                        0.48f to Color.Transparent,
+                    ),
+                    startY = 0f,
+                    endY = size.height * 0.55f,
+                )
+                val specularBorder = Brush.verticalGradient(
+                    colorStops = arrayOf(
+                        0.0f to Color.White.copy(alpha = 0.78f),
+                        0.55f to borderHighlight,
+                        1.0f to Color.White.copy(alpha = 0.24f),
+                    ),
+                )
+                val strokePx = 1.25.dp.toPx()
+                val stroke = Stroke(width = strokePx)
+
+                onDrawBehind {
+                    drawCircle(brush = ambientHalo, radius = radius * 1.45f, center = center)
+                    drawCircle(brush = glassFill, radius = radius, center = center)
+                    drawCircle(brush = topSheen, radius = radius - strokePx, center = center)
+                    drawCircle(
+                        brush = specularBorder,
+                        radius = (radius - strokePx * 0.5f).coerceAtLeast(0f),
+                        center = center,
+                        style = stroke,
+                    )
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            painter = playPainter,
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier
+                .size(iconSize)
+                .offset(x = 1.dp),
+        )
+    }
+}
+
+@Composable
+private fun EpisodeMutedWatchedBadge(
+    isVisible: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val visibleState = remember { MutableTransitionState(initialState = isVisible) }
+    visibleState.targetState = isVisible
+    if (!visibleState.currentState && !visibleState.targetState) return
+    AnimatedVisibility(
+        visibleState = visibleState,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(140)),
+        modifier = modifier,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(Color(0xBA14171E))
+                .border(
+                    width = 1.dp,
+                    color = Color.White.copy(alpha = 0.22f),
+                    shape = CircleShape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Default.Check,
+                contentDescription = stringResource(Res.string.episodes_cd_watched),
+                tint = Color.White.copy(alpha = 0.84f),
+                modifier = Modifier.size(13.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun EpisodeBottomEdgeProgressBar(
+    progress: Float,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+    height: Dp = 3.dp,
+) {
+    val clamped = progress.coerceIn(0f, 1f)
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(height)
+            .drawWithCache {
+                val trackColor = Color.White.copy(alpha = 0.22f)
+                val fillWidth = (size.width * clamped).coerceIn(0f, size.width)
+                val tipGlow = accentColor.copy(alpha = 0.65f)
+                onDrawBehind {
+                    drawRect(color = trackColor)
+                    if (fillWidth > 0f) {
+                        drawRect(
+                            color = accentColor,
+                            size = Size(fillWidth, size.height),
+                        )
+                        val tipWidth = (size.height * 2.5f).coerceAtMost(fillWidth)
+                        drawRect(
+                            brush = Brush.horizontalGradient(
+                                colors = listOf(Color.Transparent, Color.White.copy(alpha = 0.45f), tipGlow),
+                                startX = (fillWidth - tipWidth).coerceAtLeast(0f),
+                                endX = fillWidth,
+                            ),
+                            topLeft = Offset((fillWidth - tipWidth).coerceAtLeast(0f), 0f),
+                            size = Size(tipWidth, size.height),
+                        )
+                    }
+                }
+            },
+    )
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -844,10 +1181,28 @@ private fun EpisodeHorizontalCard(
     episodeRatingsVisibility: EpisodeRatingsVisibility,
     blurUnwatchedEpisodes: Boolean,
     metrics: EpisodeHorizontalCardMetrics,
+    accentColor: Color? = null,
     onClick: (() -> Unit)? = null,
     onLongPress: (() -> Unit)? = null,
 ) {
     val cardShape = RoundedCornerShape(metrics.cornerRadius)
+    val cardInteraction = remember { MutableInteractionSource() }
+    val pointerHovered by cardInteraction.collectIsHoveredAsState()
+    val hovered = isDesktop && pointerHovered && !rememberIsControllerNavigationActive()
+    val pressed by cardInteraction.collectIsPressedAsState()
+    val cardScaleState = animateFloatAsState(
+        targetValue = when {
+            pressed -> EpisodeCardPressScale
+            hovered -> EpisodeCardDesktopHoverScale
+            else -> 1f
+        },
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMediumLow,
+        ),
+        label = "episode_horizontal_card_scale",
+    )
+    val effectiveAccent = accentColor ?: MaterialTheme.colorScheme.primary
     val ratingLabel = remember(imdbRating, episodeRatingsVisibility, isWatched) {
         imdbRating?.takeIf { it > 0.0 && episodeRatingsVisibility.showRating(isWatched) }
             ?.let(::formatEpisodeRating)
@@ -856,11 +1211,8 @@ private fun EpisodeHorizontalCard(
     val runtimeLabel = remember(video.runtime) { video.runtime?.takeIf { it > 0 }?.let(::formatEpisodeRuntime) }
     val imageUrl = video.thumbnail ?: fallbackImage
     val visibleProgressEntry = progressEntry?.takeIf { it.durationMs > 0L && !it.isCompleted }
-    val progressBarHeight = 4.dp
-    val progressBarContentSpacing = 6.dp
-    val progressBarBottomSpacing = 8.dp
     val contentBottomPadding = if (visibleProgressEntry != null) {
-        progressBarContentSpacing + progressBarHeight + progressBarBottomSpacing
+        metrics.contentBottomPadding + 2.dp
     } else {
         metrics.contentBottomPadding
     }
@@ -868,6 +1220,13 @@ private fun EpisodeHorizontalCard(
         modifier = Modifier
             .width(metrics.cardWidth)
             .height(metrics.cardHeight)
+            .zIndex(if (hovered) 1f else 0f)
+            .graphicsLayer {
+                val s = cardScaleState.value
+                scaleX = s
+                scaleY = s
+            }
+            .hoverable(cardInteraction)
             .clip(cardShape)
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
             .nuvioCardDepth(
@@ -881,16 +1240,19 @@ private fun EpisodeHorizontalCard(
                 onLongClick = onLongPress,
                 zoomImageUrl = imageUrl,
                 zoomCornerRadius = metrics.cornerRadius,
+                hoverScaleEnabled = false,
+                interactionSource = cardInteraction,
             ),
     ) {
         val shouldBlurArtwork = blurUnwatchedEpisodes && !isWatched
         if (imageUrl != null) {
-            AsyncImage(
+            NuvioFadeInAsyncImage(
                 model = imageUrl,
+                fadeKey = imageUrl,
                 contentDescription = video.title,
                 modifier = Modifier
                     .fillMaxSize()
-                    .then(if (shouldBlurArtwork) Modifier.blur(18.dp) else Modifier),
+                    .nuvioSpoilerBlur(shouldBlurArtwork),
                 contentScale = ContentScale.Crop,
                 desktopAnimation = rememberAnimatedArtworkAnimation(),
             )
@@ -911,7 +1273,15 @@ private fun EpisodeHorizontalCard(
                 ),
         )
 
-        NuvioAnimatedWatchedBadge(
+        EpisodeHoverPlayOverlay(
+            visible = hovered,
+            circleSize = 52.dp,
+            iconSize = 20.dp,
+            accentColor = accentColor,
+            modifier = Modifier.align(BiasAlignment(0f, -0.36f)),
+        )
+
+        EpisodeMutedWatchedBadge(
             isVisible = isWatched,
             modifier = Modifier
                 .align(Alignment.TopEnd)
@@ -1009,19 +1379,11 @@ private fun EpisodeHorizontalCard(
         }
 
         visibleProgressEntry?.let { entry ->
-            NuvioProgressBar(
+            EpisodeBottomEdgeProgressBar(
                 progress = entry.progressFraction,
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth()
-                    .padding(
-                        start = metrics.contentPadding,
-                        end = metrics.contentPadding,
-                        bottom = progressBarBottomSpacing,
-                    ),
-                height = progressBarHeight,
-                trackColor = Color.White.copy(alpha = 0.22f),
-                fillColor = MaterialTheme.colorScheme.primary,
+                accentColor = effectiveAccent,
+                height = 3.dp,
+                modifier = Modifier.align(Alignment.BottomStart),
             )
         }
     }
@@ -1054,11 +1416,12 @@ private data class EpisodeHorizontalCardMetrics(
 private fun rememberEpisodeHorizontalCardMetrics(maxWidthDp: Float): EpisodeHorizontalCardMetrics {
     val posterCardStyle = rememberPosterCardStyleUiState()
     val userCornerRadius = posterCardStyle.cornerRadiusDp.dp
-    return remember(maxWidthDp, userCornerRadius) {
+    val verticalHoverInset = if (isDesktop) 6.dp else 0.dp
+    return remember(maxWidthDp, userCornerRadius, verticalHoverInset) {
         when {
             maxWidthDp >= 1300f -> EpisodeHorizontalCardMetrics(
                 rowHorizontalPadding = 0.dp,
-                rowVerticalPadding = 0.dp,
+                rowVerticalPadding = verticalHoverInset,
                 itemSpacing = 18.dp,
                 cardWidth = 420.dp,
                 cardHeight = 256.dp,
@@ -1081,7 +1444,7 @@ private fun rememberEpisodeHorizontalCardMetrics(maxWidthDp: Float): EpisodeHori
 
             maxWidthDp >= 1000f -> EpisodeHorizontalCardMetrics(
                 rowHorizontalPadding = 0.dp,
-                rowVerticalPadding = 0.dp,
+                rowVerticalPadding = verticalHoverInset,
                 itemSpacing = 16.dp,
                 cardWidth = 384.dp,
                 cardHeight = 236.dp,
@@ -1104,7 +1467,7 @@ private fun rememberEpisodeHorizontalCardMetrics(maxWidthDp: Float): EpisodeHori
 
             maxWidthDp >= 760f -> EpisodeHorizontalCardMetrics(
                 rowHorizontalPadding = 0.dp,
-                rowVerticalPadding = 0.dp,
+                rowVerticalPadding = verticalHoverInset,
                 itemSpacing = 14.dp,
                 cardWidth = 340.dp,
                 cardHeight = 212.dp,
@@ -1127,7 +1490,7 @@ private fun rememberEpisodeHorizontalCardMetrics(maxWidthDp: Float): EpisodeHori
 
             else -> EpisodeHorizontalCardMetrics(
                 rowHorizontalPadding = 0.dp,
-                rowVerticalPadding = 0.dp,
+                rowVerticalPadding = verticalHoverInset,
                 itemSpacing = 12.dp,
                 cardWidth = 296.dp,
                 cardHeight = 184.dp,
@@ -1240,11 +1603,30 @@ private fun EpisodeListCard(
     blurUnwatchedEpisodes: Boolean,
     sizing: SeriesContentSizing,
     modifier: Modifier = Modifier,
+    accentColor: Color? = null,
     onClick: (() -> Unit)? = null,
     onLongPress: (() -> Unit)? = null,
 ) {
     val cornerRadius = rememberPosterCardStyleUiState().cornerRadiusDp.dp
     val cardShape = RoundedCornerShape(cornerRadius)
+    val cardInteraction = remember { MutableInteractionSource() }
+    val pointerHovered by cardInteraction.collectIsHoveredAsState()
+    val hovered = isDesktop && pointerHovered && !rememberIsControllerNavigationActive()
+    val pressed by cardInteraction.collectIsPressedAsState()
+    val cardScaleState = animateFloatAsState(
+        targetValue = when {
+            pressed -> EpisodeCardPressScale
+            hovered -> EpisodeCardDesktopHoverScale
+            else -> 1f
+        },
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMediumLow,
+        ),
+        label = "episode_list_card_scale",
+    )
+    val effectiveAccent = accentColor ?: MaterialTheme.colorScheme.primary
+    val visibleProgressEntry = progressEntry?.takeIf { it.durationMs > 0L && !it.isCompleted }
     val ratingLabel = remember(imdbRating, episodeRatingsVisibility, isWatched) {
         imdbRating?.takeIf { it > 0.0 && episodeRatingsVisibility.showRating(isWatched) }
             ?.let(::formatEpisodeRating)
@@ -1254,11 +1636,18 @@ private fun EpisodeListCard(
         modifier = modifier
             .fillMaxWidth()
             .height(sizing.cardHeight)
+            .zIndex(if (hovered) 1f else 0f)
+            .graphicsLayer {
+                val s = cardScaleState.value
+                scaleX = s
+                scaleY = s
+            }
+            .hoverable(cardInteraction)
             .clip(cardShape)
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
             .border(
                 width = 1.dp,
-                color = Color.White.copy(alpha = 0.1f),
+                color = if (hovered) Color.White.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.1f),
                 shape = cardShape,
             )
             .nuvioFocusBorder(cardShape)
@@ -1268,6 +1657,7 @@ private fun EpisodeListCard(
                 zoomImageUrl = video.thumbnail ?: fallbackImage,
                 zoomCornerRadius = cornerRadius,
                 hoverScaleEnabled = false,
+                interactionSource = cardInteraction,
             ),
     ) {
         Row(
@@ -1283,12 +1673,13 @@ private fun EpisodeListCard(
                 val imageUrl = video.thumbnail ?: fallbackImage
                 val shouldBlurArtwork = blurUnwatchedEpisodes && !isWatched
                 if (imageUrl != null) {
-                    AsyncImage(
+                    NuvioFadeInAsyncImage(
                         model = imageUrl,
+                        fadeKey = imageUrl,
                         contentDescription = video.title,
                         modifier = Modifier
                             .fillMaxSize()
-                            .then(if (shouldBlurArtwork) Modifier.blur(18.dp) else Modifier),
+                            .nuvioSpoilerBlur(shouldBlurArtwork),
                         contentScale = ContentScale.Crop,
                         desktopAnimation = rememberAnimatedArtworkAnimation(),
                     )
@@ -1299,6 +1690,14 @@ private fun EpisodeListCard(
                             .background(MaterialTheme.colorScheme.surface),
                     )
                 }
+
+                EpisodeHoverPlayOverlay(
+                    visible = hovered,
+                    circleSize = 46.dp,
+                    iconSize = 18.dp,
+                    accentColor = accentColor,
+                    modifier = Modifier.align(Alignment.Center),
+                )
 
                 EpisodeCodeBadge(
                     text = video.episodeBadge(),
@@ -1312,7 +1711,7 @@ private fun EpisodeListCard(
                         .padding(start = 8.dp, top = 8.dp),
                 )
 
-                NuvioAnimatedWatchedBadge(
+                EpisodeMutedWatchedBadge(
                     isVisible = isWatched,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -1326,13 +1725,18 @@ private fun EpisodeListCard(
                         .padding(
                             start = 8.dp,
                             end = 8.dp,
-                            bottom = if (progressEntry != null && progressEntry.durationMs > 0L && !progressEntry.isCompleted) {
-                                24.dp
-                            } else {
-                                8.dp
-                            },
+                            bottom = if (visibleProgressEntry != null) 10.dp else 8.dp,
                         ),
                 )
+
+                visibleProgressEntry?.let { entry ->
+                    EpisodeBottomEdgeProgressBar(
+                        progress = entry.progressFraction,
+                        accentColor = effectiveAccent,
+                        height = 3.dp,
+                        modifier = Modifier.align(Alignment.BottomStart),
+                    )
+                }
             }
 
             Column(
@@ -1402,21 +1806,6 @@ private fun EpisodeListCard(
                 }
             }
         }
-
-        progressEntry
-            ?.takeIf { it.durationMs > 0L && !it.isCompleted }
-            ?.let { entry ->
-                NuvioProgressBar(
-                    progress = entry.progressFraction,
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .width(sizing.imageWidth - 24.dp)
-                        .padding(start = 12.dp, bottom = 10.dp),
-                    height = 5.dp,
-                    trackColor = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.14f),
-                    fillColor = MaterialTheme.colorScheme.primary,
-                )
-            }
     }
 }
 

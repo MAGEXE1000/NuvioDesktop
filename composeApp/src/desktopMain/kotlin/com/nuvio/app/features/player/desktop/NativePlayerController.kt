@@ -12,6 +12,7 @@ import com.nuvio.app.features.player.PlayerControlSourceItem
 import com.nuvio.app.features.player.PlayerControlSubtitleCueItem
 import com.nuvio.app.features.player.PlayerControlSubtitleLanguageItem
 import com.nuvio.app.features.player.PlayerControlSubtitleOptionItem
+import com.nuvio.app.features.settings.DesktopPerformanceControl
 import com.nuvio.app.features.player.AudioTrack
 import com.nuvio.app.features.player.NightMode
 import com.nuvio.app.features.player.ParentalWarning
@@ -52,6 +53,9 @@ import java.awt.event.WindowEvent
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import javax.swing.SwingUtilities
 import kotlin.concurrent.Volatile
 import kotlin.math.abs
@@ -76,11 +80,12 @@ internal class NativePlayerController(
     private val host: NativePlayerHost,
     private val nativeCreate: NativePlayerCreate = { hostViewPtr, source, headers, lavfOptions, playWhenReady, positionMs, controlsUrl, decoder, rtx, rtxHdr, sink ->
         runCatching { SingletonImageLoader.get(PlatformContext.INSTANCE).memoryCache?.clear() }
+        DesktopPerformanceControl.applyStartupSettings()
         NativePlayerBridge.ensureLoaded()
         NativePlayerBridge.create(hostViewPtr, source, headers, lavfOptions, playWhenReady, positionMs, controlsUrl, decoder, rtx, rtxHdr, sink)
     },
     private val nativeDispose: (Long) -> Unit = NativePlayerBridge::dispose,
-    private val nativeSeekTo: (Long, Long) -> Unit = NativePlayerBridge::seekTo,
+    private val nativeSeekTo: (Long, Long) -> Unit = DEFAULT_NATIVE_SEEK_TO,
     private val isHostDisplayable: () -> Boolean = { host.isDisplayable },
     private val resolveHostView: () -> Long = { AwtNativeViewResolver.resolveNativeViewPointer(host) },
     private val createWaitTimeoutMs: Long = 5_000L,
@@ -93,6 +98,10 @@ internal class NativePlayerController(
 
         /** Cap on waiting for the previous player's teardown so a hung one cannot block playback. */
         const val TEARDOWN_WAIT_MS = 5_000L
+
+        val DEFAULT_NATIVE_SEEK_TO: (Long, Long) -> Unit = { handle, positionMs ->
+            NativePlayerBridge.seekTo(handle, positionMs)
+        }
 
         @Volatile
         var rememberedVolumeLevel: Float = DesktopPlayerVolumeStorage.loadVolumeLevel() ?: 1f
@@ -108,6 +117,11 @@ internal class NativePlayerController(
 
     private val lifecycleLock = Any()
     private val stateReadLock = Any()
+    private val commandExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "nuvio-player-cmd").apply { isDaemon = true }
+    }
+    private val latestSeekSerial = AtomicLong(0L)
+    private val latestVolumeSerial = AtomicLong(0L)
     private var currentNowPlayingTitle: String = ""
     private var currentNowPlayingSubtitle: String = ""
     private var currentArtworkUrl: String = ""
@@ -146,6 +160,8 @@ internal class NativePlayerController(
     @Volatile
     private var lastKnownDurationMs: Long = 0L
     @Volatile
+    private var hrSeekConfiguredForHandle: Long = 0L
+    @Volatile
     private var requestedCaptureWidth: Int = 0
     @Volatile
     private var requestedCaptureHeight: Int = 0
@@ -154,6 +170,19 @@ internal class NativePlayerController(
     private val packedSnapshotBuf = LongArray(9)
     val volumeLevel: Float
         get() = currentVolumeLevel
+    val latestKnownPositionMs: Long
+        get() = resolveNativeSeekAnchorMs(
+            pendingSeekTargetMs = pendingSeekTargetMs,
+            pendingSeekStartedAtMs = pendingSeekStartedAtMs,
+            lastKnownPositionMs = lastKnownPositionMs,
+            nowMs = System.currentTimeMillis(),
+        )
+    @Volatile
+    var onOverlaySeekBy: ((Long) -> Boolean)? = null
+    @Volatile
+    var onOverlayVolumeDelta: ((Float) -> Boolean)? = null
+    @Volatile
+    var onOverlayTogglePlayback: (() -> Boolean)? = null
 
     fun setCaptureTargetSize(width: Int, height: Int) {
         if (width < 16 || height < 16) return
@@ -837,12 +866,42 @@ internal class NativePlayerController(
         NativePlayerBridge.isPaused(current) || NativePlayerBridge.isEnded(current)
     }
 
+    private inline fun runNativeCommandAsync(crossinline block: (Long) -> Unit) {
+        if (releaseRequested || handle == 0L) return
+        runCatching {
+            commandExecutor.execute {
+                if (releaseRequested) return@execute
+                synchronized(stateReadLock) {
+                    val current = handle
+                    if (current != 0L && !releaseRequested) {
+                        runCatching { block(current) }
+                    }
+                }
+            }
+        }
+    }
+
     fun dispatchMediaPlayback(play: Boolean?) {
-        SwingUtilities.invokeLater {
-            if (handle == 0L || releaseRequested) return@invokeLater
-            val paused = runCatching { NativePlayerBridge.isPaused(handle) }.getOrDefault(true)
-            if (play == null || play == paused) {
-                handlePlayerEvent("keyboardToggle", 0.0)
+        if (handle == 0L || releaseRequested) return
+        runCatching {
+            commandExecutor.execute {
+                if (releaseRequested) return@execute
+                val shouldToggle = synchronized(stateReadLock) {
+                    val current = handle
+                    if (current == 0L || releaseRequested) {
+                        false
+                    } else {
+                        val paused = runCatching { NativePlayerBridge.isPaused(current) }.getOrDefault(true)
+                        play == null || play == paused
+                    }
+                }
+                if (shouldToggle) {
+                    SwingUtilities.invokeLater {
+                        if (handle != 0L && !releaseRequested) {
+                            handlePlayerEvent("keyboardToggle", 0.0)
+                        }
+                    }
+                }
             }
         }
     }
@@ -861,16 +920,14 @@ internal class NativePlayerController(
 
     private fun applyResizeMode() {
         val mode = desktopEffectiveResizeMode(rememberedResizeMode, pictureInPictureActive)
-        handle.takeIf { it != 0L }?.let { current ->
-            NativePlayerBridge.setResizeMode(
-                handle = current,
-                mode = when (mode) {
-                    PlayerResizeMode.Fit -> 0
-                    PlayerResizeMode.Fill -> 1
-                    PlayerResizeMode.Zoom -> 2
-                    PlayerResizeMode.Stretch -> 3
-                },
-            )
+        val nativeMode = when (mode) {
+            PlayerResizeMode.Fit -> 0
+            PlayerResizeMode.Fill -> 1
+            PlayerResizeMode.Zoom -> 2
+            PlayerResizeMode.Stretch -> 3
+        }
+        runNativeCommandAsync { current ->
+            NativePlayerBridge.setResizeMode(handle = current, mode = nativeMode)
         }
     }
 
@@ -939,28 +996,29 @@ internal class NativePlayerController(
         when (action) {
             PlayerControlsAction.TogglePlayback,
             PlayerControlsAction.KeyboardTogglePlayback -> {
-                val current = handle
-                if (current == 0L) return
-                val isEnded = NativePlayerBridge.isEnded(current)
-                val isPaused = NativePlayerBridge.isPaused(current)
-                if (isEnded) {
-                    val currentPos = NativePlayerBridge.positionMs(current)
-                    val currentDur = NativePlayerBridge.durationMs(current).takeIf { it > 0L } ?: lastKnownDurationMs
-                    val resumeTargetMs = resolveEndedResumeSeekTargetMs(
-                        positionMs = currentPos,
-                        durationMs = currentDur,
-                        lastKnownPositionMs = lastKnownPositionMs,
-                    )
-                    recordSeekIntent(resumeTargetMs)
-                    P2pStreamingEngine.notifyActivePlaybackSeek(
-                        localUrl = pendingSource?.sourceUrl,
-                        targetPositionMs = resumeTargetMs,
-                        durationMs = currentDur,
-                    )
-                    nativeSeekTo(current, resumeTargetMs)
-                    NativePlayerBridge.setPaused(current, false)
-                } else {
-                    NativePlayerBridge.setPaused(current, !isPaused)
+                val sourceUrl = pendingSource?.sourceUrl
+                runNativeCommandAsync { current ->
+                    val isEnded = NativePlayerBridge.isEnded(current)
+                    val isPaused = NativePlayerBridge.isPaused(current)
+                    if (isEnded) {
+                        val currentPos = NativePlayerBridge.positionMs(current)
+                        val currentDur = NativePlayerBridge.durationMs(current).takeIf { it > 0L } ?: lastKnownDurationMs
+                        val resumeTargetMs = resolveEndedResumeSeekTargetMs(
+                            positionMs = currentPos,
+                            durationMs = currentDur,
+                            lastKnownPositionMs = lastKnownPositionMs,
+                        )
+                        recordSeekIntent(resumeTargetMs)
+                        P2pStreamingEngine.notifyActivePlaybackSeek(
+                            localUrl = sourceUrl,
+                            targetPositionMs = resumeTargetMs,
+                            durationMs = currentDur,
+                        )
+                        nativeSeekTo(current, resumeTargetMs)
+                        NativePlayerBridge.setPaused(current, false)
+                    } else {
+                        NativePlayerBridge.setPaused(current, !isPaused)
+                    }
                 }
             }
             PlayerControlsAction.SeekBack,
@@ -980,6 +1038,10 @@ internal class NativePlayerController(
     }
 
     override fun adjustVolumeBy(deltaFraction: Float): Boolean {
+        val overlayHandler = onOverlayVolumeDelta
+        if (overlayHandler != null && overlayHandler(deltaFraction)) {
+            return true
+        }
         adjustFallbackVolume(deltaFraction * 100f)
         return true
     }
@@ -1005,10 +1067,14 @@ internal class NativePlayerController(
             val nextLevel = level.coerceDesktopPlayerVolumeLevel()
             rememberedVolumeLevel = nextLevel
             currentVolumeLevel = nextLevel
-            DesktopPlayerVolumeStorage.saveVolumeLevel(nextLevel)
-            NativePlayerBridge.setVolume(current, nextLevel)
             controlsState = controlsState.copy(volumeLevel = nextLevel)
             updateControls(controlsState)
+            val serial = latestVolumeSerial.incrementAndGet()
+            runNativeCommandAsync { activeHandle ->
+                if (latestVolumeSerial.get() != serial) return@runNativeCommandAsync
+                NativePlayerBridge.setVolume(activeHandle, nextLevel)
+                DesktopPlayerVolumeStorage.saveVolumeLevel(nextLevel)
+            }
         }
     }
 
@@ -1018,9 +1084,13 @@ internal class NativePlayerController(
         if (current != 0L) {
             val nextLevel = level.coerceDesktopPlayerVolumeLevel()
             currentVolumeLevel = nextLevel
-            NativePlayerBridge.setVolume(current, nextLevel)
             controlsState = controlsState.copy(volumeLevel = nextLevel)
             updateControls(controlsState)
+            val serial = latestVolumeSerial.incrementAndGet()
+            runNativeCommandAsync { activeHandle ->
+                if (latestVolumeSerial.get() != serial) return@runNativeCommandAsync
+                NativePlayerBridge.setVolume(activeHandle, nextLevel)
+            }
         }
     }
 
@@ -1039,32 +1109,22 @@ internal class NativePlayerController(
         val safeTarget = targetPositionMs.coerceAtLeast(0L)
         pendingSeekTargetMs = safeTarget
         pendingSeekStartedAtMs = System.currentTimeMillis()
-        if (safeTarget > 0L) {
-            lastKnownPositionMs = safeTarget
-        }
+        lastKnownPositionMs = safeTarget
     }
 
     private fun fallbackSeekBy(offsetMs: Long) {
-        val current = handle
-        if (current != 0L) {
-            val targetMs = (controlsState.positionMs + offsetMs).coerceAtLeast(0L)
-            recordSeekIntent(targetMs)
-            P2pStreamingEngine.notifyActivePlaybackSeek(
-                localUrl = pendingSource?.sourceUrl,
-                targetPositionMs = targetMs,
-                durationMs = controlsState.durationMs,
-            )
-            NativePlayerBridge.seekBy(current, offsetMs)
-        }
+        if (handle == 0L) return
+        seekBy(offsetMs)
     }
 
     private fun cycleFallbackSpeed() {
-        val current = handle
-        if (current == 0L) return
-        val speeds = listOf(1f, 1.25f, 1.5f, 2f)
-        val currentSpeed = NativePlayerBridge.speed(current)
-        val next = speeds.firstOrNull { it > currentSpeed + 0.01f } ?: speeds.first()
-        NativePlayerBridge.setSpeed(current, next)
+        runNativeCommandAsync { current ->
+            val speeds = listOf(1f, 1.25f, 1.5f, 2f)
+            val currentSpeed = NativePlayerBridge.speed(current)
+            val next = speeds.firstOrNull { it > currentSpeed + 0.01f } ?: speeds.first()
+            cachedPlaybackSpeed = next
+            NativePlayerBridge.setSpeed(current, next)
+        }
     }
 
     fun snapshot(): PlayerPlaybackSnapshot = readState(PlayerPlaybackSnapshot(isLoading = true)) { current ->
@@ -1132,12 +1192,19 @@ internal class NativePlayerController(
             }
         }
         val targetSeekMs = pendingSeekTargetMs
+        val nowMs = System.currentTimeMillis()
         val isSeekingInProgress = if (mpvSeeking) {
             true
         } else if (targetSeekMs >= 0L) {
-            val landedNearTarget = abs(positionMs - targetSeekMs) <= 15_000L
-            val timedOut = (System.currentTimeMillis() - pendingSeekStartedAtMs) > 15_000L
-            if (landedNearTarget || !isLoading || timedOut) {
+            if (shouldClearPendingNativeSeek(
+                    pendingSeekTargetMs = targetSeekMs,
+                    pendingSeekStartedAtMs = pendingSeekStartedAtMs,
+                    mpvSeeking = false,
+                    isLoading = isLoading,
+                    reportedPositionMs = positionMs,
+                    nowMs = nowMs,
+                )
+            ) {
                 pendingSeekTargetMs = -1L
                 false
             } else {
@@ -1253,6 +1320,7 @@ internal class NativePlayerController(
                                 log.w(error) { "pre-navigation dispose failed handle=$current" }
                             }
                     }
+                    runCatching { commandExecutor.shutdown() }
                     val callbacks = synchronized(lifecycleLock) {
                         releaseInFlight = null
                         releaseTimedOut = false
@@ -1349,6 +1417,9 @@ internal class NativePlayerController(
         onScrubChange = { false }
         onScrubFinished = { false }
         onRequestOverlayFocus = null
+        onOverlaySeekBy = null
+        onOverlayVolumeDelta = null
+        onOverlayTogglePlayback = null
     }
 
     private fun awaitInFlightCreates() {
@@ -1442,48 +1513,112 @@ internal class NativePlayerController(
 
     override fun play() {
         log.d { "play handle=$handle" }
-        handle.takeIf { it != 0L }?.let { NativePlayerBridge.setPaused(it, false) }
+        val sourceUrl = pendingSource?.sourceUrl
+        runNativeCommandAsync { current ->
+            val isEnded = NativePlayerBridge.isEnded(current)
+            if (isEnded) {
+                val currentPos = NativePlayerBridge.positionMs(current)
+                val currentDur = NativePlayerBridge.durationMs(current).takeIf { it > 0L } ?: lastKnownDurationMs
+                val resumeTargetMs = resolveEndedResumeSeekTargetMs(
+                    positionMs = currentPos,
+                    durationMs = currentDur,
+                    lastKnownPositionMs = lastKnownPositionMs,
+                )
+                recordSeekIntent(resumeTargetMs)
+                P2pStreamingEngine.notifyActivePlaybackSeek(
+                    localUrl = sourceUrl,
+                    targetPositionMs = resumeTargetMs,
+                    durationMs = currentDur,
+                )
+                nativeSeekTo(current, resumeTargetMs)
+            }
+            NativePlayerBridge.setPaused(current, false)
+        }
     }
 
     override fun pause() {
         log.d { "pause handle=$handle" }
-        handle.takeIf { it != 0L }?.let { NativePlayerBridge.setPaused(it, true) }
+        runNativeCommandAsync { current ->
+            NativePlayerBridge.setPaused(current, true)
+        }
     }
 
     override fun seekTo(positionMs: Long) {
-        log.d { "seekTo positionMs=$positionMs handle=$handle" }
-        recordSeekIntent(positionMs)
-        P2pStreamingEngine.notifyActivePlaybackSeek(
-            localUrl = pendingSource?.sourceUrl,
-            targetPositionMs = positionMs,
-            durationMs = controlsState.durationMs,
-        )
-        handle.takeIf { it != 0L }?.let { nativeSeekTo(it, positionMs) }
+        val durationMs = lastKnownDurationMs.takeIf { it > 0L } ?: controlsState.durationMs.coerceAtLeast(0L)
+        val safeTarget = positionMs.coerceAtLeast(0L).let {
+            if (durationMs > 0L) it.coerceAtMost(durationMs) else it
+        }
+        log.d { "seekTo positionMs=$safeTarget handle=$handle" }
+        recordSeekIntent(safeTarget)
+        val sourceUrl = pendingSource?.sourceUrl
+        val serial = latestSeekSerial.incrementAndGet()
+        runNativeCommandAsync { current ->
+            if (latestSeekSerial.get() != serial) return@runNativeCommandAsync
+            P2pStreamingEngine.notifyActivePlaybackSeek(
+                localUrl = sourceUrl,
+                targetPositionMs = safeTarget,
+                durationMs = durationMs,
+            )
+            executeNativeSeek(current, safeTarget, sourceUrl, durationMs)
+        }
+    }
+
+    private fun executeNativeSeek(
+        current: Long,
+        targetMs: Long,
+        sourceUrl: String?,
+        durationMs: Long,
+    ) {
+        if (nativeSeekTo !== DEFAULT_NATIVE_SEEK_TO || DesktopHostOs.current != DesktopHostOs.WINDOWS) {
+            nativeSeekTo(current, targetMs)
+            return
+        }
+        val canUseExactTimePos = durationMs > 0L &&
+            !runCatching { NativePlayerBridge.isEnded(current) }.getOrDefault(false)
+        if (!canUseExactTimePos) {
+            NativePlayerBridge.seekTo(current, targetMs)
+            return
+        }
+        if (hrSeekConfiguredForHandle != current) {
+            runCatching { NativePlayerBridge.setStringProperty(current, "hr-seek", "yes") }
+            hrSeekConfiguredForHandle = current
+        }
+        if (P2pStreamingEngine.activeBufferSnapshotFor(sourceUrl) != null) {
+            runCatching { NativePlayerBridge.setStringProperty(current, "cache-pause-wait", "1.5") }
+        }
+        val sec = String.format(Locale.US, "%.3f", targetMs / 1000.0)
+        val exactOk = runCatching {
+            NativePlayerBridge.setStringProperty(current, "time-pos", sec)
+        }.isSuccess
+        if (!exactOk) {
+            NativePlayerBridge.seekTo(current, targetMs)
+        }
     }
 
     override fun trySeekTo(positionMs: Long): Boolean {
-        val current = handle.takeIf { it != 0L } ?: return false
-        log.d { "trySeekTo positionMs=$positionMs handle=$current" }
-        recordSeekIntent(positionMs)
-        P2pStreamingEngine.notifyActivePlaybackSeek(
-            localUrl = pendingSource?.sourceUrl,
-            targetPositionMs = positionMs,
-            durationMs = controlsState.durationMs,
-        )
-        nativeSeekTo(current, positionMs)
+        if (handle == 0L) return false
+        seekTo(positionMs)
         return true
     }
 
     override fun seekBy(offsetMs: Long) {
         log.d { "seekBy offsetMs=$offsetMs handle=$handle" }
-        val targetMs = (controlsState.positionMs + offsetMs).coerceAtLeast(0L)
-        recordSeekIntent(targetMs)
-        P2pStreamingEngine.notifyActivePlaybackSeek(
-            localUrl = pendingSource?.sourceUrl,
-            targetPositionMs = targetMs,
-            durationMs = controlsState.durationMs,
+        val overlayHandler = onOverlaySeekBy
+        if (overlayHandler != null && overlayHandler(offsetMs)) {
+            return
+        }
+        val nowMs = System.currentTimeMillis()
+        val basePos = resolveNativeSeekAnchorMs(
+            pendingSeekTargetMs = pendingSeekTargetMs,
+            pendingSeekStartedAtMs = pendingSeekStartedAtMs,
+            lastKnownPositionMs = lastKnownPositionMs,
+            nowMs = nowMs,
         )
-        handle.takeIf { it != 0L }?.let { NativePlayerBridge.seekBy(it, offsetMs) }
+        val durationMs = lastKnownDurationMs.takeIf { it > 0L } ?: controlsState.durationMs.coerceAtLeast(0L)
+        val targetMs = (basePos + offsetMs).coerceAtLeast(0L).let {
+            if (durationMs > 0L) it.coerceAtMost(durationMs) else it
+        }
+        seekTo(targetMs)
     }
 
     override fun retry() {
@@ -1504,7 +1639,9 @@ internal class NativePlayerController(
     override fun setPlaybackSpeed(speed: Float) {
         log.d { "setPlaybackSpeed speed=$speed handle=$handle" }
         cachedPlaybackSpeed = speed
-        handle.takeIf { it != 0L }?.let { NativePlayerBridge.setSpeed(it, speed) }
+        runNativeCommandAsync { current ->
+            NativePlayerBridge.setSpeed(current, speed)
+        }
     }
 
     override fun getAudioTracks(): List<AudioTrack> =
@@ -1711,9 +1848,10 @@ internal class NativePlayerController(
     }
 
     private fun applyAudioEnhancement() {
-        val current = handle.takeIf { it != 0L } ?: return
         val filterGraph = buildMpvAudioFilterGraph(audioEnhancementState)
-        runCatching { NativePlayerBridge.setStringProperty(current, "af", filterGraph) }
+        runNativeCommandAsync { current ->
+            NativePlayerBridge.setStringProperty(current, "af", filterGraph)
+        }
     }
 
     fun frameStep(forward: Boolean): Boolean {
@@ -1735,8 +1873,7 @@ internal class NativePlayerController(
     }
 
     fun applyVideoPicture(state: DesktopVideoPictureState) {
-        val current = handle.takeIf { it != 0L } ?: return
-        runCatching {
+        runNativeCommandAsync { current ->
             applyVideoPictureToHandle(current, state) { h, key, value ->
                 NativePlayerBridge.setStringProperty(h, key, value)
             }
@@ -1881,6 +2018,44 @@ internal class NativePlayerController(
             json.decodeFromString<List<NativeMpvTrack>>(readJson(current))
         }.getOrDefault(emptyList())
     }
+}
+
+internal const val NATIVE_SEEK_CHAIN_WINDOW_MS = 2_500L
+internal const val NATIVE_SEEK_SETTLE_TOLERANCE_MS = 2_000L
+internal const val NATIVE_SEEK_MIN_SETTLE_ELAPSED_MS = 250L
+
+internal fun resolveNativeSeekAnchorMs(
+    pendingSeekTargetMs: Long,
+    pendingSeekStartedAtMs: Long,
+    lastKnownPositionMs: Long,
+    nowMs: Long,
+    chainWindowMs: Long = NATIVE_SEEK_CHAIN_WINDOW_MS,
+): Long {
+    if (pendingSeekTargetMs >= 0L && (nowMs - pendingSeekStartedAtMs) in 0L..chainWindowMs) {
+        return pendingSeekTargetMs
+    }
+    return lastKnownPositionMs.coerceAtLeast(0L)
+}
+
+internal fun shouldClearPendingNativeSeek(
+    pendingSeekTargetMs: Long,
+    pendingSeekStartedAtMs: Long,
+    mpvSeeking: Boolean,
+    isLoading: Boolean,
+    reportedPositionMs: Long,
+    nowMs: Long,
+    minElapsedMs: Long = NATIVE_SEEK_MIN_SETTLE_ELAPSED_MS,
+    settleToleranceMs: Long = NATIVE_SEEK_SETTLE_TOLERANCE_MS,
+    timeoutMs: Long = 15_000L,
+): Boolean {
+    if (pendingSeekTargetMs < 0L) return false
+    if (mpvSeeking) return false
+    val elapsed = nowMs - pendingSeekStartedAtMs
+    if (elapsed < 0L) return false
+    if (elapsed > timeoutMs) return true
+    if (elapsed < minElapsedMs) return false
+    val landedNearTarget = abs(reportedPositionMs - pendingSeekTargetMs) <= settleToleranceMs
+    return landedNearTarget || (!isLoading && elapsed >= 1_200L)
 }
 
 internal fun stripReconnectStreamedLavfOption(raw: String): String? {

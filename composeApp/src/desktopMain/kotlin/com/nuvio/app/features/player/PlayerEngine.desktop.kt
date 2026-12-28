@@ -431,7 +431,10 @@ private fun NativePlayerSurface(
 
     LaunchedEffect(controller) {
         DesktopPlayerPictureInPicture.changes.drop(1).collect {
-            controller.updateControls(latestControlsState.value)
+            val latest = latestControlsState.value
+            withContext(Dispatchers.IO) {
+                controller.updateControls(latest)
+            }
         }
     }
 
@@ -500,9 +503,9 @@ private fun NativePlayerSurface(
                     controls.controlsVisible ||
                     controls.showOpeningOverlay
                 ) {
-                    200L
+                    160L
                 } else {
-                    500L
+                    450L
                 }
             }
             delay(nextDelayMs)
@@ -535,6 +538,17 @@ private fun NativePlayerSurface(
     )
     var playerContainerSize by remember { mutableStateOf(IntSize.Zero) }
 
+    // In Windows native HWND overlay mode (ComposeDialog over SwingPanel), fractional DPI
+    // rounding (e.g. 125%: round vs floor) and Windows DWM's 1-logical-px fullscreen safety
+    // margin can otherwise make SkiaLayer 1-2 physical px shorter than libmpv's child HWND.
+    // Inset SwingPanel by 2.dp against the pure black root Box so ComposeDialog (+1 logical
+    // px overhang, still strictly < monitor height) always extends cleanly past the bottom
+    // edge of the video surface with zero bright un-darkened pixels peeking out when paused.
+    val matchWindowsNativeOverlayBottomInset =
+        DesktopHostOs.current == DesktopHostOs.WINDOWS &&
+            !isInPip &&
+            !useComposeVideoSurface
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -552,6 +566,10 @@ private fun NativePlayerSurface(
                     Modifier
                         .align(Alignment.BottomEnd)
                         .requiredSize(1.dp)
+                } else if (matchWindowsNativeOverlayBottomInset) {
+                    Modifier
+                        .fillMaxSize()
+                        .padding(bottom = 2.dp)
                 } else {
                     Modifier.fillMaxSize()
                 },
@@ -559,7 +577,7 @@ private fun NativePlayerSurface(
             )
         }
 
-        if (useComposeVideoSurface && !controller.isReleasing) {
+        if (useComposeVideoSurface && sourceAvailable && !controller.isReleasing) {
             val creditsTransform = computeEndCreditsVideoTransform(
                 progress = endCreditsShrinkProgress,
                 containerW = playerContainerSize.width.toFloat(),
@@ -641,6 +659,10 @@ private fun NativePlayerSurface(
                 videoFirstFrameReady = videoFirstFrameReady,
                 onScrubChange = { latestOnPlayerControlsScrubChange.value(it) },
                 onScrubFinished = { latestOnPlayerControlsScrubFinished.value(it) },
+                onRetryPlayback = {
+                    latestOnError.value(null)
+                    controller.retry()
+                },
             )
         } else if (DesktopHostOs.current == DesktopHostOs.WINDOWS &&
             (hostFirstPaintComplete.value || isInPip) &&
@@ -654,6 +676,10 @@ private fun NativePlayerSurface(
                 videoFirstFrameReady = videoFirstFrameReady,
                 onScrubChange = { latestOnPlayerControlsScrubChange.value(it) },
                 onScrubFinished = { latestOnPlayerControlsScrubFinished.value(it) },
+                onRetryPlayback = {
+                    latestOnError.value(null)
+                    controller.retry()
+                },
             )
         }
     }

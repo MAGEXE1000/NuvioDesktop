@@ -195,6 +195,7 @@ internal object WindowsRustCore {
 
     private fun loadLibrary(): NuvioRustCoreLibrary? {
         if (DesktopHostOs.current != DesktopHostOs.WINDOWS) return null
+        com.nuvio.app.core.storage.DesktopJnaBootstrap.configure()
         val dllPath = resolveDllFile() ?: return null
         return runCatching {
             val loaded = Native.load(dllPath.absolutePath, NuvioRustCoreLibrary::class.java)

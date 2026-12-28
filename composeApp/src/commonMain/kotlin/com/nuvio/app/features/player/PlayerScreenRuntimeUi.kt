@@ -200,15 +200,15 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
             initialPositionRequestKey = initialPositionRequestKey,
         )
     }
+    val openingOverlayWanted = playerSettingsUiState.showLoadingOverlay &&
+        !initialLoadCompleted &&
+        errorMessage == null
     val renderPlayerSurface = shouldRenderPlayerSurface(
         hasCurrentSource = currentPlayerSurfaceSource != null,
         hasLifecycleController = playerLifecycleController != null,
         releaseInFlight = playerReleaseSurfaceRetention.inFlight,
         desktop = isDesktop,
-    )
-    val openingOverlayWanted = playerSettingsUiState.showLoadingOverlay &&
-        !initialLoadCompleted &&
-        errorMessage == null
+    ) || (isDesktop && openingOverlayWanted)
     val episodeText = if (seasonNumber != null && episodeNumber != null && !episodeTitle.isNullOrBlank()) {
         stringResource(
             Res.string.compose_player_episode_title_format,
@@ -595,7 +595,7 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
         nextEpisodeThumbnail = nextEpisodeForControls?.thumbnail.orEmpty(),
         nextEpisodeThumbnailBlurred = metaScreenSettingsUiState.blurUnwatchedEpisodes && nextEpisodeInfo?.isWatched == false,
         nextEpisodeStatus = nextEpisodeStatus,
-        nextEpisodeActionLabel = if (nextEpisodeForControls?.hasAired == true) {
+        nextEpisodeActionLabel = if ((nextEpisodeForControls ?: nextEpisodeInfo)?.hasAired == true) {
             stringResource(Res.string.detail_btn_play)
         } else {
             stringResource(Res.string.player_next_episode_unaired)
@@ -789,10 +789,10 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                 currentGestureFeedback = currentGestureFeedback,
                 p2pInitialLoadingMessage = p2pInitialLoadingMessage,
                 p2pInitialLoadingProgress = p2pInitialLoadingProgress,
-                showP2pRebufferStats = showP2pRebufferStats,
+                showP2pRebufferStats = showP2pRebufferStats && !(isDesktop && renderPlayerSurface),
                 p2pRebufferMessage = p2pRebufferMessage,
                 p2pRebufferProgress = p2pRebufferProgress,
-                suppressOpeningOverlay = isDesktop && playerSurfaceSourceUrl != null,
+                suppressOpeningOverlay = isDesktop && renderPlayerSurface,
                 folded = fold != null,
             )
         }
@@ -1462,6 +1462,11 @@ private fun PlayerScreenRuntime.seekPlayerBy(offsetMs: Long): Boolean {
         return true
     }
     val controller = playerController ?: return false
+    if (isDesktop) {
+        scheduleProgressSyncAfterSeek()
+        controller.seekBy(offsetMs)
+        return true
+    }
     seekFromNativeControls(offsetMs)
     controller.seekBy(offsetMs)
     return true

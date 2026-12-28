@@ -388,7 +388,7 @@ internal class DesktopInstantAudioSync(
         host.setSubtitleDelayMs(0)
         appliedListener?.invoke(winner.candidate.url, 0)
         AutoSyncSyncedSubtitle.mark(
-            winner.candidate.url,
+            url,
             if (withinTolerance) AutoSyncState.NOT_NEEDED else AutoSyncState.SYNCED,
         )
         log("instant audio sync locked url=${winner.candidate.url} switched=${winner.switched} shift=${est.shiftMs} scale=${est.scale} peak=${est.peak}")

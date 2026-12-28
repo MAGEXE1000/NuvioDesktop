@@ -1,8 +1,10 @@
 package com.nuvio.app.core.ui
 
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
@@ -72,8 +74,14 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -636,11 +644,12 @@ fun NuvioPosterCard(
         shape = shape,
     )
     val shouldShowTitleBelow = showTitleBelow && !posterCardStyle.hideLabelsEnabled
+    val effectiveHoverSource = hoverInteractionSource ?: remember { MutableInteractionSource() }
 
     Column(
         modifier = Modifier
             .desktopPosterHoverScale(
-                interactionSource = hoverInteractionSource ?: remember { MutableInteractionSource() },
+                interactionSource = effectiveHoverSource,
                 attachHoverable = hoverInteractionSource == null,
             )
             .then(modifier)
@@ -669,6 +678,10 @@ fun NuvioPosterCard(
                 .nuvioCardDepth(
                     shape = cardShape,
                     surface = NuvioCardDepthSurface.Posters,
+                )
+                .desktopPosterHoverSpecularHairline(
+                    shape = cardShape,
+                    interactionSource = effectiveHoverSource,
                 ),
             contentAlignment = Alignment.Center,
         ) {
@@ -688,8 +701,9 @@ fun NuvioPosterCard(
                         imageUrl
                     }
                 }
-                NuvioAsyncImage(
+                NuvioFadeInAsyncImage(
                     model = imageModel,
+                    fadeKey = imageUrl,
                     contentDescription = title,
                     modifier = Modifier.matchParentSize(),
                     contentScale = ContentScale.Crop,
@@ -992,4 +1006,87 @@ internal fun Modifier.desktopPosterHoverScale(
         }
         .zIndex(if (elevated) 1f else 0f)
         .then(hoverModifier)
+}
+
+@Composable
+internal fun Modifier.desktopPosterHoverSpecularHairline(
+    shape: Shape,
+    interactionSource: MutableInteractionSource,
+): Modifier {
+    if (!isDesktop) return this
+    val pointerOver by interactionSource.collectIsHoveredAsState()
+    val hovered = pointerOver && !rememberIsControllerNavigationActive()
+    var everHovered by remember(interactionSource) { mutableStateOf(false) }
+    if (hovered) everHovered = true
+    if (!everHovered) return this
+
+    val specularAlpha = remember(interactionSource) { Animatable(0f) }
+    LaunchedEffect(hovered) {
+        specularAlpha.animateTo(
+            targetValue = if (hovered) 1f else 0f,
+            animationSpec = tween(
+                durationMillis = if (hovered) 170 else 220,
+                easing = FastOutSlowInEasing,
+            ),
+        )
+    }
+
+    return this.drawWithCache {
+        val outline = shape.createOutline(size, layoutDirection, this)
+        val roundRect = (outline as? Outline.Rounded)?.roundRect
+        val strokePx = 1.dp.toPx()
+        val halfStroke = strokePx * 0.5f
+        val topCornerRadius = roundRect?.topLeftCornerRadius ?: CornerRadius.Zero
+        val insetRadius = CornerRadius(
+            (topCornerRadius.x - halfStroke).coerceAtLeast(0f),
+            (topCornerRadius.y - halfStroke).coerceAtLeast(0f),
+        )
+        val insetTopLeft = Offset(halfStroke, halfStroke)
+        val insetSize = Size(
+            (size.width - strokePx).coerceAtLeast(0f),
+            (size.height - strokePx).coerceAtLeast(0f),
+        )
+        val topClipHeight = (topCornerRadius.y + strokePx * 3f).coerceIn(strokePx * 3f, size.height * 0.28f)
+        val sheenHeight = (18.dp.toPx()).coerceAtMost(size.height * 0.22f)
+        val hairlineBrush = Brush.horizontalGradient(
+            colorStops = arrayOf(
+                0.00f to Color.Transparent,
+                0.14f to Color.White.copy(alpha = 0.28f),
+                0.50f to Color.White.copy(alpha = 0.62f),
+                0.86f to Color.White.copy(alpha = 0.28f),
+                1.00f to Color.Transparent,
+            ),
+        )
+        val topSheenBrush = Brush.verticalGradient(
+            colorStops = arrayOf(
+                0.0f to Color.White.copy(alpha = 0.11f),
+                1.0f to Color.Transparent,
+            ),
+            startY = 0f,
+            endY = sheenHeight,
+        )
+        val stroke = Stroke(width = strokePx)
+
+        onDrawWithContent {
+            drawContent()
+            val alpha = specularAlpha.value
+            if (alpha > 0.005f) {
+                drawRect(
+                    brush = topSheenBrush,
+                    size = Size(size.width, sheenHeight),
+                    alpha = alpha,
+                )
+                clipRect(top = 0f, bottom = topClipHeight) {
+                    drawRoundRect(
+                        brush = hairlineBrush,
+                        topLeft = insetTopLeft,
+                        size = insetSize,
+                        cornerRadius = insetRadius,
+                        alpha = alpha,
+                        style = stroke,
+                    )
+                }
+            }
+        }
+    }
 }

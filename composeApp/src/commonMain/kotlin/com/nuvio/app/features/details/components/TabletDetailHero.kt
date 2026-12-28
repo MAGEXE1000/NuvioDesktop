@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -88,6 +89,8 @@ fun TabletDetailBackdrop(
     heroTrailerPlayWhenReady: () -> Boolean,
     heroTrailerMuted: Boolean,
     heroGradientColor: Color?,
+    adaptiveVignetteTint: Color? = null,
+    adaptiveGlowColor: Color? = null,
     onBackdropLoaded: (Painter, ImageBitmap?) -> Unit,
     onHeroTrailerReady: () -> Unit,
     onHeroTrailerFinished: () -> Unit,
@@ -108,6 +111,8 @@ fun TabletDetailBackdrop(
         BackdropArtwork(
             meta = meta,
             gradientColor = backgroundColor,
+            adaptiveVignetteTint = adaptiveVignetteTint,
+            adaptiveGlowColor = adaptiveGlowColor,
             cinematic = cinematic,
             modifier = if (cinematic) {
                 Modifier.graphicsLayer { alpha = 1f - scrollProgress() }
@@ -138,6 +143,8 @@ fun TabletDetailBackdrop(
 private fun BackdropArtwork(
     meta: MetaDetails,
     gradientColor: Color,
+    adaptiveVignetteTint: Color? = null,
+    adaptiveGlowColor: Color? = null,
     cinematic: Boolean = false,
     modifier: Modifier = Modifier,
     heroTrailerSourceUrl: String? = null,
@@ -240,15 +247,34 @@ private fun BackdropArtwork(
                     val bottomSpread = Brush.radialGradient(
                         colorStops = arrayOf(
                             0.00f to gradientColor.copy(alpha = 0.12f * gradientIntensity),
-                            0.55f to gradientColor.copy(alpha = 0.12f * gradientIntensity),
+                            0.55f to gradientColor.copy(alpha = 0.08f * gradientIntensity),
                             1.00f to Color.Transparent,
                         ),
                         center = Offset(if (isRtl) size.width else 0f, size.height * 1.15f),
-                        radius = size.width * 0.72f,
+                        radius = (size.width * 0.72f).coerceAtLeast(1f),
                     )
+                    val adaptiveAmbient = if (adaptiveVignetteTint != null || adaptiveGlowColor != null) {
+                        val vignette = (adaptiveVignetteTint ?: adaptiveGlowColor!!).copy(alpha = 1f)
+                        val glow = (adaptiveGlowColor ?: vignette).copy(alpha = 1f)
+                        val ambientTint = lerp(vignette, glow, 0.18f)
+                        Brush.radialGradient(
+                            colorStops = arrayOf(
+                                0.00f to ambientTint.copy(alpha = 0.28f * gradientIntensity),
+                                0.26f to ambientTint.copy(alpha = 0.18f * gradientIntensity),
+                                0.52f to ambientTint.copy(alpha = 0.085f * gradientIntensity),
+                                0.78f to ambientTint.copy(alpha = 0.02f * gradientIntensity),
+                                1.00f to Color.Transparent,
+                            ),
+                            center = Offset(if (isRtl) size.width * 0.86f else size.width * 0.14f, size.height * 0.88f),
+                            radius = (size.width * 0.76f).coerceAtLeast(1f),
+                        )
+                    } else {
+                        null
+                    }
                     onDrawBehind {
                         drawRect(sideFade)
                         drawRect(bottomSpread)
+                        if (adaptiveAmbient != null) drawRect(adaptiveAmbient)
                     }
                 },
         )
@@ -434,10 +460,17 @@ private fun TabletHeroMetaRow(meta: MetaDetails, showImdbRating: Boolean) {
     val seasonCount = remember(meta.videos) {
         meta.videos.mapNotNull { it.season }.filter { it > 0 }.toSet().size
     }
-    val metaItems = buildList {
+    val leadingMetaItems = buildList {
         meta.releaseInfo?.let(::extractReleaseYearForDisplay)?.let { add(it.toString()) }
         if (seasonCount > 0) add(pluralStringResource(Res.plurals.details_season_count, seasonCount, seasonCount))
-        formatRuntimeForDisplay(meta.runtime)?.let(::add)
+    }
+    val runtimeDisplay = remember(meta.runtime) { formatRuntimeForDisplay(meta.runtime) }
+    val runtimeMinutes = remember(meta.runtime) { parseRuntimeMinutes(meta.runtime) }
+    val endsAtText = if (runtimeMinutes != null && runtimeMinutes > 0) {
+        val nowEpochMs = rememberCurrentEpochMs()
+        formatEndsAtFromMinutes(nowEpochMs, runtimeMinutes)
+    } else {
+        null
     }
     val validImdbRating = meta.imdbRating
         ?.takeIf { showImdbRating }
@@ -456,7 +489,7 @@ private fun TabletHeroMetaRow(meta: MetaDetails, showImdbRating: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(NuvioTokens.Space.s16),
     ) {
-        metaItems.forEach { item ->
+        leadingMetaItems.forEach { item ->
             Text(
                 text = item,
                 style = itemStyle,
@@ -464,20 +497,43 @@ private fun TabletHeroMetaRow(meta: MetaDetails, showImdbRating: Boolean) {
                 maxLines = 1,
             )
         }
-        val runtimeMinutes = remember(meta.runtime) { parseRuntimeMinutes(meta.runtime) }
-        if (runtimeMinutes != null && runtimeMinutes > 0) {
-            val nowEpochMs = rememberCurrentEpochMs()
-            formatEndsAtFromMinutes(nowEpochMs, runtimeMinutes)?.let { endsAtText ->
-                Text(
-                    text = "· $endsAtText",
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontSize = NuvioTokens.Type.bodyMd,
-                        fontWeight = FontWeight.Medium,
-                        letterSpacing = NuvioTokens.LetterSpacing.none,
-                    ),
-                    color = colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                )
+        if (runtimeDisplay != null || endsAtText != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (runtimeDisplay != null) {
+                    Text(
+                        text = runtimeDisplay,
+                        style = itemStyle,
+                        color = colorScheme.onBackground,
+                        maxLines = 1,
+                    )
+                }
+                if (endsAtText != null) {
+                    if (runtimeDisplay != null) {
+                        Text(
+                            text = "·",
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontSize = NuvioTokens.Type.bodyMd,
+                                fontWeight = FontWeight.Medium,
+                                letterSpacing = NuvioTokens.LetterSpacing.none,
+                            ),
+                            color = colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            maxLines = 1,
+                        )
+                    }
+                    Text(
+                        text = endsAtText,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = NuvioTokens.Type.bodyMd,
+                            fontWeight = FontWeight.Medium,
+                            letterSpacing = NuvioTokens.LetterSpacing.none,
+                        ),
+                        color = colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
             }
         }
         meta.ageRating?.takeIf { it.isNotBlank() }?.let { rating ->

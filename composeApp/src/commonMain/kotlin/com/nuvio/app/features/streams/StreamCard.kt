@@ -301,17 +301,24 @@ internal fun StreamCard(
 
 @Composable
 internal fun StreamCardSkeleton(modifier: Modifier = Modifier) {
+    val cardShape = RoundedCornerShape(12.dp)
     Column(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 68.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color.White.copy(alpha = 0.05f))
+            .clip(cardShape)
+            .background(Color.White.copy(alpha = 0.045f))
+            .border(width = 1.dp, color = Color.White.copy(alpha = 0.07f), shape = cardShape)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
     ) {
         SkeletonBlock(modifier = Modifier.fillMaxWidth(0.55f), height = 14.dp, cornerRadius = 4.dp)
         SkeletonBlock(modifier = Modifier.fillMaxWidth(0.85f), height = 10.dp, cornerRadius = 4.dp)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            SkeletonBlock(width = 44.dp, height = 12.dp, cornerRadius = 4.dp)
+            SkeletonBlock(width = 36.dp, height = 12.dp, cornerRadius = 4.dp)
+            SkeletonBlock(width = 52.dp, height = 12.dp, cornerRadius = 4.dp)
+        }
     }
 }
 

@@ -161,6 +161,7 @@ internal fun Modifier.posterCardClickable(
     zoomCornerRadius: Dp = NuvioTokens.Radius.poster,
     hoverScaleEnabled: Boolean = true,
     focusId: String? = null,
+    interactionSource: MutableInteractionSource? = null,
 ): Modifier {
     val graphicsContext = LocalGraphicsContext.current
     val onPosterClickAnchor = LocalPosterClickAnchor.current
@@ -196,7 +197,7 @@ internal fun Modifier.posterCardClickable(
         }
         .then(this)
     if (onClick == null && onLongClick == null) return posterModifier
-    val interactionSource = remember { MutableInteractionSource() }
+    val resolvedInteractionSource = interactionSource ?: remember { MutableInteractionSource() }
     val handleClick: () -> Unit = {
         if (onClick != null) {
             source.bounds?.let { bounds ->
@@ -222,7 +223,7 @@ internal fun Modifier.posterCardClickable(
     return Modifier
         .desktopPosterHoverScale(
             enabled = hoverScaleEnabled,
-            interactionSource = interactionSource,
+            interactionSource = resolvedInteractionSource,
             attachHoverable = false,
         )
         .then(posterModifier)
@@ -246,7 +247,7 @@ internal fun Modifier.posterCardClickable(
             },
         )
         .combinedClickable(
-            interactionSource = interactionSource,
+            interactionSource = resolvedInteractionSource,
             indication = if (!isDesktop && onPosterClickAnchor == null) LocalIndication.current else null,
             onClick = handleClick,
             onLongClick = handleLongClick,

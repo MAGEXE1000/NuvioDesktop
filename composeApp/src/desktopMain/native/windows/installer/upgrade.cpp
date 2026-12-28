@@ -1,13 +1,45 @@
 #include <windows.h>
 #include <msiquery.h>
 #include <shlobj.h>
-#include <wrl/client.h>
 #include <string>
 #include <vector>
 
-using Microsoft::WRL::ComPtr;
-
 namespace {
+template <typename T>
+class ComPtr {
+    T* ptr = nullptr;
+
+public:
+    ComPtr() = default;
+    ComPtr(const ComPtr&) = delete;
+    ComPtr& operator=(const ComPtr&) = delete;
+    ComPtr(ComPtr&& other) noexcept : ptr(other.ptr) { other.ptr = nullptr; }
+    ComPtr& operator=(ComPtr&& other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr = other.ptr;
+            other.ptr = nullptr;
+        }
+        return *this;
+    }
+    ~ComPtr() { reset(); }
+
+    void reset() {
+        if (ptr) {
+            ptr->Release();
+            ptr = nullptr;
+        }
+    }
+
+    void** putVoid() {
+        reset();
+        return reinterpret_cast<void**>(&ptr);
+    }
+
+    T* operator->() const { return ptr; }
+    explicit operator bool() const { return ptr != nullptr; }
+};
+
 constexpr wchar_t productKey[] = L"SOFTWARE\\Nuvio Media\\Nuvio";
 constexpr wchar_t cleanupValue[] = L"RM_RF48431AECBD69377EA800D62616352F20";
 
@@ -70,8 +102,9 @@ std::vector<std::wstring> sharedShortcuts() {
 ComPtr<IShellLinkW> openShortcut(const std::wstring& path, DWORD mode) {
     ComPtr<IShellLinkW> link;
     ComPtr<IPersistFile> file;
-    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
-        FAILED(link.As(&file)) || FAILED(file->Load(path.c_str(), mode))) return nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, link.putVoid())) ||
+        FAILED(link->QueryInterface(IID_IPersistFile, file.putVoid())) ||
+        FAILED(file->Load(path.c_str(), mode))) return {};
     return link;
 }
 
@@ -90,7 +123,8 @@ void setShortcutIcon(const std::wstring& icon) {
     for (const auto& path : sharedShortcuts()) {
         const auto link = openShortcut(path, STGM_READWRITE);
         ComPtr<IPersistFile> file;
-        if (link && SUCCEEDED(link->SetIconLocation(icon.c_str(), 0)) && SUCCEEDED(link.As(&file))) {
+        if (link && SUCCEEDED(link->SetIconLocation(icon.c_str(), 0)) &&
+            SUCCEEDED(link->QueryInterface(IID_IPersistFile, file.putVoid()))) {
             file->Save(path.c_str(), TRUE);
         }
     }

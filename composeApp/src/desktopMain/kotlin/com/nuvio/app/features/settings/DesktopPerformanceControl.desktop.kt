@@ -13,6 +13,7 @@ import com.nuvio.app.features.p2p.writeDesktopEngineTuningFile
 import com.nuvio.app.features.player.PlayerSettingsRepository
 import com.nuvio.app.features.player.desktop.NativePlayerBridge
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -158,23 +159,41 @@ internal object DesktopPerformanceControl : DesktopPerformanceController {
     private val store by lazy { DesktopStorage.store("nuvio_desktop_perf") }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _uiState = MutableStateFlow(loadStoredState())
+    private val engineTuningApplied = AtomicBoolean(false)
+    private val startupSettingsApplied = AtomicBoolean(false)
+    private val startupApplyLock = Any()
     override val uiState: StateFlow<DesktopPerformanceUiState> = _uiState.asStateFlow()
 
+    fun applyEngineTuningOnStartup() {
+        if (engineTuningApplied.get()) return
+        synchronized(startupApplyLock) {
+            if (engineTuningApplied.get()) return
+            val current = _uiState.value
+            runCatching {
+                val stateDir = DesktopStorage.rootDir.resolve("nuvio-engine/state").toFile()
+                writeDesktopEngineTuningFile(stateDir, current.p2pTuning.toEngineTuningConfig())
+            }
+            engineTuningApplied.set(true)
+        }
+    }
+
     fun applyStartupSettings() {
-        val current = _uiState.value
-        runCatching {
-            PlayerSettingsRepository.ensureLoaded()
-        }
-        runCatching {
-            NativePlayerBridge.ensureLoaded()
-            NativePlayerBridge.setDemuxerMaxMib(current.preloadBufferTarget.mib)
-            NativePlayerBridge.setStreamingFriendlyMode(
-                PlayerSettingsRepository.uiState.value.streamingFriendlyMode,
-            )
-        }
-        runCatching {
-            val stateDir = DesktopStorage.rootDir.resolve("nuvio-engine/state").toFile()
-            writeDesktopEngineTuningFile(stateDir, current.p2pTuning.toEngineTuningConfig())
+        applyEngineTuningOnStartup()
+        if (startupSettingsApplied.get()) return
+        synchronized(startupApplyLock) {
+            if (startupSettingsApplied.get()) return
+            val current = _uiState.value
+            runCatching {
+                PlayerSettingsRepository.ensureLoaded()
+            }
+            runCatching {
+                NativePlayerBridge.ensureLoaded()
+                NativePlayerBridge.setDemuxerMaxMib(current.preloadBufferTarget.mib)
+                NativePlayerBridge.setStreamingFriendlyMode(
+                    PlayerSettingsRepository.uiState.value.streamingFriendlyMode,
+                )
+            }
+            startupSettingsApplied.set(true)
         }
     }
 

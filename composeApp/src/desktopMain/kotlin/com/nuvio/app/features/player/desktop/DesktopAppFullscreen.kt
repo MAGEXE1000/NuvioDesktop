@@ -275,8 +275,15 @@ internal fun applyMacosComposeFullscreenExit(
     setStatePlacement(targetPlacement)
 }
 
-internal fun installDesktopAppFullscreenShortcuts(window: Window): () -> Unit {
+internal fun installDesktopAppFullscreenShortcuts(
+    window: Window,
+    onForceQuit: (() -> Unit)? = null,
+): () -> Unit {
     val dispatcher = KeyEventDispatcher { event ->
+        if (onForceQuit != null && event.isWindowsAltF4Shortcut()) {
+            onForceQuit()
+            return@KeyEventDispatcher true
+        }
         if (!event.isDesktopAppFullscreenShortcut()) return@KeyEventDispatcher false
         toggleDesktopAppFullscreen(window)
         true
@@ -285,6 +292,18 @@ internal fun installDesktopAppFullscreenShortcuts(window: Window): () -> Unit {
     return {
         KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(dispatcher)
     }
+}
+
+internal fun KeyEvent.isWindowsAltF4Shortcut(
+    isWindows: Boolean = DesktopHostOs.current == DesktopHostOs.WINDOWS,
+): Boolean {
+    if (!isWindows) return false
+    if (id != KeyEvent.KEY_PRESSED) return false
+    if (keyCode != KeyEvent.VK_F4) return false
+    val modifiers = modifiersEx
+    return (modifiers and KeyEvent.ALT_DOWN_MASK != 0) &&
+        (modifiers and KeyEvent.CTRL_DOWN_MASK == 0) &&
+        (modifiers and KeyEvent.META_DOWN_MASK == 0)
 }
 
 private fun KeyEvent.isDesktopAppFullscreenShortcut(): Boolean {

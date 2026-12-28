@@ -1,13 +1,19 @@
 import org.gradle.api.DefaultTask
+import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
+import org.gradle.api.tasks.CacheableTask
+import org.gradle.api.tasks.Classpath
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.Sync
 import org.gradle.api.tasks.TaskAction
 import org.gradle.jvm.tasks.Jar
@@ -745,6 +751,7 @@ val windowsPlayerBridgePdb = layout.buildDirectory.file("native/windows/player_b
 val windowsPlayerBridgeObj = layout.buildDirectory.file("native/windows/player_bridge.obj")
 val windowsPlayerBridgeScript = layout.buildDirectory.file("native/windows/build-player-bridge.bat")
 val windowsPlayerRuntimeOutput = layout.buildDirectory.dir("native/windows-runtime")
+val windowsPlayerAppResourcesRoot = layout.buildDirectory.dir("generated/windows-player-app-resources")
 if (isWindowsHost) {
     windowsPlayerBridgeOutput.get().asFile.parentFile.mkdirs()
 }
@@ -892,7 +899,6 @@ val windowsPlayerBridgeCommand = if (missingWindowsPlayerBridgeInputs.isNotEmpty
     )
 }
 val buildWindowsPlayerBridge = tasks.register<Exec>("buildWindowsPlayerBridge") {
-    notCompatibleWithConfigurationCache("Builds a host-local player bridge against WebView2 and libmpv for Windows.")
     enabled = isWindowsHost
     inputs.file(windowsPlayerBridgeSource)
     if (windowsWebView2IncludeDir.exists()) {
@@ -907,6 +913,423 @@ val buildWindowsPlayerBridge = tasks.register<Exec>("buildWindowsPlayerBridge") 
     outputs.file(windowsPlayerBridgePdb)
     onlyIf { !outputDllFile.exists() }
     commandLine(windowsPlayerBridgeCommand)
+}
+
+@CacheableTask
+abstract class BuildWindowsInstallerUpgradeDllTask @Inject constructor(
+    private val execOperations: ExecOperations,
+) : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sourceFile: RegularFileProperty
+
+    @get:Optional
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val prebuiltDll: RegularFileProperty
+
+    @get:Input
+    abstract val vcvarsPathOverride: Property<String>
+
+    @get:Input
+    abstract val vcvarsRelativePath: Property<String>
+
+    @get:Input
+    abstract val vswherePath: Property<String>
+
+    @get:OutputFile
+    abstract val outputDll: RegularFileProperty
+
+    @TaskAction
+    fun buildUpgradeDll() {
+        val out = outputDll.get().asFile
+        out.parentFile.mkdirs()
+
+        val prebuilt = prebuiltDll.asFile.orNull
+        if (prebuilt != null && prebuilt.isFile) {
+            prebuilt.copyTo(out, overwrite = true)
+            logger.lifecycle("Using prebuilt Windows MSI upgrade guard DLL: ${out.absolutePath}")
+            return
+        }
+
+        val src = sourceFile.get().asFile
+        val resolvedVcvars = resolveVcvarsPath()
+        if (resolvedVcvars != null) {
+            val objFile = File(out.parentFile, "upgrade.obj")
+            val batFile = File(out.parentFile, "build-upgrade-dll.bat")
+            val compileLine = listOf(
+                "cl",
+                "/nologo",
+                "/O2",
+                "/EHsc",
+                "/std:c++17",
+                "/LD",
+                "/DUNICODE",
+                "/D_UNICODE",
+                "/DNOMINMAX",
+                "/DWIN32_LEAN_AND_MEAN",
+                "\"${src.absolutePath}\"",
+                "/Fo\"${objFile.absolutePath}\"",
+                "/Fe\"${out.absolutePath}\"",
+                "/link",
+                "/NOLOGO",
+                "/INCREMENTAL:NO",
+                "msi.lib",
+                "ole32.lib",
+                "shell32.lib",
+                "uuid.lib",
+            ).joinToString(" ")
+            batFile.writeText(
+                listOf(
+                    "@echo off",
+                    "call \"$resolvedVcvars\" >nul",
+                    "if errorlevel 1 exit /b %errorlevel%",
+                    compileLine,
+                    "exit /b %ERRORLEVEL%",
+                ).joinToString("\r\n"),
+                Charsets.US_ASCII,
+            )
+            execOperations.exec {
+                commandLine("cmd.exe", "/d", "/c", batFile.absolutePath)
+            }
+            logger.lifecycle("Built Windows MSI upgrade guard DLL with MSVC: ${out.absolutePath}")
+            return
+        }
+
+        val gxx = findGxxOnPath()
+        if (gxx != null) {
+            execOperations.exec {
+                commandLine(
+                    gxx.absolutePath,
+                    "-std=c++17",
+                    "-O2",
+                    "-shared",
+                    "-DUNICODE",
+                    "-D_UNICODE",
+                    "-DNOMINMAX",
+                    "-DWIN32_LEAN_AND_MEAN",
+                    "-static",
+                    "-static-libgcc",
+                    "-static-libstdc++",
+                    src.absolutePath,
+                    "-o",
+                    out.absolutePath,
+                    "-lmsi",
+                    "-lole32",
+                    "-lshell32",
+                    "-luuid",
+                )
+            }
+            logger.lifecycle("Built Windows MSI upgrade guard DLL with g++: ${out.absolutePath}")
+            return
+        }
+
+        error(
+            "Building Windows MSI upgrade guard DLL requires MSVC (cl.exe) or MinGW g++ on PATH, " +
+                "or pass -Pnuvio.windows.upgradeDll=C:/path/to/upgrade.dll.",
+        )
+    }
+
+    private fun resolveVcvarsPath(): String? {
+        val override = vcvarsPathOverride.get().trim()
+        if (override.isNotEmpty() && File(override).isFile) return override
+        val vswhere = File(vswherePath.get())
+        if (!vswhere.isFile) return null
+        val stdout = ByteArrayOutputStream()
+        val result = execOperations.exec {
+            isIgnoreExitValue = true
+            standardOutput = stdout
+            commandLine(
+                vswhere.absolutePath,
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-find",
+                vcvarsRelativePath.get(),
+            )
+        }
+        if (result.exitValue != 0) return null
+        return stdout.toString(Charsets.UTF_8.name())
+            .lineSequence()
+            .map(String::trim)
+            .firstOrNull { it.isNotEmpty() && File(it).isFile }
+    }
+
+    private fun findGxxOnPath(): File? =
+        System.getenv("PATH")
+            ?.split(File.pathSeparatorChar)
+            ?.asSequence()
+            ?.map(::File)
+            ?.flatMap { dir -> sequenceOf(dir.resolve("g++.exe"), dir.resolve("g++")) }
+            ?.firstOrNull { it.isFile && it.canExecute() }
+}
+
+val windowsInstallerUpgradeSource = layout.projectDirectory.file("src/desktopMain/native/windows/installer/upgrade.cpp")
+val windowsInstallerPrepareScript = layout.projectDirectory.file("src/desktopMain/native/windows/installer/prepare-msi.ps1")
+val windowsInstallerUpgradeDllOutput = layout.buildDirectory.file("native/windows/upgrade.dll")
+val windowsPrebuiltUpgradeDll = providers.gradleProperty("nuvio.windows.upgradeDll").orNull
+    ?.takeIf { it.isNotBlank() }
+    ?.let(::File)
+
+val buildWindowsInstallerUpgradeDll = tasks.register<BuildWindowsInstallerUpgradeDllTask>("buildWindowsInstallerUpgradeDll") {
+    enabled = isWindowsHost
+    sourceFile.set(windowsInstallerUpgradeSource)
+    if (windowsPrebuiltUpgradeDll != null) {
+        prebuiltDll.set(windowsPrebuiltUpgradeDll)
+    }
+    vcvarsPathOverride.set(windowsVcvarsPath.orEmpty())
+    vcvarsRelativePath.set(windowsVcvarsRelativePath)
+    vswherePath.set(windowsVsWhere.absolutePath)
+    outputDll.set(windowsInstallerUpgradeDllOutput)
+}
+
+@CacheableTask
+abstract class BuildWindowsSingleProcessLauncherTask @Inject constructor(
+    private val execOperations: ExecOperations,
+) : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sourceFile: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val resourceScript: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val manifestFile: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val iconFile: RegularFileProperty
+
+    @get:Input
+    abstract val javaHomePath: Property<String>
+
+    @get:Input
+    abstract val appVersion: Property<String>
+
+    @get:Input
+    abstract val vcvarsPathOverride: Property<String>
+
+    @get:Input
+    abstract val vcvarsRelativePath: Property<String>
+
+    @get:Input
+    abstract val vswherePath: Property<String>
+
+    @get:OutputFile
+    abstract val outputExe: RegularFileProperty
+
+    @TaskAction
+    fun buildLauncher() {
+        val out = outputExe.get().asFile
+        out.parentFile.mkdirs()
+
+        val src = sourceFile.get().asFile
+        val rc = resourceScript.get().asFile
+        val icon = iconFile.get().asFile
+        val jniInclude = File(javaHomePath.get(), "include")
+        val jniWinInclude = File(jniInclude, "win32")
+
+        val versionParts = appVersion.get()
+            .substringBefore('-')
+            .split('.')
+            .mapNotNull { it.toIntOrNull() }
+        val vMajor = versionParts.getOrElse(0) { 1 }
+        val vMinor = versionParts.getOrElse(1) { 0 }
+        val vPatch = versionParts.getOrElse(2) { 0 }
+        val versionCsv = "$vMajor,$vMinor,$vPatch,0"
+        val versionStr = appVersion.get()
+        val iconPathEscaped = icon.absolutePath.replace("\\", "/")
+        val manifestPathEscaped = manifestFile.get().asFile.absolutePath.replace("\\", "/")
+        val generatedRc = File(out.parentFile, "nuvio_launcher_generated.rc")
+        generatedRc.writeText(
+            """
+            #include <winver.h>
+
+            1 ICON "$iconPathEscaped"
+            1 24 "$manifestPathEscaped"
+
+            VS_VERSION_INFO VERSIONINFO
+             FILEVERSION $versionCsv
+             PRODUCTVERSION $versionCsv
+             FILEFLAGSMASK 0x3fL
+             FILEFLAGS 0x0L
+             FILEOS VOS_NT_WINDOWS32
+             FILETYPE VFT_APP
+             FILESUBTYPE 0x0L
+            BEGIN
+                BLOCK "StringFileInfo"
+                BEGIN
+                    BLOCK "040904b0"
+                    BEGIN
+                        VALUE "CompanyName", "Nuvio Media"
+                        VALUE "FileDescription", "Nuvio"
+                        VALUE "FileVersion", "$versionStr"
+                        VALUE "InternalName", "Nuvio"
+                        VALUE "OriginalFilename", "Nuvio.exe"
+                        VALUE "ProductName", "Nuvio"
+                        VALUE "ProductVersion", "$versionStr"
+                    END
+                END
+                BLOCK "VarFileInfo"
+                BEGIN
+                    VALUE "Translation", 0x409, 1200
+                END
+            END
+            """.trimIndent() + "\n",
+            Charsets.UTF_8,
+        )
+
+        val resolvedVcvars = resolveVcvarsPath()
+        if (resolvedVcvars != null) {
+            val resFile = File(out.parentFile, "nuvio_launcher.res")
+            val objFile = File(out.parentFile, "nuvio_launcher.obj")
+            val batFile = File(out.parentFile, "build-launcher.bat")
+            val rcLine = listOf(
+                "rc",
+                "/nologo",
+                "/fo\"${resFile.absolutePath}\"",
+                "\"${generatedRc.absolutePath}\"",
+            ).joinToString(" ")
+            val clLine = listOf(
+                "cl",
+                "/nologo",
+                "/O2",
+                "/EHsc",
+                "/std:c++17",
+                "/DUNICODE",
+                "/D_UNICODE",
+                "/I\"${jniInclude.absolutePath}\"",
+                "/I\"${jniWinInclude.absolutePath}\"",
+                "\"${src.absolutePath}\"",
+                "\"${resFile.absolutePath}\"",
+                "/Fo\"${objFile.absolutePath}\"",
+                "/Fe\"${out.absolutePath}\"",
+                "/link",
+                "/NOLOGO",
+                "/SUBSYSTEM:WINDOWS",
+                "/STACK:2097152",
+                "/INCREMENTAL:NO",
+                "user32.lib",
+                "shell32.lib",
+            ).joinToString(" ")
+            batFile.writeText(
+                listOf(
+                    "@echo off",
+                    "call \"$resolvedVcvars\" >nul",
+                    "if errorlevel 1 exit /b %errorlevel%",
+                    rcLine,
+                    "if errorlevel 1 exit /b %errorlevel%",
+                    clLine,
+                    "exit /b %ERRORLEVEL%",
+                ).joinToString("\r\n"),
+                Charsets.US_ASCII,
+            )
+            execOperations.exec {
+                workingDir = out.parentFile
+                commandLine("cmd.exe", "/d", "/c", batFile.absolutePath)
+            }
+            logger.lifecycle("Built single-process Windows launcher with MSVC: ${out.absolutePath}")
+            return
+        }
+
+        val gxx = findToolOnPath("g++.exe", "g++")
+        val windres = findToolOnPath("windres.exe", "windres")
+        if (gxx != null && windres != null) {
+            val resObj = File(out.parentFile, "nuvio_launcher_res.o")
+            execOperations.exec {
+                workingDir = out.parentFile
+                commandLine(
+                    windres.absolutePath,
+                    "-i",
+                    generatedRc.absolutePath,
+                    "-O",
+                    "coff",
+                    "-o",
+                    resObj.absolutePath,
+                )
+            }
+            execOperations.exec {
+                commandLine(
+                    gxx.absolutePath,
+                    "-std=c++17",
+                    "-O2",
+                    "-mwindows",
+                    "-municode",
+                    "-static",
+                    "-static-libgcc",
+                    "-static-libstdc++",
+                    "-Wl,--stack,2097152",
+                    "-I${jniInclude.absolutePath}",
+                    "-I${jniWinInclude.absolutePath}",
+                    src.absolutePath,
+                    resObj.absolutePath,
+                    "-o",
+                    out.absolutePath,
+                    "-luser32",
+                    "-lshell32",
+                )
+            }
+            logger.lifecycle("Built single-process Windows launcher with g++: ${out.absolutePath}")
+            return
+        }
+
+        logger.warn("Skipping single-process Windows launcher (no MSVC or MinGW g++/windres found); keeping jpackage launcher.")
+    }
+
+    private fun resolveVcvarsPath(): String? {
+        val override = vcvarsPathOverride.get().trim()
+        if (override.isNotEmpty() && File(override).isFile) return override
+        val vswhere = File(vswherePath.get())
+        if (!vswhere.isFile) return null
+        val stdout = ByteArrayOutputStream()
+        val result = execOperations.exec {
+            isIgnoreExitValue = true
+            standardOutput = stdout
+            commandLine(
+                vswhere.absolutePath,
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-find",
+                vcvarsRelativePath.get(),
+            )
+        }
+        if (result.exitValue != 0) return null
+        return stdout.toString(Charsets.UTF_8.name())
+            .lineSequence()
+            .map(String::trim)
+            .firstOrNull { it.isNotEmpty() && File(it).isFile }
+    }
+
+    private fun findToolOnPath(vararg names: String): File? =
+        System.getenv("PATH")
+            ?.split(File.pathSeparatorChar)
+            ?.asSequence()
+            ?.map(::File)
+            ?.flatMap { dir -> names.asSequence().map { dir.resolve(it) } }
+            ?.firstOrNull { it.isFile && it.canExecute() }
+}
+
+val windowsSingleProcessLauncherOutput = layout.buildDirectory.file("native/windows/Nuvio.exe")
+val buildWindowsSingleProcessLauncher = tasks.register<BuildWindowsSingleProcessLauncherTask>("buildWindowsSingleProcessLauncher") {
+    enabled = isWindowsHost
+    sourceFile.set(layout.projectDirectory.file("src/desktopMain/native/windows/launcher/nuvio_launcher.cpp"))
+    resourceScript.set(layout.projectDirectory.file("src/desktopMain/native/windows/launcher/nuvio_launcher.rc"))
+    manifestFile.set(layout.projectDirectory.file("src/desktopMain/native/windows/launcher/nuvio_launcher.manifest"))
+    iconFile.set(layout.projectDirectory.file("src/desktopMain/resources/icons/nuvio-app-icon-transparent.ico"))
+    javaHomePath.set(windowsPlayerBridgeJavaHome)
+    appVersion.set(desktopReleasePackageVersion)
+    vcvarsPathOverride.set(windowsVcvarsPath.orEmpty())
+    vcvarsRelativePath.set(windowsVcvarsRelativePath)
+    vswherePath.set(windowsVsWhere.absolutePath)
+    outputExe.set(windowsSingleProcessLauncherOutput)
 }
 
 val prepareWindowsPlayerRuntime = tasks.register<Sync>("prepareWindowsPlayerRuntime") {
@@ -1038,24 +1461,20 @@ val prepareMacosPlayerAppResources = tasks.register<Sync>("prepareMacosPlayerApp
     into(macosPlayerAppResourcesRoot.map { it.dir("macos/native/macos") })
 }
 
-tasks.withType<Jar>().configureEach {
-    if (isWindowsHost && name == "desktopJar") {
-        dependsOn(buildWindowsPlayerBridge, prepareWindowsPlayerRuntime, generateWindowsPlayerRuntimeIndex)
-        from(windowsPlayerBridgeOutput) {
-            into("native/windows")
-        }
-        from(windowsPlayerRuntimeOutput) {
-            into("native/windows")
-        }
-        from(layout.projectDirectory.file("src/desktopMain/native/windows/engine/nuvio_engine.dll")) {
-            into("native/windows")
-        }
-        if (usenetEngineTarget != null) {
-            from(downloadUsenetEngine) {
-                into("native/windows")
-            }
-        }
+val prepareWindowsPlayerAppResources = tasks.register<Sync>("prepareWindowsPlayerAppResources") {
+    enabled = isWindowsHost
+    dependsOn(buildWindowsPlayerBridge, prepareWindowsPlayerRuntime, generateWindowsPlayerRuntimeIndex)
+    from(windowsPlayerBridgeOutput)
+    from(windowsPlayerRuntimeOutput)
+    from(layout.projectDirectory.file("src/desktopMain/native/windows/engine/nuvio_engine.dll"))
+    if (usenetEngineTarget != null) {
+        dependsOn(downloadUsenetEngine)
+        from(downloadUsenetEngine)
     }
+    into(windowsPlayerAppResourcesRoot.map { it.dir("windows/native/windows") })
+}
+
+tasks.withType<Jar>().configureEach {
     if (isLinuxHost && name == "desktopJar") {
         dependsOn(buildLinuxPlayerBridge)
         from(linuxPlayerBridgeOutput) {
@@ -1077,9 +1496,12 @@ tasks.withType<Jar>().configureEach {
     }
 }
 
-tasks.matching { it.name == "prepareAppResources" }.configureEach {
+tasks.matching { it.name == "prepareAppResources" || it.name == "prepareReleaseAppResources" }.configureEach {
     if (isMacHost) {
         dependsOn(prepareMacosPlayerAppResources)
+    }
+    if (isWindowsHost) {
+        dependsOn(prepareWindowsPlayerAppResources)
     }
 }
 
@@ -1107,7 +1529,12 @@ if (isWindowsHost) {
         "packageReleaseUberJarForCurrentOS",
     )
     tasks.matching { it.name in desktopNativePlayerTasks }.configureEach {
-        dependsOn(buildWindowsPlayerBridge, prepareWindowsPlayerRuntime, generateWindowsPlayerRuntimeIndex)
+        dependsOn(
+            buildWindowsPlayerBridge,
+            prepareWindowsPlayerRuntime,
+            generateWindowsPlayerRuntimeIndex,
+            prepareWindowsPlayerAppResources,
+        )
     }
 }
 
@@ -1201,7 +1628,11 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().matching { it.name == "deskt
     if (usenetEngineTarget != null) {
         val usenetEngine = downloadUsenetEngine.flatMap { it.outputFile }
         dependsOn(downloadUsenetEngine)
-        doFirst { systemProperty("nuvio.usenet.engine", usenetEngine.get().asFile.absolutePath) }
+        jvmArgumentProviders.add(
+            CommandLineArgumentProvider {
+                listOf("-Dnuvio.usenet.engine=${usenetEngine.get().asFile.absolutePath}")
+            },
+        )
     }
 }
 
@@ -1459,24 +1890,31 @@ tasks.matching {
     }
 }
 
-val trimmedDesktopIconsJarFile = layout.buildDirectory.file("trimmed-icons/material-icons-extended-trimmed.jar")
-val trimDesktopMaterialIconsJar = tasks.register("trimDesktopMaterialIconsJar") {
-    notCompatibleWithConfigurationCache("Trims unused icons from material-icons-extended-desktop runtime jar.")
-    val sourceTree = fileTree("src") { include("**/*.kt") }
-    inputs.files(sourceTree)
-    outputs.file(trimmedDesktopIconsJarFile)
-    doLast {
-        val compileCp = configurations.getByName("desktopCompileClasspath")
-        val extJar = compileCp.files.firstOrNull {
+@CacheableTask
+abstract class TrimDesktopMaterialIconsJarTask : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sourceFiles: ConfigurableFileCollection
+
+    @get:InputFiles
+    @get:Classpath
+    abstract val compileClasspath: ConfigurableFileCollection
+
+    @get:OutputFile
+    abstract val outputJar: RegularFileProperty
+
+    @TaskAction
+    fun trim() {
+        val extJar = compileClasspath.files.firstOrNull {
             it.name.startsWith("material-icons-extended-desktop-") && it.name.endsWith(".jar")
-        } ?: compileCp.files.firstOrNull {
+        } ?: compileClasspath.files.firstOrNull {
             it.name.startsWith("material-icons-extended-") && it.name.endsWith(".jar")
         } ?: error("Could not locate material-icons-extended jar in desktopCompileClasspath.")
 
         val importRegex = Regex("""import\s+androidx\.compose\.material\.icons\.((?:automirrored\.)?(?:filled|outlined|rounded|sharp|twotone))\.([A-Za-z0-9_]+)""")
         val exprRegex = Regex("""Icons\.(AutoMirrored\.)?(Default|Filled|Rounded|Outlined|Sharp|TwoTone)\.([A-Za-z0-9_]+)""")
         val prefixes = LinkedHashSet<String>()
-        sourceTree.files.forEach { file ->
+        sourceFiles.files.forEach { file ->
             val text = file.readText(Charsets.UTF_8)
             importRegex.findAll(text).forEach { match ->
                 val pkg = match.groupValues[1].replace('.', '/')
@@ -1492,7 +1930,7 @@ val trimDesktopMaterialIconsJar = tasks.register("trimDesktopMaterialIconsJar") 
             }
         }
 
-        val outFile = trimmedDesktopIconsJarFile.get().asFile
+        val outFile = outputJar.get().asFile
         outFile.parentFile.mkdirs()
         var copiedIcons = 0
         JarFile(extJar).use { jarIn ->
@@ -1522,6 +1960,13 @@ val trimDesktopMaterialIconsJar = tasks.register("trimDesktopMaterialIconsJar") 
         }
         logger.lifecycle("Trimmed material-icons-extended-desktop: $copiedIcons icon classes (${outFile.length() / 1024} KB)")
     }
+}
+
+val trimmedDesktopIconsJarFile = layout.buildDirectory.file("trimmed-icons/material-icons-extended-trimmed.jar")
+val trimDesktopMaterialIconsJar = tasks.register<TrimDesktopMaterialIconsJarTask>("trimDesktopMaterialIconsJar") {
+    sourceFiles.from(fileTree("src") { include("**/*.kt") })
+    compileClasspath.from(configurations.named("desktopCompileClasspath"))
+    outputJar.set(trimmedDesktopIconsJarFile)
 }
 
 configurations.matching {
@@ -1588,6 +2033,8 @@ compose.desktop {
             vendor = "Nuvio Media"
             if (isMacHost) {
                 appResourcesRootDir.set(macosPlayerAppResourcesRoot)
+            } else if (isWindowsHost) {
+                appResourcesRootDir.set(windowsPlayerAppResourcesRoot)
             }
             modules(
                 "java.instrument",
@@ -1800,8 +2247,12 @@ fun registerWindowsMsiPublishHook(taskName: String, release: Boolean) {
     val arch = windowsPlayerBridgeArch
     val versionName = desktopReleaseVersionName
     val pkgVersion = desktopReleasePackageVersion
+    val prepareScriptFile = windowsInstallerPrepareScript.asFile
+    val upgradeDllProvider = buildWindowsInstallerUpgradeDll.flatMap { it.outputDll }
     tasks.matching { it.name == taskName }.configureEach {
-        notCompatibleWithConfigurationCache("Windows MSI artifact publication uses host file copies.")
+        if (windowsHost) {
+            dependsOn(buildWindowsInstallerUpgradeDll)
+        }
         doLast {
             if (!windowsHost) return@doLast
             val rootBuildDir = buildDirProvider.get().asFile
@@ -1812,6 +2263,33 @@ fun registerWindowsMsiPublishHook(taskName: String, release: Boolean) {
             val sourceMsi = defaultMsi.takeIf { it.exists() }
                 ?: finalMsi.takeIf { it.exists() }
                 ?: error("Expected Windows MSI output in ${outputDir.absolutePath}")
+            val upgradeDll = upgradeDllProvider.get().asFile
+            if (prepareScriptFile.isFile && upgradeDll.isFile) {
+                val command = listOf(
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    prepareScriptFile.absolutePath,
+                    "-Msi",
+                    sourceMsi.absolutePath,
+                    "-UpgradeDll",
+                    upgradeDll.absolutePath,
+                )
+                val process = ProcessBuilder(command)
+                    .redirectErrorStream(true)
+                    .start()
+                val scriptOutput = process.inputStream.bufferedReader().use { it.readText() }.trim()
+                val exitCode = process.waitFor()
+                if (scriptOutput.isNotEmpty()) {
+                    logger.lifecycle(scriptOutput)
+                }
+                check(exitCode == 0) {
+                    "prepare-msi.ps1 failed with exit code $exitCode for ${sourceMsi.absolutePath}: $scriptOutput"
+                }
+                logger.lifecycle("Patched Windows MSI upgrade guard & shortcut icon hook: ${sourceMsi.absolutePath}")
+            }
             if (sourceMsi.canonicalFile != finalMsi.canonicalFile) {
                 sourceMsi.copyTo(finalMsi, overwrite = true)
             }
@@ -1826,6 +2304,32 @@ fun registerWindowsMsiPublishHook(taskName: String, release: Boolean) {
         }
     }
 }
+
+fun registerWindowsSingleProcessLauncherHook(taskName: String, release: Boolean) {
+    val windowsHost = isWindowsHost
+    val buildDirProvider = layout.buildDirectory
+    val launcherExeProvider = buildWindowsSingleProcessLauncher.flatMap { it.outputExe }
+    tasks.matching { it.name == taskName }.configureEach {
+        if (windowsHost) {
+            dependsOn(buildWindowsSingleProcessLauncher)
+        }
+        doLast {
+            if (!windowsHost) return@doLast
+            val launcherExe = launcherExeProvider.get().asFile
+            if (!launcherExe.isFile) return@doLast
+            val distributionName = if (release) "main-release" else "main"
+            val targetExe = buildDirProvider.get().asFile
+                .resolve("compose/binaries/$distributionName/app/Nuvio/Nuvio.exe")
+            if (targetExe.parentFile.isDirectory) {
+                launcherExe.copyTo(targetExe, overwrite = true)
+                logger.lifecycle("Installed single-process Windows launcher: ${targetExe.absolutePath} (${targetExe.length()} bytes)")
+            }
+        }
+    }
+}
+
+registerWindowsSingleProcessLauncherHook(taskName = "createDistributable", release = false)
+registerWindowsSingleProcessLauncherHook(taskName = "createReleaseDistributable", release = true)
 
 registerWindowsMsiPublishHook(taskName = "packageMsi", release = false)
 registerWindowsMsiPublishHook(taskName = "packageReleaseMsi", release = true)

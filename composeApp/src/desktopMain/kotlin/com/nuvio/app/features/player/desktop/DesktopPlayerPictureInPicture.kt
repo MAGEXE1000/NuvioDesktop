@@ -2,16 +2,56 @@ package com.nuvio.app.features.player.desktop
 
 import androidx.compose.ui.unit.IntSize
 import co.touchlab.kermit.Logger
+import com.nuvio.app.core.storage.DesktopStorage
 import com.nuvio.app.features.settings.AppIconRepository
+import java.awt.GraphicsConfiguration
 import java.awt.GraphicsEnvironment
+import java.awt.Image
+import java.awt.Insets
 import java.awt.KeyboardFocusManager
 import java.awt.Rectangle
+import java.awt.Toolkit
 import java.awt.Window
 import javax.imageio.ImageIO
 import javax.swing.SwingUtilities
+import javax.swing.Timer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlin.math.abs
+
+/** Persists the user's preferred PiP miniplayer width across sessions. */
+internal object DesktopPlayerPipStorage {
+    private const val PipWidthKey = "pip_window_width"
+    private const val PersistDelayMs = 250
+
+    private val store = DesktopStorage.store("nuvio_player_runtime")
+    private var pendingWidth: Int? = null
+
+    private val persistTimer = Timer(PersistDelayMs) {
+        pendingWidth?.let { width ->
+            store.putInt(PipWidthKey, width)
+            pendingWidth = null
+        }
+    }.apply {
+        isRepeats = false
+    }
+
+    fun loadPreferredWidth(): Int =
+        desktopPipClampPersistedWidth(store.getInt(PipWidthKey))
+
+    fun savePreferredWidth(width: Int, immediate: Boolean = false) {
+        val clamped = desktopPipClampPersistedWidth(width)
+        if (immediate) {
+            persistTimer.stop()
+            pendingWidth = null
+            store.putInt(PipWidthKey, clamped)
+        } else {
+            pendingWidth = clamped
+            persistTimer.restart()
+        }
+    }
+}
 
 /** Coordinates the independent PiP window without moving the Compose/AWT Canvas. */
 internal object DesktopPlayerPictureInPicture {
@@ -30,6 +70,12 @@ internal object DesktopPlayerPictureInPicture {
     private var lastVideoSize = IntSize.Zero
     private var transition = false
     private var lastToggleAtMs = 0L
+
+    @Volatile
+    private var cachedIconKey: String? = null
+
+    @Volatile
+    private var cachedIconImage: Image? = null
 
     fun setHost(value: NativePlayerHost) = onEdt {
         host = value
@@ -58,14 +104,21 @@ internal object DesktopPlayerPictureInPicture {
         pipWindow?.let { window ->
             if (videoSize.width > 0 && videoSize.height > 0) {
                 val ratio = videoSize.width.toFloat() / videoSize.height.toFloat()
-                if (window.aspectRatio == ratio) return@let
+                if (abs(window.aspectRatio - ratio) < DESKTOP_PIP_ASPECT_EPSILON) return@let
                 window.aspectRatio = ratio
                 runCatching {
                     val windowPointer = AwtNativeViewResolver.resolveNativeViewPointer(window)
                     NativePlayerBridge.setWindowAspectRatio(windowPointer, ratio)
                 }.onFailure { error -> log.w(error) { "failed to update PiP aspect ratio" } }
-                window.bounds = desktopPipBoundsForAspectRatio(window.bounds, ratio)
-                window.revalidate()
+                if (!window.isInteracting) {
+                    val nextBounds = desktopPipBoundsForAspectRatioClamped(
+                        bounds = window.bounds,
+                        ratio = ratio,
+                        workArea = window.currentWorkArea(),
+                    )
+                    window.applyWindowBounds(nextBounds, notifyResized = true)
+                    window.revalidate()
+                }
             }
         }
     }
@@ -87,16 +140,57 @@ internal object DesktopPlayerPictureInPicture {
 
     fun release() = onEdt {
         transition = true
-        val window = pipWindow
-        pipWindow = null
-        isEnabled = false
-        controller?.setPictureInPictureActive(false)
-        window?.dispose()
-        host = null
-        controller = null
-        lastVideoSize = IntSize.Zero
-        transition = false
-        notifyChanged()
+        try {
+            val window = pipWindow
+            pipWindow = null
+            isEnabled = false
+            controller?.setPictureInPictureActive(false)
+            if (window != null) {
+                disposePipWindowOnEdt(window, persistSize = true)
+            }
+            host = null
+            controller = null
+            lastVideoSize = IntSize.Zero
+            notifyChanged()
+        } finally {
+            transition = false
+        }
+    }
+
+    fun isInteracting(): Boolean = pipWindow?.isInteracting == true
+
+    fun hitTestResizeEdge(
+        x: Int,
+        y: Int,
+        surfaceWidth: Int,
+        surfaceHeight: Int,
+        scale: Float = 1f,
+    ): DesktopPipResizeEdge =
+        pipWindow?.hitTestResizeEdge(x, y, surfaceWidth, surfaceHeight, scale)
+            ?: DesktopPipResizeEdge.NONE
+
+    fun beginInteractiveResize(edge: DesktopPipResizeEdge, screenX: Int, screenY: Int) = onEdt {
+        pipWindow?.beginInteractiveResize(edge, screenX, screenY)
+    }
+
+    fun updateInteractiveResize(screenX: Int, screenY: Int) = onEdt {
+        pipWindow?.updateInteractiveResize(screenX, screenY)
+    }
+
+    fun endInteractiveResize() = onEdt {
+        pipWindow?.endInteractiveResize()
+    }
+
+    fun beginInteractiveMove(screenX: Int, screenY: Int) = onEdt {
+        pipWindow?.beginInteractiveMove(screenX, screenY)
+    }
+
+    fun updateInteractiveMove(screenX: Int, screenY: Int) = onEdt {
+        pipWindow?.updateInteractiveMove(screenX, screenY)
+    }
+
+    fun endInteractiveMove() = onEdt {
+        pipWindow?.endInteractiveMove()
     }
 
     private fun enterOnEdt() {
@@ -105,57 +199,61 @@ internal object DesktopPlayerPictureInPicture {
         if (!mainHost.isDisplayable) return
 
         transition = true
-        val owner = currentWindow() ?: SwingUtilities.getWindowAncestor(mainHost)
-        val window = DesktopPlayerPipWindow(
-            ownerWindow = null,
-            onCloseRequested = ::clear,
-            onResized = { controller?.layoutNativeSubviews() },
-            onFocusGained = { controller?.requestKeyboardFocus() },
-        ).apply {
-            aspectRatio = videoAspectRatio()
-            updateWindowTitle(windowTitle)
-            bounds = computeDefaultBounds(owner, aspectRatio)
-            isAlwaysOnTop = true
-            isVisible = true
-            AppIconRepository.ensureLoaded()
-            val iconKey = AppIconRepository.state.value.selected.key
+        try {
+            val owner = SwingUtilities.getWindowAncestor(mainHost) ?: currentWindow()
+            val ratio = videoAspectRatio()
+            val window = DesktopPlayerPipWindow(
+                ownerWindow = null,
+                onCloseRequested = ::clear,
+                onResized = { controller?.layoutNativeSubviews() },
+                onFocusGained = { controller?.requestKeyboardFocus() },
+                onResizeCommitted = { width ->
+                    DesktopPlayerPipStorage.savePreferredWidth(width, immediate = true)
+                },
+                onNativeWidthObserved = { width ->
+                    DesktopPlayerPipStorage.savePreferredWidth(width, immediate = false)
+                },
+            ).apply {
+                aspectRatio = ratio
+                updateWindowTitle(windowTitle)
+                bounds = computeDefaultBounds(owner, ratio)
+                isAlwaysOnTop = true
+                isVisible = true
+            }
+            pipWindow = window
+            applyWindowIconAsync(window)
+
             runCatching {
-                val iconPath = "icons/app-icon-${iconKey}-transparent.png"
-                val stream = Thread.currentThread().contextClassLoader.getResourceAsStream(iconPath)
-                stream?.use { ImageIO.read(it) }?.let { image -> iconImages = listOf(image) }
-            }.onFailure { error -> log.w(error) { "failed to set PiP window icon key=$iconKey" } }
-        }
-        pipWindow = window
+                val windowPointer = AwtNativeViewResolver.resolveNativeViewPointer(window)
+                NativePlayerBridge.setWindowAspectRatio(windowPointer, window.aspectRatio)
+                NativePlayerBridge.setWindowResizable(windowPointer, true)
+                window.applySleekWindowsFrame(windowPointer)
+                window.validate()
+            }.onFailure { error -> log.w(error) { "failed to enable PiP native resize" } }
 
-        runCatching {
-            val windowPointer = AwtNativeViewResolver.resolveNativeViewPointer(window)
-            NativePlayerBridge.setWindowAspectRatio(windowPointer, window.aspectRatio)
-            NativePlayerBridge.setWindowResizable(windowPointer, true)
-            window.validate()
-        }.onFailure { error -> log.w(error) { "failed to enable PiP native resize" } }
-
-        val pipHost = window.videoHolderPanel
-        log.d { "created window displayable=${window.isDisplayable} visible=${window.isVisible} pipHostDisplayable=${pipHost.isDisplayable}" }
-        if (!pipHost.isDisplayable) {
-            window.dispose()
-            pipWindow = null
+            val pipHost = window.videoHolderPanel
+            log.d { "created window displayable=${window.isDisplayable} visible=${window.isVisible} pipHostDisplayable=${pipHost.isDisplayable}" }
+            if (!pipHost.isDisplayable) {
+                pipWindow = null
+                disposePipWindowOnEdt(window, persistSize = false)
+                return
+            }
+            if (!player.reparentSurface(pipHost)) {
+                log.w { "native surface reparent failed; closing PiP window" }
+                pipWindow = null
+                disposePipWindowOnEdt(window, persistSize = false)
+                return
+            }
+            player.setPictureInPictureActive(true)
+            player.layoutNativeSubviews()
+            isEnabled = true
+            log.d { "PiP entered bounds=${window.bounds}" }
+            notifyChanged()
+            window.toFront()
+            window.requestFocus()
+        } finally {
             transition = false
-            return
         }
-        if (!player.reparentSurface(pipHost)) {
-            log.w { "native surface reparent failed; closing PiP window" }
-            window.dispose()
-            pipWindow = null
-            transition = false
-            return
-        }
-        player.setPictureInPictureActive(true)
-        isEnabled = true
-        log.d { "PiP entered" }
-        transition = false
-        notifyChanged()
-        window.toFront()
-        window.requestFocus()
     }
 
     private fun restoreOnEdt() {
@@ -164,22 +262,70 @@ internal object DesktopPlayerPictureInPicture {
         val player = controller
 
         transition = true
-        if (mainHost != null && mainHost.isDisplayable && player != null) {
-            val restored = player.reparentSurface(mainHost)
-            log.d { "restoring PiP native surface success=$restored" }
-            mainHost.requestFocusInWindow()
+        try {
+            pipWindow = null
+            isEnabled = false
+            if (mainHost != null && mainHost.isDisplayable && player != null) {
+                val restored = player.reparentSurface(mainHost)
+                log.d { "restoring PiP native surface success=$restored" }
+                player.layoutNativeSubviews()
+                SwingUtilities.invokeLater { controller?.layoutNativeSubviews() }
+                mainHost.requestFocusInWindow()
+            }
+            player?.setPictureInPictureActive(false)
+            disposePipWindowOnEdt(window, persistSize = true)
+            notifyChanged()
+        } finally {
+            transition = false
         }
-        player?.setPictureInPictureActive(false)
+    }
+
+    private fun disposePipWindowOnEdt(window: DesktopPlayerPipWindow, persistSize: Boolean) {
+        if (persistSize && window.width >= DESKTOP_PIP_MIN_WIDTH) {
+            DesktopPlayerPipStorage.savePreferredWidth(window.width, immediate = true)
+        }
         runCatching {
-            val windowPointer = AwtNativeViewResolver.resolveNativeViewPointer(window)
-            NativePlayerBridge.setWindowResizable(windowPointer, false)
+            if (window.isDisplayable) {
+                val windowPointer = AwtNativeViewResolver.resolveNativeViewPointer(window)
+                NativePlayerBridge.setWindowResizable(windowPointer, false)
+            }
         }
         window.isVisible = false
         window.dispose()
-        pipWindow = null
-        isEnabled = false
-        transition = false
-        notifyChanged()
+    }
+
+    private fun applyWindowIconAsync(window: DesktopPlayerPipWindow) {
+        val iconKey = runCatching {
+            AppIconRepository.ensureLoaded()
+            AppIconRepository.state.value.selected.key
+        }.getOrNull() ?: return
+
+        val cached = cachedIconImage
+        if (cached != null && cachedIconKey == iconKey) {
+            window.iconImages = listOf(cached)
+            return
+        }
+
+        Thread({
+            val loaded = runCatching {
+                val iconPath = "icons/app-icon-$iconKey-transparent.png"
+                val stream = Thread.currentThread().contextClassLoader.getResourceAsStream(iconPath)
+                stream?.use { ImageIO.read(it) }
+            }.onFailure { error ->
+                log.w(error) { "failed to load PiP window icon key=$iconKey" }
+            }.getOrNull() ?: return@Thread
+
+            cachedIconKey = iconKey
+            cachedIconImage = loaded
+            SwingUtilities.invokeLater {
+                if (pipWindow === window && window.isDisplayable) {
+                    window.iconImages = listOf(loaded)
+                }
+            }
+        }, "nuvio-pip-icon").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun isSupportedHost(): Boolean =
@@ -198,12 +344,17 @@ internal object DesktopPlayerPictureInPicture {
             ?: GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.defaultConfiguration
         val screen = configuration.bounds
         val insets = ToolkitInsets.get(configuration)
-        val size = desktopPipBoundsForAspectRatio(Rectangle(0, 0, 480, 180), aspectRatio)
-        return Rectangle(
-            screen.x + screen.width - insets.right - size.width - 24,
-            screen.y + screen.height - insets.bottom - size.height - 24,
-            size.width,
-            size.height,
+        val workArea = Rectangle(
+            screen.x + insets.left,
+            screen.y + insets.top,
+            (screen.width - insets.left - insets.right).coerceAtLeast(1),
+            (screen.height - insets.top - insets.bottom).coerceAtLeast(1),
+        )
+        val preferredWidth = DesktopPlayerPipStorage.loadPreferredWidth()
+        return desktopPipInitialBounds(
+            workArea = workArea,
+            preferredWidth = preferredWidth,
+            aspectRatio = aspectRatio,
         )
     }
 
@@ -221,7 +372,7 @@ internal object DesktopPlayerPictureInPicture {
 }
 
 private object ToolkitInsets {
-    fun get(configuration: java.awt.GraphicsConfiguration): java.awt.Insets =
-        runCatching { java.awt.Toolkit.getDefaultToolkit().getScreenInsets(configuration) }
-            .getOrElse { java.awt.Insets(0, 0, 0, 0) }
+    fun get(configuration: GraphicsConfiguration): Insets =
+        runCatching { Toolkit.getDefaultToolkit().getScreenInsets(configuration) }
+            .getOrElse { Insets(0, 0, 0, 0) }
 }

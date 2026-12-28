@@ -1,9 +1,16 @@
 package com.nuvio.app.features.player.desktop
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -58,9 +65,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
@@ -255,15 +264,30 @@ internal fun DesktopPlayerModalHost(
             )
         }
 
-        // Modal surface (lightweight fade only so Skia doesn't allocate extra offscreen buffers over 4K video)
+        // Modal surface: Apple TV+ / Infuse smooth spring entrance + 0.97 -> 1.0 scale (zero blur)
         val alignment = when (renderedModal) {
             DesktopPlayerModal.Subtitles -> Alignment.Center
             else -> Alignment.CenterEnd
         }
         AnimatedVisibility(
             visible = isModalVisible,
-            enter = fadeIn(tween(150, easing = PlayerEaseOut)),
-            exit = fadeOut(tween(110, easing = PlayerEaseIn)),
+            enter = fadeIn(tween(180, easing = PlayerEaseOut)) +
+                slideInVertically(
+                    animationSpec = spring(
+                        dampingRatio = 0.84f,
+                        stiffness = Spring.StiffnessMediumLow,
+                    ),
+                ) { 22 } +
+                scaleIn(
+                    animationSpec = spring(
+                        dampingRatio = 0.84f,
+                        stiffness = Spring.StiffnessMediumLow,
+                    ),
+                    initialScale = 0.97f,
+                ),
+            exit = fadeOut(tween(120, easing = PlayerEaseIn)) +
+                slideOutVertically(tween(120, easing = PlayerEaseIn)) { 14 } +
+                scaleOut(tween(120, easing = PlayerEaseIn), targetScale = 0.97f),
             modifier = Modifier
                 .align(alignment)
                 .padding(horizontal = 24.dp, vertical = 20.dp),
@@ -392,12 +416,14 @@ private fun PanelSurface(
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val shape = RoundedCornerShape(18.dp)
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(18.dp),
+        shape = shape,
         color = theme.surfaceElevated.copy(alpha = 0.96f),
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
         shadowElevation = 0.dp,
+        tonalElevation = 0.dp,
     ) {
         Column(
             modifier = Modifier.padding(18.dp),
@@ -2585,10 +2611,15 @@ private fun EpisodeCardRow(
                     model = episode.thumbnail,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .then(if (blurUnwatched) Modifier.blur(12.dp) else Modifier),
+                    modifier = Modifier.fillMaxSize(),
                 )
+                if (blurUnwatched) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xE00E1016)),
+                    )
+                }
             }
         }
         Column(
@@ -2629,12 +2660,14 @@ private fun StyleSectionCard(
     theme: DesktopPlayerThemeColors,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val shape = RoundedCornerShape(13.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(theme.surfaceCard)
-            .padding(10.dp),
+            .clip(shape)
+            .background(Color.White.copy(alpha = 0.05f))
+            .border(BorderStroke(1.dp, Color.White.copy(alpha = 0.09f)), shape)
+            .padding(11.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         content = content,
     )

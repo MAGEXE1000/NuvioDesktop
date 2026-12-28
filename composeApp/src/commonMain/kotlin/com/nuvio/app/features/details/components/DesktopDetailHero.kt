@@ -50,6 +50,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.Painter
@@ -121,6 +122,8 @@ fun DesktopDetailBackdrop(
     heroTrailerPlayWhenReady: Boolean,
     heroTrailerMuted: Boolean,
     heroGradientColor: Color? = null,
+    adaptiveVignetteTint: Color? = null,
+    adaptiveGlowColor: Color? = null,
     cinematic: Boolean,
     heroHeightPx: Int,
     listState: LazyListState,
@@ -175,11 +178,12 @@ fun DesktopDetailBackdrop(
         modifier.heroStretchZoom(stretchPx).fillMaxSize().background(sideGradientColor)
     }
     BoxWithConstraints(modifier = frame) {
-        val aspectRatio = maxWidth.value / viewportHeight.value
+        val safeViewportHeight = viewportHeight.value.coerceAtLeast(1f)
+        val aspectRatio = maxWidth.value / safeViewportHeight
         val useWideArtworkFrame = !cinematic && aspectRatio > StandardDesktopViewportAspectRatio
         val cropSideBackdrop = aspectRatio > WideDesktopViewportAspectRatio
         val backdropWidth = if (useWideArtworkFrame) {
-            expandingWideArtworkWidthDp(maxWidth.value, viewportHeight.value).dp
+            expandingWideArtworkWidthDp(maxWidth.value, safeViewportHeight).dp
         } else {
             maxWidth
         }
@@ -233,8 +237,49 @@ fun DesktopDetailBackdrop(
             )
         }
 
-        if (cinematic) return@BoxWithConstraints
+        if (cinematic) {
+            if (adaptiveVignetteTint != null || adaptiveGlowColor != null) {
+                val vignetteColor = (adaptiveVignetteTint ?: adaptiveGlowColor!!).copy(alpha = 1f)
+                val glowTint = (adaptiveGlowColor ?: vignetteColor).copy(alpha = 1f)
+                val ambientTint = lerp(vignetteColor, glowTint, 0.18f)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .drawWithCache {
+                            val bottomLeftAura = Brush.radialGradient(
+                                colorStops = arrayOf(
+                                    0.00f to ambientTint.copy(alpha = 0.28f * gradientIntensity),
+                                    0.26f to ambientTint.copy(alpha = 0.19f * gradientIntensity),
+                                    0.52f to ambientTint.copy(alpha = 0.085f * gradientIntensity),
+                                    0.78f to ambientTint.copy(alpha = 0.02f * gradientIntensity),
+                                    1.00f to Color.Transparent,
+                                ),
+                                center = Offset(size.width * 0.14f, size.height * 0.88f),
+                                radius = (size.width * 0.76f).coerceAtLeast(1f),
+                            )
+                            val topAtmosphere = Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0.00f to vignetteColor.copy(alpha = 0.14f * gradientIntensity),
+                                    0.35f to vignetteColor.copy(alpha = 0.075f * gradientIntensity),
+                                    0.70f to vignetteColor.copy(alpha = 0.02f * gradientIntensity),
+                                    1.00f to Color.Transparent,
+                                ),
+                                startY = 0f,
+                                endY = (size.height * 0.34f).coerceAtLeast(1f),
+                            )
+                            onDrawBehind {
+                                drawRect(topAtmosphere)
+                                drawRect(bottomLeftAura)
+                            }
+                        },
+                )
+            }
+            return@BoxWithConstraints
+        }
         val bottomSpreadStrength = ((21f / 9f - aspectRatio) / (5f / 9f)).coerceIn(0f, 1f)
+        val tintedBottomColor = adaptiveVignetteTint?.let { tint ->
+            lerp(sideGradientColor, tint, 0.36f)
+        } ?: sideGradientColor
         Box(
             modifier = backdropModifier
                 .drawWithCache {
@@ -250,16 +295,35 @@ fun DesktopDetailBackdrop(
                     )
                     val bottomSpread = Brush.radialGradient(
                         colorStops = arrayOf(
-                            0.00f to sideGradientColor.copy(alpha = 0.12f * gradientIntensity * bottomSpreadStrength),
-                            0.55f to sideGradientColor.copy(alpha = 0.12f * gradientIntensity * bottomSpreadStrength),
+                            0.00f to tintedBottomColor.copy(alpha = 0.18f * gradientIntensity * bottomSpreadStrength),
+                            0.55f to tintedBottomColor.copy(alpha = 0.10f * gradientIntensity * bottomSpreadStrength),
                             1.00f to Color.Transparent,
                         ),
                         center = Offset(0f, size.height * 1.15f),
-                        radius = size.width * 0.72f,
+                        radius = (size.width * 0.72f).coerceAtLeast(1f),
                     )
+                    val adaptiveAmbient = if (adaptiveVignetteTint != null || adaptiveGlowColor != null) {
+                        val vignetteColor = (adaptiveVignetteTint ?: adaptiveGlowColor!!).copy(alpha = 1f)
+                        val glowTint = (adaptiveGlowColor ?: vignetteColor).copy(alpha = 1f)
+                        val ambientTint = lerp(vignetteColor, glowTint, 0.18f)
+                        Brush.radialGradient(
+                            colorStops = arrayOf(
+                                0.00f to ambientTint.copy(alpha = 0.30f * gradientIntensity),
+                                0.26f to ambientTint.copy(alpha = 0.20f * gradientIntensity),
+                                0.52f to ambientTint.copy(alpha = 0.09f * gradientIntensity),
+                                0.78f to ambientTint.copy(alpha = 0.025f * gradientIntensity),
+                                1.00f to Color.Transparent,
+                            ),
+                            center = Offset(size.width * 0.12f, size.height * 0.88f),
+                            radius = (size.width * 0.78f).coerceAtLeast(1f),
+                        )
+                    } else {
+                        null
+                    }
                     onDrawBehind {
                         drawRect(baseSideFade)
                         if (bottomSpreadStrength > 0f) drawRect(bottomSpread)
+                        if (adaptiveAmbient != null) drawRect(adaptiveAmbient)
                     }
                 },
         )
@@ -288,6 +352,8 @@ fun DesktopDetailHero(
     onSaveClick: () -> Unit,
     onSaveLongClick: (() -> Unit)?,
     stretchPx: () -> Float = { 0f },
+    adaptiveAccentColor: Color? = null,
+    adaptiveGlowColor: Color? = null,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val space = NuvioTokens.Space
@@ -431,6 +497,8 @@ fun DesktopDetailHero(
                     ))
                 },
                 isTablet = true,
+                accentColor = adaptiveAccentColor,
+                glowColor = adaptiveGlowColor,
                 onPlayClick = onPlayClick,
                 onPlayLongClick = onPlayLongClick,
             )
@@ -491,45 +559,76 @@ private fun DesktopHeroMetaRow(meta: MetaDetails, showOverallRatings: Boolean) {
     val colorScheme = MaterialTheme.colorScheme
     val space = NuvioTokens.Space
     val opacity = NuvioTokens.Opacity
-    val metaItems = buildList {
+    val leadingMetaItems = buildList {
         desktopYearLabel(meta)?.let(::add)
         desktopSeasonCountLabel(meta)?.let(::add)
-        formatRuntimeForDisplay(meta.runtime)?.let(::add)
+    }
+    val runtimeDisplay = remember(meta.runtime) { formatRuntimeForDisplay(meta.runtime) }
+    val runtimeMinutes = remember(meta.runtime) { parseRuntimeMinutes(meta.runtime) }
+    val endsAtText = if (runtimeMinutes != null && runtimeMinutes > 0) {
+        val nowEpochMs = rememberCurrentEpochMs()
+        formatEndsAtFromMinutes(nowEpochMs, runtimeMinutes)
+    } else {
+        null
     }
     val validImdbRating = meta.imdbRating
         ?.takeIf { raw -> raw.toDoubleOrNull()?.let { it > 0.0 } == true }
     val ratingMedia = remember(meta) { meta.ratingReference() }
     val ratingState by rememberRatingState(ratingMedia)
+    val metaTextStyle = MaterialTheme.typography.titleSmall.copy(
+        fontSize = NuvioTokens.Type.bodyLg,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = NuvioTokens.LetterSpacing.none,
+    )
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(space.s16),
     ) {
-        metaItems.forEach { item ->
+        leadingMetaItems.forEach { item ->
             Text(
                 text = item,
-                style = MaterialTheme.typography.titleSmall.copy(
-                    fontSize = NuvioTokens.Type.bodyLg,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = NuvioTokens.LetterSpacing.none,
-                ),
+                style = metaTextStyle,
                 color = colorScheme.onBackground,
                 maxLines = 1,
             )
         }
-        val runtimeMinutes = remember(meta.runtime) { parseRuntimeMinutes(meta.runtime) }
-        if (runtimeMinutes != null && runtimeMinutes > 0) {
-            val nowEpochMs = rememberCurrentEpochMs()
-            formatEndsAtFromMinutes(nowEpochMs, runtimeMinutes)?.let { endsAtText ->
-                Text(
-                    text = "· $endsAtText",
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontSize = NuvioTokens.Type.bodyMd,
-                        fontWeight = FontWeight.Medium,
-                        letterSpacing = NuvioTokens.LetterSpacing.none,
-                    ),
-                    color = colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                )
+        if (runtimeDisplay != null || endsAtText != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (runtimeDisplay != null) {
+                    Text(
+                        text = runtimeDisplay,
+                        style = metaTextStyle,
+                        color = colorScheme.onBackground,
+                        maxLines = 1,
+                    )
+                }
+                if (endsAtText != null) {
+                    if (runtimeDisplay != null) {
+                        Text(
+                            text = "·",
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontSize = NuvioTokens.Type.bodyMd,
+                                fontWeight = FontWeight.Medium,
+                                letterSpacing = NuvioTokens.LetterSpacing.none,
+                            ),
+                            color = colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            maxLines = 1,
+                        )
+                    }
+                    Text(
+                        text = endsAtText,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = NuvioTokens.Type.bodyMd,
+                            fontWeight = FontWeight.Medium,
+                            letterSpacing = NuvioTokens.LetterSpacing.none,
+                        ),
+                        color = colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
             }
         }
         meta.ageRating?.takeIf { it.isNotBlank() }?.let { rating ->

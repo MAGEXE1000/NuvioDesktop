@@ -7,8 +7,10 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 internal interface UsenetEngineHost {
     val nzbCacheDir: String
@@ -72,7 +74,7 @@ internal object DesktopUsenetEngineBinary {
 
 /** Runs the engine as a child process, as Android does. */
 internal class DesktopUsenetEngineHost : UsenetEngineHost {
-    @Volatile private var process: Process? = null
+    private val process = AtomicReference<Process?>(null)
 
     private val reader = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "usenet-sidecar-io").apply { isDaemon = true }
@@ -89,31 +91,36 @@ internal class DesktopUsenetEngineHost : UsenetEngineHost {
         if (binary == null || !binary.canExecute()) {
             throw UsenetPreparationException("The Usenet engine is missing from this build.", UsenetPreparationException.Scope.ENGINE)
         }
+        stop()
         val child = ProcessBuilder(binary.absolutePath).start()
         mark("sidecar_spawned")
-        process = child
+        process.set(child)
+        activeHosts.add(this)
         reader.execute { drainQuietly(child.errorStream) }
-        // Keep stdin open until stop. When the app exits, even abruptly, the pipe closes and the
-        // engine stops on its own.
-        child.outputStream.write((bootstrap + "\n").toByteArray())
-        child.outputStream.flush()
-        mark("sidecar_bootstrap_sent")
-        val ready = reader.submit<String> {
-            child.inputStream.bufferedReader().readLine() ?: throw IOException("Usenet engine exited before startup")
-        }
+        var ready: java.util.concurrent.Future<String>? = null
         try {
-            return ready.get(15, TimeUnit.SECONDS)
+            // Keep stdin open until stop. When the app exits, even abruptly, the pipe closes and the
+            // engine stops on its own.
+            child.outputStream.write((bootstrap + "\n").toByteArray())
+            child.outputStream.flush()
+            mark("sidecar_bootstrap_sent")
+            val future = reader.submit<String> {
+                child.inputStream.bufferedReader().readLine() ?: throw IOException("Usenet engine exited before startup")
+            }
+            ready = future
+            return future.get(15, TimeUnit.SECONDS)
         } catch (e: Exception) {
-            ready.cancel(true)
+            ready?.cancel(true)
+            stop()
             throw e
         }
     }
 
-    override fun isRunning(): Boolean = process?.isAlive == true
+    override fun isRunning(): Boolean = process.get()?.isAlive == true
 
     override fun stop() {
-        val child = process ?: return
-        process = null
+        activeHosts.remove(this)
+        val child = process.getAndSet(null) ?: return
         runCatching { child.outputStream.close() }
         runCatching { if (!child.waitFor(2, TimeUnit.SECONDS)) child.destroyForcibly() }
         runCatching { child.inputStream.close() }; runCatching { child.errorStream.close() }
@@ -123,12 +130,18 @@ internal class DesktopUsenetEngineHost : UsenetEngineHost {
         File(nzbCacheDir).listFiles()?.forEach { it.delete() }
     }
 
-    private companion object {
+    companion object {
+        private val activeHosts = ConcurrentHashMap.newKeySet<DesktopUsenetEngineHost>()
+
+        fun stopAll() {
+            activeHosts.toList().forEach { it.stop() }
+        }
+
         /**
          * Reads the engine's stderr until it ends, keeping none of it: no credentials in the app's logs.
          * Stopping the engine closes the stream under this read, which then throws.
          */
-        fun drainQuietly(input: InputStream) {
+        private fun drainQuietly(input: InputStream) {
             try {
                 input.use { stream ->
                     val bytes = ByteArray(4096)

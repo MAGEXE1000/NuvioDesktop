@@ -109,6 +109,15 @@ class DesktopLatAmSubtitleTranslatorTest {
     }
 
     @Test
+    fun `shouldResetTranslationStateOnCancel resets translating and priority ready states only`() {
+        assertTrue(shouldResetTranslationStateOnCancel(DesktopSubtitleTranslationPhase.TRANSLATING))
+        assertTrue(shouldResetTranslationStateOnCancel(DesktopSubtitleTranslationPhase.PRIORITY_READY))
+        assertTrue(!shouldResetTranslationStateOnCancel(DesktopSubtitleTranslationPhase.IDLE))
+        assertTrue(!shouldResetTranslationStateOnCancel(DesktopSubtitleTranslationPhase.COMPLETED))
+        assertTrue(!shouldResetTranslationStateOnCancel(DesktopSubtitleTranslationPhase.FAILED))
+    }
+
+    @Test
     fun `serializeSrt produces valid sequential SRT blocks with fallback for untranslated cues`() {
         val cues = listOf(
             SubtitleSyncCue(startTimeMs = 1_250L, endTimeMs = 3_500L, text = "First English line"),

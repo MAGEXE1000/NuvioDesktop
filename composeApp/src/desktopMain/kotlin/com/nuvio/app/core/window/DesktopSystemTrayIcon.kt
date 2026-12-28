@@ -23,6 +23,7 @@ internal class DesktopSystemTrayIcon(
         onOpen: () -> Unit,
         onQuit: () -> Unit,
     ): Boolean {
+        if (trayIcon != null) remove()
         if (!SystemTray.isSupported()) return false
 
         val popupMenu = PopupMenu().apply {

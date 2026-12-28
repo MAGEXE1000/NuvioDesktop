@@ -6,7 +6,6 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -51,6 +50,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -97,6 +101,8 @@ fun DetailActionButtons(
     secondaryActions: List<DetailSecondaryAction> = emptyList(),
     actionsMenuLabel: String = stringResource(Res.string.details_actions_menu_label),
     isTablet: Boolean = false,
+    accentColor: Color? = null,
+    glowColor: Color? = null,
     onPlayClick: () -> Unit = {},
     onPlayLongClick: (() -> Unit)? = null,
 ) {
@@ -141,13 +147,18 @@ fun DetailActionButtons(
         ),
         label = "detail_play_scale",
     )
-    val playFlash = playClickFlash.value
-    val playBorder = when {
-        !playEnabled -> null
-        playFlash > 0.05f -> BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.85f * playFlash))
-        playHovered && isDesktop -> BorderStroke(1.dp, MaterialTheme.colorScheme.onBackground.copy(alpha = 0.45f))
-        else -> null
-    }
+    val playHoverGlow = animateFloatAsState(
+        targetValue = when {
+            !playEnabled -> 0f
+            playPressed -> 0.85f
+            playHovered && isDesktop -> 1f
+            else -> 0f
+        },
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        label = "detail_play_hover_glow",
+    )
+    val adaptiveBloomColor = glowColor ?: accentColor
+    val hasAdaptiveBloom = adaptiveBloomColor != null
 
     Box(
         modifier = modifier
@@ -162,57 +173,129 @@ fun DetailActionButtons(
             horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Surface(
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .height(buttonHeight)
-                    .graphicsLayer {
-                        scaleX = playScale
-                        scaleY = playScale
-                    }
-                    .nuvioFocusBorder(playShape),
-                shape = playShape,
-                border = playBorder,
-                color = if (playEnabled) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.surfaceVariant,
-                contentColor = if (playEnabled) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+                    .drawWithCache {
+                        val bloomCenter = Offset(size.width * 0.5f, size.height * 0.52f)
+                        val verticalRadius = (size.height * 1.32f).coerceAtLeast(1f)
+                        // Strictly bound horizontal spread inside the pill's own width so
+                        // diffused light never bleeds into the gap or adjacent sibling buttons.
+                        val maxHorizontalHalf = (size.width * 0.48f).coerceAtLeast(1f)
+                        val bloomScaleX = (maxHorizontalHalf / verticalRadius).coerceAtLeast(0.1f)
+                        val bloomBrush = adaptiveBloomColor?.let { tint ->
+                            val pureTint = tint.copy(alpha = 1f)
+                            Brush.radialGradient(
+                                colorStops = arrayOf(
+                                    0.00f to pureTint,
+                                    0.36f to pureTint.copy(alpha = 0.50f),
+                                    0.62f to pureTint.copy(alpha = 0.22f),
+                                    0.82f to pureTint.copy(alpha = 0.05f),
+                                    1.00f to Color.Transparent,
+                                ),
+                                center = bloomCenter,
+                                radius = verticalRadius,
+                            )
+                        }
+                        onDrawBehind {
+                            if (playEnabled && hasAdaptiveBloom && bloomBrush != null) {
+                                val hoverT = playHoverGlow.value
+                                val flashT = playClickFlash.value
+                                val peakAlpha = (0.09f + 0.05f * hoverT + 0.03f * flashT)
+                                    .coerceIn(0f, 0.16f)
+                                if (peakAlpha > 0.005f) {
+                                    withTransform({
+                                        scale(scaleX = bloomScaleX, scaleY = 1f, pivot = bloomCenter)
+                                    }) {
+                                        drawCircle(
+                                            brush = bloomBrush,
+                                            radius = verticalRadius,
+                                            center = bloomCenter,
+                                            alpha = peakAlpha,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    },
             ) {
-                Row(
+                Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .hoverable(playInteraction)
-                        .combinedClickable(
-                            enabled = playEnabled,
-                            interactionSource = playInteraction,
-                            indication = null,
-                            onClick = {
-                                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                                playPulseNonce += 1
-                                onPlayClick()
-                            },
-                            onLongClick = onPlayLongClick,
-                            role = Role.Button,
-                        )
-                        .secondaryClick(onPlayLongClick)
-                        .height(buttonHeight),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
+                        .height(buttonHeight)
+                        .graphicsLayer {
+                            scaleX = playScale
+                            scaleY = playScale
+                        }
+                        .nuvioFocusBorder(playShape),
+                    shape = playShape,
+                    color = if (playEnabled) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = if (playEnabled) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
                 ) {
-                    Icon(
-                        painter = playPainter,
-                        contentDescription = null,
-                        modifier = Modifier.size(if (isTablet) 20.dp else 18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = playLabel,
-                        style = if (isTablet) {
-                            MaterialTheme.typography.titleMedium
-                        } else {
-                            MaterialTheme.typography.titleSmall
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .drawWithCache {
+                                val topSheenBrush = Brush.verticalGradient(
+                                    colorStops = arrayOf(
+                                        0.00f to Color.White.copy(alpha = 0.20f),
+                                        0.24f to Color.Transparent,
+                                    ),
+                                )
+                                val bottomGroundBrush = Brush.verticalGradient(
+                                    colorStops = arrayOf(
+                                        0.76f to Color.Transparent,
+                                        1.00f to Color.Black.copy(alpha = 0.055f),
+                                    ),
+                                )
+                                onDrawBehind {
+                                    if (playEnabled) {
+                                        val hoverT = playHoverGlow.value
+                                        val flashT = playClickFlash.value
+                                        val sheenAlpha = (0.65f + 0.35f * hoverT + 0.25f * flashT)
+                                            .coerceIn(0f, 1f)
+                                        val groundAlpha = (1f - 0.35f * hoverT).coerceIn(0f, 1f)
+                                        drawRect(brush = topSheenBrush, alpha = sheenAlpha)
+                                        drawRect(brush = bottomGroundBrush, alpha = groundAlpha)
+                                    }
+                                }
+                            }
+                            .hoverable(playInteraction)
+                            .combinedClickable(
+                                enabled = playEnabled,
+                                interactionSource = playInteraction,
+                                indication = null,
+                                onClick = {
+                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    playPulseNonce += 1
+                                    onPlayClick()
+                                },
+                                onLongClick = onPlayLongClick,
+                                role = Role.Button,
+                            )
+                            .secondaryClick(onPlayLongClick)
+                            .height(buttonHeight),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            painter = playPainter,
+                            contentDescription = null,
+                            modifier = Modifier.size(if (isTablet) 20.dp else 18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = playLabel,
+                            style = if (isTablet) {
+                                MaterialTheme.typography.titleMedium
+                            } else {
+                                MaterialTheme.typography.titleSmall
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
 
@@ -353,6 +436,8 @@ fun DetailActions(
     onWatchedClick: () -> Unit,
     onSaveClick: () -> Unit,
     onSaveLongClick: (() -> Unit)?,
+    accentColor: Color? = null,
+    glowColor: Color? = null,
 ) {
     val shuffleAction = onShuffleClick?.let { onClick ->
         DetailSecondaryAction(
@@ -387,6 +472,8 @@ fun DetailActions(
             )
         },
         isTablet = isTablet,
+        accentColor = accentColor,
+        glowColor = glowColor,
         onPlayClick = onPlayClick,
         onPlayLongClick = onPlayLongClick,
     )

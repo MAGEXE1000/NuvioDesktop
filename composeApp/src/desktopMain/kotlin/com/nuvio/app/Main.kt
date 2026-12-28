@@ -39,7 +39,9 @@ import com.nuvio.app.core.storage.DesktopJnaBootstrap
 import com.nuvio.app.core.storage.DesktopStorage
 import com.nuvio.app.core.window.DesktopSystemTrayIcon
 import com.nuvio.app.core.window.shouldHideWindowToTray
+import com.nuvio.app.core.ui.AppPresenceState
 import com.nuvio.app.core.ui.NuvioTheme
+import com.nuvio.app.core.ui.PresenceSnapshot
 import com.nuvio.app.core.ui.ProvideDesktopWindowInsets
 import com.nuvio.app.core.ui.platformTouchScroll
 import com.nuvio.app.features.discordrpc.DiscordPresenceManager
@@ -48,15 +50,21 @@ import com.nuvio.app.features.plugins.configureDesktopQuickJsLibrary
 import com.nuvio.app.features.player.DesktopNextEpisodePrewarmer
 import com.nuvio.app.features.player.NextEpisodePrewarmerRegistry
 import com.nuvio.app.features.player.PlatformPlayerSurface
+import com.nuvio.app.features.player.PlayerCommand
+import com.nuvio.app.features.player.PlayerControllerBridge
+import com.nuvio.app.features.player.PlayerSettingsRepository
 import com.nuvio.app.features.player.desktop.DesktopAppFullscreenController
 import com.nuvio.app.features.player.desktop.DesktopHostOs
+import com.nuvio.app.features.player.desktop.DesktopPlayerPictureInPicture
 import com.nuvio.app.features.player.desktop.DesktopWindowGeometry
 import com.nuvio.app.features.player.desktop.DesktopWindowModeStorage
 import com.nuvio.app.features.player.desktop.AwtNativeViewResolver
 import com.nuvio.app.features.player.desktop.NativePlayerBridge
+import com.nuvio.app.features.player.desktop.alignWindowsSkiaCanvasToClientRect
 import com.nuvio.app.features.player.desktop.applyNativeDesktopWindowChrome
 import com.nuvio.app.features.player.desktop.configureMacosWindowBeforePeer
 import com.nuvio.app.features.player.desktop.installDesktopAppFullscreenShortcuts
+import com.nuvio.app.features.player.desktop.installWindowsSkiaCanvasAlignment
 import com.nuvio.app.features.player.desktop.macosTitleBarDoubleClick
 import com.nuvio.app.features.player.desktop.MacosAppMenuBar
 import com.nuvio.app.features.player.desktop.preloadNativePlayerBridgeAsync
@@ -73,6 +81,10 @@ import com.nuvio.app.features.settings.DesktopTraySettings
 import com.nuvio.app.features.settings.WindowsAppShortcutIconUpdater
 import com.nuvio.app.features.settings.applyDesktopRendererPreference
 import com.nuvio.app.features.settings.transparentPreviewResource
+import com.nuvio.app.features.usenet.DesktopUsenetEngineHost
+import com.nuvio.app.features.usenet.UsenetPlatform
+import java.awt.Component
+import java.awt.Container
 import java.awt.Desktop
 import java.awt.Frame
 import java.awt.Image
@@ -103,7 +115,6 @@ fun main(args: Array<String>) {
         runCatching { NativePlayerBridge.initGtkEarly() }
     }
     applyDesktopRendererPreference()
-    DesktopJnaBootstrap.configure()
     ensureComposeSmoothScrollingDisabled()
     configureDesktopChrome()
     configureLinuxSwingGlobalsBeforeAwt()
@@ -115,27 +126,33 @@ fun main(args: Array<String>) {
     DesktopPerformanceControlRegistry.current = DesktopPerformanceControl
     DesktopPreloadManagerRegistry.current = DesktopPreloadManager
     NextEpisodePrewarmerRegistry.prewarmer = DesktopNextEpisodePrewarmer
-    DesktopPerformanceControl.applyStartupSettings()
-    // Defer non-frame-1 services & heavy native preloads until after first frame + Home hydration.
+    // Defer all non-frame-1 services and heavy native DLL loads (libmpv/player_bridge) until
+    // after the window has opened, painted frame 1, and hydrated Home without DLL loader lock
+    // or AV-scan contention.
     Thread {
-        runCatching { Thread.sleep(2_200L) }
-        preloadNativePlayerBridgeAsync()
+        runCatching { Thread.sleep(2_500L) }
+        runCatching { DesktopJnaBootstrap.configure() }
+        runCatching { DesktopPerformanceControl.applyEngineTuningOnStartup() }
         runCatching { configureDesktopQuickJsLibrary() }
         runCatching { installDesktopOpenUriHandler() }
         runCatching { registerWindowsProtocolHandlers() }
         runCatching { AutoSyncPreferencesDesktop.initialize() }
         runCatching { DesktopPreloadManager.ensureLoaded() }
+        runCatching { PlayerSettingsRepository.refreshDesktopExternalPlayer() }
         runCatching { P2pStreamingEngine.pruneIdleCachesNow() }
         if (System.getenv("NUVIO_ENABLE_SENTRY") == "1") {
             runCatching { SentryInitializer.start() }
         }
-        runCatching { Thread.sleep(2_800L) }
+        runCatching { Thread.sleep(3_000L) }
+        runCatching { DesktopPerformanceControl.applyStartupSettings() }
+        preloadNativePlayerBridgeAsync()
         if (System.getenv("NUVIO_DISABLE_DISCORD_RPC") != "1") {
             runCatching { DiscordPresenceManager.start() }
         }
     }.apply {
         name = "nuvio-desktop-deferred-init"
         isDaemon = true
+        priority = Thread.NORM_PRIORITY - 1
         start()
     }
 
@@ -223,6 +240,8 @@ fun main(args: Array<String>) {
                 }
                 Thread({
                     runCatching { WindowsRustCore.setPlaybackQos(false) }
+                    runCatching { UsenetPlatform.onAppBackgrounded() }
+                    runCatching { DesktopUsenetEngineHost.stopAll() }
                     runCatching { DiscordPresenceManager.shutdown(500L) }
                     runCatching { DesktopPreloadManager.shutdownBlocking(800L) }
                     runCatching { P2pStreamingEngine.shutdownBlocking(1_200L) }
@@ -244,6 +263,13 @@ fun main(args: Array<String>) {
                     trayIconInstalled = trayController.value?.isInstalled == true,
                 )
             ) {
+                val isPlaying = (AppPresenceState.current.value as? PresenceSnapshot.Player)?.isPlaying == true
+                if (DesktopPlayerPictureInPicture.isEnabled) {
+                    runCatching { DesktopPlayerPictureInPicture.clear() }
+                }
+                if (isPlaying) {
+                    runCatching { PlayerControllerBridge.dispatch(PlayerCommand.TogglePlayback) }
+                }
                 window.isVisible = false
             } else {
                 quitApplication()
@@ -259,7 +285,10 @@ fun main(args: Array<String>) {
             } else {
                 painterResource(appIconState.selected.transparentPreviewResource)
             },
-            init = ::configureMacosWindowBeforePeer,
+            init = { composeWindow ->
+                configureMacosWindowBeforePeer(composeWindow)
+                applyDarkNativeBackground(composeWindow)
+            },
         ) {
             MacosAppMenuBar(
                 onCloseRequest = closeApplication,
@@ -267,10 +296,7 @@ fun main(args: Array<String>) {
             )
             SideEffect {
                 mainWindow.value = window
-                window.background = NuvioDesktopNativeBackground
-                window.rootPane.background = NuvioDesktopNativeBackground
-                window.contentPane.background = NuvioDesktopNativeBackground
-                (window.contentPane as? JComponent)?.isOpaque = true
+                applyDarkNativeBackground(window)
             }
             LaunchedEffect(
                 window,
@@ -377,9 +403,16 @@ fun main(args: Array<String>) {
             }
 
             LaunchedEffect(window) {
+                if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { DesktopJnaBootstrap.configure() }
+                        runCatching { WindowsRustCore.isAvailable }
+                    }
+                }
                 applyNativeDesktopWindowChrome(window)
                 if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
                     SwingUtilities.invokeLater {
+                        applyDarkNativeBackground(window)
                         if (window.isDisplayable) {
                             runCatching {
                                 val hwnd = AwtNativeViewResolver.resolveNativeViewPointer(window)
@@ -387,7 +420,13 @@ fun main(args: Array<String>) {
                             }
                             window.toFront()
                             window.requestFocus()
+                            alignWindowsSkiaCanvasToClientRect(window)
+                            window.repaint()
                         }
+                    }
+                    delay(180L)
+                    SwingUtilities.invokeLater {
+                        alignWindowsSkiaCanvasToClientRect(window)
                     }
                 }
                 installLinuxExtendedMouseButtons()
@@ -445,7 +484,11 @@ fun main(args: Array<String>) {
                             fullscreenController.isFullscreen(window, windowState)
                     },
                 )
-                val uninstallFullscreenShortcuts = installDesktopAppFullscreenShortcuts(window)
+                val uninstallFullscreenShortcuts = installDesktopAppFullscreenShortcuts(
+                    window = window,
+                    onForceQuit = quitApplication,
+                )
+                val uninstallCanvasAlignment = installWindowsSkiaCanvasAlignment(window)
                 val untrackMaximizedBounds = window.trackMaximizedBoundsForCurrentScreen()
                 DesktopSingleInstanceManager.registerActivationHandler { forwardedArgs ->
                     if (forwardedArgs.isNotEmpty()) {
@@ -476,6 +519,7 @@ fun main(args: Array<String>) {
                     DesktopSingleInstanceManager.registerActivationHandler { }
                     fullscreenController.dispose(window)
                     uninstallFullscreenShortcuts()
+                    uninstallCanvasAlignment()
                     untrackMaximizedBounds()
                     unregisterFullscreenToggle()
                 }
@@ -510,6 +554,34 @@ fun main(args: Array<String>) {
                     )
                 }
             }
+        }
+    }
+}
+
+private fun applyDarkNativeBackground(window: ComposeWindow) {
+    window.background = NuvioDesktopNativeBackground
+    window.rootPane?.let { root ->
+        root.background = NuvioDesktopNativeBackground
+        root.isOpaque = true
+        root.layeredPane?.let { layered ->
+            layered.background = NuvioDesktopNativeBackground
+            layered.isOpaque = true
+        }
+    }
+    window.contentPane?.let { content ->
+        content.background = NuvioDesktopNativeBackground
+        (content as? JComponent)?.isOpaque = true
+    }
+    applyDarkNativeBackgroundRecursive(window)
+}
+
+private fun applyDarkNativeBackgroundRecursive(component: Component) {
+    if (component.background != NuvioDesktopNativeBackground) {
+        component.background = NuvioDesktopNativeBackground
+    }
+    if (component is Container) {
+        for (i in 0 until component.componentCount) {
+            applyDarkNativeBackgroundRecursive(component.getComponent(i))
         }
     }
 }
